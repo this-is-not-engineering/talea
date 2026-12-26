@@ -95,3 +95,31 @@ Where it does not fit:
 - Large binary assets with file locking, as in game development, unless locking and chunked storage are added.
 
 The risk in this ideal is the second point. Two faces on one store is more than either Scion or Pando built, and it is where identifiers, fidelity of imported history and verified identity get hard. Mononoke shows it can be done. The discipline that keeps it one tool is that the core stays small (changesets, derived data, refs) and each face is a translation, never a second store.
+
+## How close this is to Mononoke, and what would improve it
+
+Asked on 2026-12-26, after the proposal was merged. The facts about Mononoke are from `prior-art.md`, which was read from its source. The suggestions are an opinion; they are not tested or reviewed.
+
+The model is Mononoke's, reached through Scion. No Mononoke code is used: it is Rust under GPL-2.0, not supported outside Meta, and its open build leaves out the service API.
+
+Taken from Mononoke:
+
+- The changeset has the shape of a Bonsai changeset: parents, the commit header, and a map from path to file change.
+- Trees, history and blame are derived data, computed from changesets and computable again.
+- Landing is Mononoke's pushrebase. A conflict is a path changed on both sides, file contents are not compared, and the branch moves by compare-and-swap. So the refusal in version 1 when both sides changed one file is what Mononoke does in production, and content merge is not a gap against it.
+- `changeset_create` and `land` match its `repo_create_commit` and `repo_land_stack`.
+
+Different on purpose:
+
+- Git. Mononoke serves git clients with its own protocol server, from the one store. Talea keeps a git copy and lets stock git serve it: far less code, one more copy.
+- Merges. A Mononoke merge changeset carries every path that differs between its parents. Talea follows Scion and records the difference from the first parent.
+- Ids are SHA-256 over a fixed encoding (Blake2b over Thrift there), and the git commit bytes are kept raw.
+- The interface is MCP and HTTP tools, and storage is SQL on SQLite or PostgreSQL.
+
+What would improve it, most valuable first:
+
+1. **Write a commit-graph row with each changeset**, as Mononoke's write path does, with the position on the first-parent line (its `p1_linear_graph`). The rule for protected branches and the `history` tool ask exactly that question. `design.md` puts the commit graph in a late step. One row per changeset at write time is cheap, and it is derived data that can be rebuilt.
+2. **Treat the git copy as one more kind of derived data.** When the copy is behind, serve it as it is instead of answering 503, and send the branch-move event only after the export. A git client accepts a branch that is a second old and does not accept an error. A push still waits for the copy to catch up. Mononoke keeps its public bookmarks derived with a "warm bookmark cache", which is the same idea.
+3. **Keep the replacement of the git copy on the table.** Mononoke shows that git can be served from the one store. The design that does it here is the 6,700-line one whose review found holes, so it stays a later step, taken when measurements ask for it.
+
+Not checked: Mononoke's blobstore and SQL schemas, and how its git server handles a bookmark whose derived data is not ready.
