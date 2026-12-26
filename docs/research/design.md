@@ -120,7 +120,7 @@ Not built until measured: a distributed database, regional caches, a node daemon
 ## Open questions
 
 - The project goal stated after this design was written is to be a base for forge-like products (see `README.md`). This design does not yet cover what that needs: several repositories per server, events or webhooks on a ref move, a published and versioned protocol, a public Go client package, and multi-user auth with a real token issuer.
-- Native model or Git compatibility is undecided. A forge built on this design needs a new client for every user; `pando.md` compares the two paths and describes a first step that keeps both open.
+- Decided on 2026-12-26: the native model stays, and a Git compatibility layer is added so that humans keep Git clients, editors and CI. The layer is not designed yet. It constrains the changeset format, so it must be designed before the encoding is frozen.
 - The encoding and the set of hashed fields are permanent. Whether the committer is inside the id must be settled before the vectors are frozen; this design says it is.
 - Paths are byte strings so that git history imports without loss. A path that is not valid UTF-8 cannot be named in a JSON tool argument. Decide before the git import.
 - A cache in front of `GET /o/<id>` must authenticate each request itself, or the origin must send `Cache-Control: private`.

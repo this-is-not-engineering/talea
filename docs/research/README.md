@@ -17,12 +17,15 @@ All of it was gathered on 2026-12-26. Versions, star counts and release dates ar
 | `mcp-surface.md` | First draft of the MCP tool surface, with a compiled wiring skeleton. |
 | `mcp-review.md` | Security and agent-usability review of that draft, with the claims it checked against the specification and the SDK. |
 | `pando.md` | OpenAI's Pando, a Git-compatible backend, compared with Scion and with this design. |
+| `assessment.md` | Opinion: where Scion falls short, the approach recommended for a mixed team of humans and agents, and whether Pando's approach is worth building. |
 
 ## Goal
 
 Stated by the project owner on 2026-12-26: "the main goal is to be able to manage what github or gitlab built on top of git." Read here as: the system must be a base that forge-like products can be built on, as GitHub, GitLab and Gitea were built on Git.
 
-`design.md` was written before that goal was stated. See its open questions, and `pando.md` for what the goal means for the choice between a native model and Git compatibility.
+`design.md` was written before that goal was stated; see its open questions.
+
+Direction chosen by the project owner on 2026-12-26: the native Scion-style model, with a Git compatibility layer on top. `pando.md` and `assessment.md` record the comparison and the reasoning that came before that choice.
 
 ## Conclusions
 
