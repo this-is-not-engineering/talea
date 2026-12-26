@@ -6,7 +6,7 @@ Where this document and `design.md` differ, this one is newer and wins.
 
 ## Decision
 
-The native store stays the only primary. For each repository the server also keeps an ordinary bare git repository, and the stock `git upload-pack` and `git receive-pack` programs serve it. That copy holds nothing the native rows cannot rebuild. The server writes no code for packs, deltas, shallow clone or partial clone: git's own code does that.
+The native store stays the only primary. For each repository the server also keeps an ordinary bare git repository, and the stock `git upload-pack` and `git receive-pack` programs serve it. That copy holds nothing the native rows cannot rebuild. The server writes no negotiation, delta, shallow-clone or partial-clone code: git's own code does that. It does read the wanted ids of each fetch request, speak git's packet format in the push hooks, and write simple packs without deltas.
 
 The other two shapes lost for these reasons:
 
@@ -15,7 +15,7 @@ The other two shapes lost for these reasons:
 
 ## Identity
 
-- A git commit id is permanent once any client has seen it. The id of every changeset's commit and root tree is derived when the changeset is created, written once, and never derived a second way.
+- A git commit id is permanent once any client has seen it. The one exception is the removal of a secret (see Security). The id of every changeset's commit and root tree is derived when the changeset is created, written once, and never derived a second way.
 - The mapping tables between native ids and git ids are primary data and are backed up. An insert that would bind one git id to two native ids fails.
 - Imported and pushed commits keep their ids. The git trees of pushed commits are stored as received and never derived again, because git accepts trees that are not in canonical form.
 - The git id is not inside the bytes that the native id hashes. Removing a secret can then change git ids without changing native ids.
@@ -40,9 +40,12 @@ Clone, fetch, shallow clone, partial clone and fetch by commit id are stock git.
 
 ## Writes
 
-- `git push origin <branch>` is a compare-and-swap that keeps the pushed commit ids and never rebases. Protected branches take fast-forwards only.
+- `git push origin <branch>` is a compare-and-swap that keeps the pushed commit ids and never rebases.
+- A protected branch accepts only a new tip whose first-parent chain contains the old tip. This is stricter than git's fast-forward: after `git pull` made a merge, the old tip is an ancestor but not on that chain, and the push is refused. The refusal names `git pull --rebase` and `refs/for/<branch>`. `design.md` states the same rule.
 - `git push origin HEAD:refs/for/<branch>` asks the server to land. The server may rebase, so ids change. A probe showed that `git pull --rebase` then drops the local commit.
 - A push and an agent's `land` call one ref-move function under one lock. Path write rules run there for both.
+- Path write rules and merges. Checked on each changeset against its first parent, the rules refuse a token limited to some paths when it pushes a branch that merged main, because the merge carries main's changes. The reviewers' fix: check the first-parent chain from the old tip to the new one, on refs that carry rules; in a merge, a path whose entry equals the entry in another parent that is already an ancestor of a protected ref is exempt. This fix is text and is not tested.
+- A merge commit pushed to `refs/for/<branch>` is refused.
 - Conversion and admission run in git's `pre-receive` hook, inside git's quarantine, so a refused push leaves nothing behind.
 
 ## Security
@@ -72,4 +75,4 @@ The designer's estimate for the whole layer is about 2,950 lines of Go. It is an
 
 ## Not checked
 
-Tree derivation from real changesets (the probes copied git objects), SSH, concurrent pushes, repositories above 12 MiB, clients other than git 2.43 and go-git v5, and the cost of updating the git copy inside every ref move. A rebuild of the git copy ran at 105 to 238 commits a second in a probe, which is more than an hour for a million commits.
+Tree derivation from real changesets (the probes copied git objects), SSH, concurrent pushes, repositories above 12 MiB, clients other than git 2.43 and go-git v5, and the cost of updating the git copy inside every ref move. A probe exported the git objects of one 12 MiB repository at 105 to 238 commits a second, which is 1.2 to 2.6 hours for a million commits. It copied git objects and did not derive trees from changesets, so the speed of a real rebuild is not measured.

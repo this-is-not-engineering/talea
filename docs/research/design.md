@@ -4,6 +4,8 @@ The design chosen after the candidate review (`candidates/review.md`) and the MC
 
 Changed since: `git-compat.md` replaces the header fields of the changeset in section 2 with one `Tail` field, and moves the verified identity outside the id, which changes the committer rule in section 1. Where the two documents differ, `git-compat.md` wins.
 
+Also changed since: `storage.md` replaces bbolt and the three-method store of section 3 with SQL tables, on SQLite and PostgreSQL from the first step. Transactions over several rows are available again. Where the two documents differ, `storage.md` wins.
+
 ## Question the premise first
 
 - The article reports 30,000 merges a day, which is 0.35 writes a second. One node covers that. A distributed database, cache tiers and a node daemon are not needed until a measurement says so.

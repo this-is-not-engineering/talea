@@ -20,6 +20,8 @@ All of it was gathered on 2026-12-26. Versions, star counts and release dates ar
 | `pando.md` | OpenAI's Pando, a Git-compatible backend, compared with Scion and with this design. |
 | `assessment.md` | Opinion: where Scion falls short, the approach recommended for a mixed team of humans and agents, and whether Pando's approach is worth building. |
 | `git-compat.md` | The git compatibility layer: the shape chosen, what it changes in the changeset format, and the order to build it. |
+| `storage.md` | The storage decision: SQL tables, SQLite through the Go port when embedded, PostgreSQL in production. The options looked at. |
+| `proposal-review.md` | The review of the proposal by four agents, and what was done with each finding. |
 | `git-compat/` | The research, the three candidate designs and the review behind `git-compat.md`. |
 
 ## Goal
@@ -33,13 +35,13 @@ Direction chosen by the project owner on 2026-12-26: the native Scion-style mode
 ## Conclusions
 
 - Scion runs in production inside Anthropic and is closed source. No specification or protocol is published.
-- The project should not be named `scion`: two Go projects already ship a `scion` binary.
-- The design is one Go binary with an embedded store, changesets stored as diffs against the first parent, derived trees, refs as append-only rows, and MCP tools as the primary interface.
+- The project is not named `scion`: two Go projects already ship a `scion` binary. The name is `talea`, with the binary `tal`.
+- The design is one Go binary with metadata in SQL tables (SQLite when embedded, PostgreSQL in production), changesets stored as diffs against the first parent, derived trees, refs as append-only rows, and MCP tools as the primary interface.
 - A requirement of the project: MCP comes first. The command line and the plain HTTP API reuse the same handlers.
 
 ## How to read this
 
-- Every file except `design.md` and this one is the report of a research or review agent, lightly cleaned. They are sources, not decisions, and they disagree with each other in places. `design.md` records what was decided.
+- Every file except `design.md` and this one is the report of a research or review agent, lightly cleaned. They are sources, not decisions, and they disagree with each other in places. `design.md`, `git-compat.md` and `storage.md` record what was decided; the newer of them wins where they differ.
 - "Confirmed" in a report means the agent opened the page or ran the test. Two claims in `status.md` were opened a second time and held: the interview details (Rust server and client, no open-source release) and the `GoogleCloudPlatform/scion` collision.
 - Nothing was built. The only code that ran is the one-tool MCP skeleton in `mcp-surface.md`, on Go 1.27.5 against `github.com/modelcontextprotocol/go-sdk` v1.9.1.
 - Paths that start with `scratch/` point at temporary files of the research session. They were not kept.

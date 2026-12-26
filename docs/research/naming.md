@@ -1,5 +1,7 @@
 # Naming
 
+Decided on 2026-12-26: the owner took the name `talea` and asked for the repository to be renamed.
+
 Checked 2026-12-26. Recommendation: **talea**, binary `tal`. Runners-up: `bole`, `mainstem`.
 
 ## What already uses "scion"
