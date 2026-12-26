@@ -1,0 +1,48 @@
+# Research
+
+Background research for a from-scratch Go implementation of the server-centric version control system that Anthropic describes in [Redesigning source control at Anthropic](https://www.anthropic.com/research/redesigning-source-control) (published 2026-10-13, updated 2026-10-15). The article itself is not copied here.
+
+All of it was gathered on 2026-12-26. Versions, star counts and release dates are as of that day.
+
+## Files
+
+| File | What it holds |
+|---|---|
+| `../proposal.md` | The short proposal for discussion. Start here. |
+| `design.md` | The chosen design of the native core. |
+| `status.md` | Where Scion stands: not open source, public reimplementations, reactions, criticisms, name collisions. |
+| `naming.md` | Name candidates with collision checks. Recommendation: `talea`, binary `tal`. |
+| `prior-art.md` | How Mononoke, EdenFS, Piper and Jujutsu work, read from their sources. |
+| `go-ecosystem.md` | Go libraries for each building block, with versions, licences and caveats. |
+| `candidates/` | Three independent designs (minimal, at scale, API-first) and `review.md`, which scores them and lists their flaws. |
+| `mcp-surface.md` | First draft of the MCP tool surface, with a compiled wiring skeleton. |
+| `mcp-review.md` | Security and agent-usability review of that draft, with the claims it checked against the specification and the SDK. |
+| `pando.md` | OpenAI's Pando, a Git-compatible backend, compared with Scion and with this design. |
+| `assessment.md` | Opinion: where Scion falls short, the approach recommended for a mixed team of humans and agents, and whether Pando's approach is worth building. |
+| `git-compat.md` | The git compatibility layer: the shape chosen, what it changes in the changeset format, and the order to build it. |
+| `storage.md` | The storage decision: SQL tables, SQLite through the Go port when embedded, PostgreSQL in production. The options looked at. |
+| `proposal-review.md` | The review of the proposal by four agents, and what was done with each finding. |
+| `git-compat/` | The research, the three candidate designs and the review behind `git-compat.md`. |
+
+## Goal
+
+Stated by the project owner on 2026-12-26: "the main goal is to be able to manage what github or gitlab built on top of git." Read here as: the system must be a base that forge-like products can be built on, as GitHub, GitLab and Gitea were built on Git.
+
+`design.md` was written before that goal was stated; see its open questions.
+
+Direction chosen by the project owner on 2026-12-26: the native Scion-style model, with a Git compatibility layer on top. `pando.md` and `assessment.md` record the comparison and the reasoning that came before that choice.
+
+## Conclusions
+
+- Scion runs in production inside Anthropic and is closed source. No specification or protocol is published.
+- The project is not named `scion`: two Go projects already ship a `scion` binary. The name is `talea`, with the binary `tal`.
+- The design is one Go binary with metadata in SQL tables (SQLite when embedded, PostgreSQL in production), changesets stored as diffs against the first parent, derived trees, refs as append-only rows, and MCP tools as the primary interface.
+- A requirement of the project: MCP comes first. The command line and the plain HTTP API reuse the same handlers.
+
+## How to read this
+
+- Every file except `design.md` and this one is the report of a research or review agent, lightly cleaned. They are sources, not decisions, and they disagree with each other in places. `design.md`, `git-compat.md` and `storage.md` record what was decided; the newer of them wins where they differ.
+- "Confirmed" in a report means the agent opened the page or ran the test. Two claims in `status.md` were opened a second time and held: the interview details (Rust server and client, no open-source release) and the `GoogleCloudPlatform/scion` collision.
+- Nothing was built. The only code that ran is the one-tool MCP skeleton in `mcp-surface.md`, on Go 1.27.5 against `github.com/modelcontextprotocol/go-sdk` v1.9.1.
+- Paths that start with `scratch/` point at temporary files of the research session. They were not kept.
+- Not checked anywhere: trademarks for the candidate names, a real MCP host, a load balancer, a second server replica.
