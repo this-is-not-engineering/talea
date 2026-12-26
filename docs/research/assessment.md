@@ -70,3 +70,28 @@ Why not first:
 - It gives up a consistent view across branches, makes clients download some objects twice, never garbage collects packs, and works best with a patched git client.
 
 Signs that a repository needs it: pushes slow or failing under concurrent load, servers spending their CPU building packs for fetches, replicas or mirrors falling behind.
+
+## The ideal tool that fits almost every case
+
+Asked on 2026-12-26, after the direction was chosen. In one line: Scion's core, git as an interface instead of a storage format, and the path from one machine to a fleet without changing the model.
+
+It is a source-control server, one binary, with these properties:
+
+1. **A native core.** Changesets, content-addressed file contents and derived data, as in `design.md`. This is what makes every operation an API call, keeps the cost of a commit proportional to the change, and removes repository maintenance.
+2. **Two faces on one store.** A git face for humans and existing tools: clone, fetch and push with a stock git client. A native face, MCP first, for agents and for products built on top: read, write and land without a checkout, plus an event on every ref move. Neither face has its own copy of the data.
+3. **Many repositories and monorepos alike.** A repository is a set of rows over a shared content store, so creating or forking one costs almost nothing. A monorepo is a large repository read sparsely and lazily.
+4. **Cheap, real refs.** Branches, tags and review refs are rows moved by compare-and-swap, one ref at a time. Trunk-based work is then a policy a team chooses, not a limit of the tool.
+5. **Landing policy per ref.** Direct move, rebase and land, an ordinary merge queue, or testing after the merge with automatic revert. Humans and agents use the same path.
+6. **Identity and permission inside the tool.** Every write carries a verified principal. Rules are by path and by ref. Read permission is designed for fetch-by-hash from the start, not added afterwards.
+7. **Growth by swapping backends.** An embedded store on one machine, then PostgreSQL, then a distributed database; local disk, then object storage; cache tiers that answer the same object requests. Ids, protocol and clients do not change.
+8. **Open.** A published, versioned protocol and a client library, so that others can build on it and interoperate.
+
+What it is not: a forge. Review, issues, CI and a web interface are products built on it. It is also not peer to peer: there is always a server.
+
+Where it does not fit:
+
+- Work with no server at all, such as exchanging patches by mail or between unrelated hosts. Git alone is better there.
+- A small personal project. Git alone is simpler.
+- Large binary assets with file locking, as in game development, unless locking and chunked storage are added.
+
+The risk in this ideal is the second point. Two faces on one store is more than either Scion or Pando built, and it is where identifiers, fidelity of imported history and verified identity get hard. Mononoke shows it can be done. The discipline that keeps it one tool is that the core stays small (changesets, derived data, refs) and each face is a translation, never a second store.
