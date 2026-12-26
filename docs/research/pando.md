@@ -19,7 +19,7 @@ It is not a new version control system. Scion is: it has its own data model, pro
 
 Reported results: median push latency down by nearly 80%, nearly a petabyte of Git data served a day, clone and fetch saturating 10 Gbps links.
 
-Built in Rust, from start to production in 10 weeks, designed by one engineer and implemented by agents. It was first deployed as a read-through and write-through proxy in front of the existing system. Tested with a conformance suite against standard Git, deterministic simulation, and models in Lean and TLA+.
+Built in Rust, from kick-off to production in 10 weeks: the core designed by one engineer, implemented by teams of agents, and deployed by a handful of engineers. It was first deployed as a read-through and write-through proxy in front of the existing system. Tested with a conformance suite against standard Git, deterministic simulation, and models in Lean and TLA+.
 
 ## Side by side
 

@@ -41,7 +41,7 @@ Clone, fetch, shallow clone, partial clone and fetch by commit id are stock git.
 ## Writes
 
 - `git push origin <branch>` is a compare-and-swap that keeps the pushed commit ids and never rebases.
-- A protected branch accepts only a new tip whose first-parent chain contains the old tip. This is stricter than git's fast-forward: after `git pull` made a merge, the old tip is an ancestor but not on that chain, and the push is refused. The refusal names `git pull --rebase` and `refs/for/<branch>`. `design.md` states the same rule.
+- A protected branch accepts only a new tip whose first-parent chain contains the old tip. This is stricter than git's fast-forward: after `git pull` made a merge, the old tip is an ancestor but not on that chain, and the push is refused. The refusal names `git pull --rebase`. That merge cannot go to `refs/for/<branch>` either, because merge commits are refused there. `design.md` states the same rule.
 - `git push origin HEAD:refs/for/<branch>` asks the server to land. The server may rebase, so ids change. A probe showed that `git pull --rebase` then drops the local commit.
 - A push and an agent's `land` call one ref-move function under one lock. Path write rules run there for both.
 - Path write rules and merges. Checked on each changeset against its first parent, the rules refuse a token limited to some paths when it pushes a branch that merged main, because the merge carries main's changes. The reviewers' fix: check the first-parent chain from the old tip to the new one, on refs that carry rules; in a merge, a path whose entry equals the entry in another parent that is already an ancestor of a protected ref is exempt. This fix is text and is not tested.

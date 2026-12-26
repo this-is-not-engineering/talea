@@ -7,7 +7,7 @@ This replaces items 2 and 3 of `go-ecosystem.md` and section 3 of `design.md`, w
 ## The decision
 
 - **SQL with real tables**: changesets, branch rows and their log, landed rows, origin rows, the maps between native ids and git ids, rules. Not a key-value table inside a SQL database.
-- **Embedded: SQLite through `modernc.org/sqlite`** v1.64.0 (2026-12-01). Its package page says "Pure-Go SQLite, no cgo" and names SQLite 3.53.4 (read on 2026-12-26). The server stays one static binary and builds with `CGO_ENABLED=0`.
+- **Embedded: SQLite through `modernc.org/sqlite`** v1.64.0 (2026-12-01). Its package page says "Pure-Go SQLite, no cgo" and lists SQLite 3.54.1 for every supported platform (read on 2026-12-26). The same page reports queries bound by the processor running 1.3 to 2.0 times slower than SQLite compiled from C. The server stays one static binary and builds with `CGO_ENABLED=0`.
 - **Production: PostgreSQL through `github.com/jackc/pgx/v5`** v5.14.0 (2026-12-25). It is built in step 1, not in the last step. One test suite runs against both databases.
 - **File contents stay outside the database**: local disk by hash first, object storage later.
 
@@ -17,7 +17,7 @@ This replaces items 2 and 3 of `go-ecosystem.md` and section 3 of `design.md`, w
 - Scion keeps changesets as database rows, and its author says "any database would work" (`status.md`).
 - SQL gives transactions over several rows. A land can write the rebased changesets, the branch row and the landed row in one transaction. The earlier design avoided transactions over several rows so that a plain key-value store could hold the data; that constraint is gone.
 - bbolt allows one server process. SQLite allows one machine. PostgreSQL is what a second server, replication and restore to a point in time need.
-- SQLite keeps what bbolt gave: `tal serve` runs with nothing installed, and tests need no database server.
+- SQLite keeps what bbolt gave: `tal serve` needs no database server, and neither do the tests. The git interface still needs git 2.29 or newer installed on the server.
 
 ## What it changes in the design
 

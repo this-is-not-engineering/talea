@@ -284,3 +284,33 @@ About right: 1,920 words, 141 lines, a 10-minute read. Do not grow it; trade ins
   - Best reply: Partial reply. git-compat.md: the copy holds nothing the native rows cannot rebuild, so it is a disposable cache and not a second source of truth; it costs an estimated 2,950 lines and no wire-protocol code, the same pattern every Go forge uses; agents stop cloning, so the git side carries only people and CI; the reviewers' fix updates the copy inside the branch move, and the probed 105 to 238 commits a second is far above 0.35 landings a second; if the copy proves too costly, packs can be generated from native rows without changing an id. The limits are in the same documents: that replacement is the roughly 6,700-line design in which reviewers found holes, the cost of updating the copy in every move and repositories above 12 MiB were not checked, and design-mirror.md:100 lists "a second full copy with its own maintenance" among its top risks. The documents do not show that the native store removes any cost for git users.
 - **Objection:** Why not adopt what exists: Gitaly or git-ai (Go, MIT, Scion's ideas over real git repositories) with an MCP adapter, or the forge's own API and MCP server, or wait two quarters for GitLab's next-generation SCM or a Pando release?
   - Best reply: No reply in the documents. None of them evaluates adopting Gitaly, git-ai, a forge API, or waiting. The nearest material: status.md:14 notes git-ai is tested on one machine only; status.md:19 says no clean-room Go implementation of the native model with traction was found, which is a gap only if the native model is the goal; proposal row 1 says a forge API ties the team to one vendor and gives nothing to build on; GitLab's system is a product in private beta, and Scion and Pando are closed. status.md:35 records "Build versus buy ... no landscape review published" as a criticism of Scion; the same criticism applies to this proposal until the alternatives table carries these rows.
+
+## Second check, of the revised proposal
+
+Three more reviewers read the revision of 2026-12-26: one compared it with the findings above, one checked the facts the revision added, and one read it cold.
+
+| Reviewer | Result |
+|---|---|
+| Resolution | 27 of 35 earlier findings resolved; 3 major and 5 minor still open or newly wrong |
+| Added facts | 63 claims checked; 3 major and 5 minor |
+| Cold read | 5 major and 3 minor; decisions 1, 3 and 4 can be taken, decisions 2 and 5 cannot yet |
+
+Corrected after this check:
+
+- Gitaly is MIT only outside its `ee/` directory.
+- A merge made by `git pull --no-rebase` cannot go to `refs/for/<branch>`. The only remedy is `git pull --rebase`.
+- OpenAI says one engineer designed Pando's core and a handful of engineers deployed it. The comparison is gone from the budget paragraph, because Pando has no native store.
+- Partial clone did work in a small probe.
+- `modernc.org/sqlite` v1.64.0 bundles SQLite 3.54.1, not 3.53.4.
+- The open build of Mononoke leaves out its service API.
+- The git interface needs git 2.29 or newer installed on the server.
+- PostgreSQL alone does not let several servers answer the tool API; file contents and the git copy are still on one machine.
+- The summary no longer says that the native format is what makes an operation a server call.
+- The proposal now says what the native store gives and that none of it helps git users before step 6, what is kept and dropped if the decision point fails, and how the git copy follows a branch move.
+- Step 0 gains a few days on Gitaly and git-ai as a base for the fallback.
+
+Not applied: rows for Gitaly and git-ai in the table of systems (they are in the alternatives table), and two of the proposed cuts (the list of operations in the summary, and the clause on git's packet format).
+
+Still open, and only the owner can close them: our own numbers, the candidate repositories and thresholds of decision 5, the time box, the licence. Not measured: how long the git copy lags after a land. Not stated in any design: what an unprotected branch accepts, and how a token's email addresses are registered.
+
+The cold reader's verdict on decision 1: as written, they would vote for plain git first, as the research did.
