@@ -2,6 +2,8 @@
 
 The design chosen after the candidate review (`candidates/review.md`) and the MCP review (`mcp-review.md`). Dated 2026-12-26. Nothing here is built. Only a one-tool MCP wiring skeleton compiled and ran (`mcp-surface.md`, section 8).
 
+Changed since: `git-compat.md` replaces the header fields of the changeset in section 2 with one `Tail` field, and moves the verified identity outside the id, which changes the committer rule in section 1. Where the two documents differ, `git-compat.md` wins.
+
 ## Question the premise first
 
 - The article reports 30,000 merges a day, which is 0.35 writes a second. One node covers that. A distributed database, cache tiers and a node daemon are not needed until a measurement says so.
@@ -120,7 +122,7 @@ Not built until measured: a distributed database, regional caches, a node daemon
 ## Open questions
 
 - The project goal stated after this design was written is to be a base for forge-like products (see `README.md`). This design does not yet cover what that needs: several repositories per server, events or webhooks on a ref move, a published and versioned protocol, a public Go client package, and multi-user auth with a real token issuer.
-- Decided on 2026-12-26: the native model stays, and a Git compatibility layer is added so that humans keep Git clients, editors and CI. The layer is not designed yet. It constrains the changeset format, so it must be designed before the encoding is frozen.
+- Decided on 2026-12-26: the native model stays, and a Git compatibility layer is added so that humans keep Git clients, editors and CI. The layer is designed in `git-compat.md`. It changes the changeset format, so those changes must be applied before the encoding is frozen.
 - The encoding and the set of hashed fields are permanent. Whether the committer is inside the id must be settled before the vectors are frozen; this design says it is.
 - Paths are byte strings so that git history imports without loss. A path that is not valid UTF-8 cannot be named in a JSON tool argument. Decide before the git import.
 - A cache in front of `GET /o/<id>` must authenticate each request itself, or the origin must send `Cache-Control: private`.

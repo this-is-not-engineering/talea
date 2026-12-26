@@ -8,7 +8,8 @@ All of it was gathered on 2026-12-26. Versions, star counts and release dates ar
 
 | File | What it holds |
 |---|---|
-| `design.md` | The chosen design. Start here. |
+| `../proposal.md` | The short proposal for discussion. Start here. |
+| `design.md` | The chosen design of the native core. |
 | `status.md` | Where Scion stands: not open source, public reimplementations, reactions, criticisms, name collisions. |
 | `naming.md` | Name candidates with collision checks. Recommendation: `talea`, binary `tal`. |
 | `prior-art.md` | How Mononoke, EdenFS, Piper and Jujutsu work, read from their sources. |
@@ -18,6 +19,8 @@ All of it was gathered on 2026-12-26. Versions, star counts and release dates ar
 | `mcp-review.md` | Security and agent-usability review of that draft, with the claims it checked against the specification and the SDK. |
 | `pando.md` | OpenAI's Pando, a Git-compatible backend, compared with Scion and with this design. |
 | `assessment.md` | Opinion: where Scion falls short, the approach recommended for a mixed team of humans and agents, and whether Pando's approach is worth building. |
+| `git-compat.md` | The git compatibility layer: the shape chosen, what it changes in the changeset format, and the order to build it. |
+| `git-compat/` | The research, the three candidate designs and the review behind `git-compat.md`. |
 
 ## Goal
 
