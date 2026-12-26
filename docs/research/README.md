@@ -1,0 +1,33 @@
+# Research
+
+Background research for a from-scratch Go implementation of the server-centric version control system that Anthropic describes in [Redesigning source control at Anthropic](https://www.anthropic.com/research/redesigning-source-control) (published 2026-10-13, updated 2026-10-15). The article itself is not copied here.
+
+All of it was gathered on 2026-12-26. Versions, star counts and release dates are as of that day.
+
+## Files
+
+| File | What it holds |
+|---|---|
+| `design.md` | The chosen design. Start here. |
+| `status.md` | Where Scion stands: not open source, public reimplementations, reactions, criticisms, name collisions. |
+| `naming.md` | Name candidates with collision checks. Recommendation: `talea`, binary `tal`. |
+| `prior-art.md` | How Mononoke, EdenFS, Piper and Jujutsu work, read from their sources. |
+| `go-ecosystem.md` | Go libraries for each building block, with versions, licences and caveats. |
+| `candidates/` | Three independent designs (minimal, at scale, API-first) and `review.md`, which scores them and lists their flaws. |
+| `mcp-surface.md` | First draft of the MCP tool surface, with a compiled wiring skeleton. |
+| `mcp-review.md` | Security and agent-usability review of that draft, with the claims it checked against the specification and the SDK. |
+
+## Conclusions
+
+- Scion runs in production inside Anthropic and is closed source. No specification or protocol is published.
+- The project should not be named `scion`: two Go projects already ship a `scion` binary.
+- The design is one Go binary with an embedded store, changesets stored as diffs against the first parent, derived trees, refs as append-only rows, and MCP tools as the primary interface.
+- A requirement of the project: MCP comes first. The command line and the plain HTTP API reuse the same handlers.
+
+## How to read this
+
+- Every file except `design.md` and this one is the report of a research or review agent, lightly cleaned. They are sources, not decisions, and they disagree with each other in places. `design.md` records what was decided.
+- "Confirmed" in a report means the agent opened the page or ran the test. Two claims in `status.md` were opened a second time and held: the interview details (Rust server and client, no open-source release) and the `GoogleCloudPlatform/scion` collision.
+- Nothing was built. The only code that ran is the one-tool MCP skeleton in `mcp-surface.md`, on Go 1.27.5 against `github.com/modelcontextprotocol/go-sdk` v1.9.1.
+- Paths that start with `scratch/` point at temporary files of the research session. They were not kept.
+- Not checked anywhere: trademarks for the candidate names, a real MCP host, a load balancer, a second server replica.
