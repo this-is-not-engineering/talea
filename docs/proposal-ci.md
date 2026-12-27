@@ -1,6 +1,6 @@
 # Proposal: tests before a land, with a very small runner
 
-Draft for discussion, 2026-12-27, rewritten the same day after a review by five agents (`research/proposal-ci-review.md`). It belongs to `proposal.md`, which defines changeset, land, path rule and the native store. A *draft* here is a changeset on no branch.
+Draft for discussion, 2026-12-27, rewritten the same day after a review by five agents and corrected after two more read it (`research/proposal-ci-review.md`). It belongs to `proposal.md`, which defines changeset, land, path rule and the native store. A *draft* here is a changeset on no branch.
 
 ## Summary
 
@@ -29,16 +29,16 @@ A throwaway prototype of this shape works: about 340 lines of Go, with the MCP t
 
 **Two tools**, for agents, products and CI alike:
 
-- `check_set(changeset, name, state, output)`. `requested` asks for a check. `pass` and `fail` report it, with the last 20 KiB of the log.
+- `check_set(changeset, name, state, output)`. `requested` asks for a check, and changes nothing if it is queued, running or passed; a failed one runs again. `pass` and `fail` report it, with the last 20 KiB of the log.
 - `check_list(changeset, branch, wait)` returns the results, the log ends, and what the branch still needs.
 
 **Two calls for a runner**, over plain HTTP: `claim` hands out the oldest requested check, and `tree` streams the files of a changeset as a tar, drafts included. The runner needs no git and no access to the git copy.
 
 **The gate.** Only `pass` opens it. It is read in the transaction that moves the branch, whichever way the branch is moved: `land`, a push, or the branch tool. A branch with required checks is always a protected one.
 
-**Nothing waits inside the server.** A refused `land` names the missing checks and marks them requested. The caller waits with `check_list` and lands again. `git push origin HEAD:refs/for/<branch>` behaves the same: the first push is refused and starts the tests, and a second push of the same commits lands.
+**Nothing waits inside the server.** A refused `land` names the missing checks and marks them requested. The caller waits with `check_list` and lands again. A push, to the branch or to `refs/for/<branch>`, behaves the same: the first is refused, but the server keeps its changesets as drafts and starts the tests; a second push of the same commits lands.
 
-**What a pass means.** It belongs to one changeset and cannot be moved to another. But a land rebases when the branch has moved, so the code that lands may never have been tested as a whole, and two changes that each pass can break the branch together. Proposed answer: after each move of the branch, the server requests the same checks for the new tip, so a break shows. It does not repair it.
+**What a pass means.** It belongs to one changeset and cannot be moved to another. In a stack or a push of several commits only the top one needs it, so those below may be untested. But a land rebases when the branch has moved, so the code that lands may never have been tested as a whole, and two changes that each pass can break the branch together. Proposed answer: after each move of the branch, the server requests the same checks for the new tip, so a break shows. It does not repair it.
 
 **The runner.** The operator starts one per check:
 
@@ -50,21 +50,21 @@ It claims `test`, pipes the tar into the command, and reports the exit code and 
 
 ## Using a CI you already have
 
-GitHub, GitLab and Gitea can start a workflow through their API with text inputs. A small repository holding one workflow is enough: it receives a changeset id, fetches the tar, runs the tests and calls `check_set`. The code itself is not mirrored. What is lost is their automatic start on a push; a small program that claims checks and starts the workflow replaces it. This was read in their documentation and not tried.
+GitHub, GitLab and Gitea can start a workflow through their API with text inputs. A small repository holding one workflow is enough: it receives a changeset id, fetches the tar, runs the tests in a job that does not hold the token, and calls `check_set` from another job. The code itself is not mirrored. What is lost is their automatic start on a push; a small program that claims checks and starts the workflow replaces it. This was read in their documentation and not tried.
 
 ## Security
 
 Every tested change is hostile code, whoever wrote it.
 
-- **Who may report.** A token lists the check names it may set. No agent token has one, so an agent cannot pass its own test. The tested code never sees the token.
-- **Who may ask.** Asking for a check runs code on your machines, so it needs a right of its own, off by default. A refused `land` asks only for the checks of that branch.
+- **Who may report.** A token lists the check names it may set, and a claimed check can be reported only by the token that claimed it. No agent token has one, so an agent cannot pass its own test. The tested code never sees the token.
+- **Who may ask.** Asking for a check runs code on your machines, so `check_set` with `requested` needs a right of its own, off by default. A refused `land` or push needs only the right to write that branch, and asks only for its checks; so whoever may land can run code there.
 - **One token per runner**, for named repositories and checks, with an expiry. A stolen one can still pass every check it names and read those repositories until it expires. A machine used for one job gets a token good for one claim.
 - **The container is the operator's.** The documentation must give one safe command: no capabilities, no new privileges, not root, a read-only root, limits on memory, processor, processes and disk, and the time limit inside the container as well, because a container outlives a runner that dies.
 - **Network off by default.** Turn it on only after blocking private and link-local addresses, which include the cloud metadata service, and the runner's own host.
 - **Limits per caller** on open requests and requests per hour.
 - **Log text is untrusted data** in its own field. An agent may still obey what it reads there; the gate and its token's rights limit the damage.
 
-Three limits remain. A container shares the kernel, so it does not stop a determined attacker; a sandbox such as gVisor or one-job machines do. A pass is as trustworthy as the machine that reported it. And an author can weaken the tests; a path rule on the test script, and review, are the answer to that.
+Three limits remain. A container shares the kernel, so it does not stop a determined attacker; a sandbox such as gVisor or one-job machines do. A pass is as trustworthy as the machine that reported it. And an author can weaken the tests: by editing the script, which a path rule and review answer, or by building on an old base with a weaker one, which nothing stops; only the re-test of the new tip shows it.
 
 ## What you do not get
 
@@ -105,4 +105,4 @@ After the decision point at step 3:
 
 ## Not checked
 
-The prototype ran on one machine, so NAT was not tested, nor PostgreSQL, podman, gVisor, large trees or many runners. The re-test of a new branch tip, the marking of missing checks by `land`, and the refused first push to `refs/for/` are text only.
+The prototype ran on one machine, so NAT was not tested, nor PostgreSQL, podman, gVisor, large trees or many runners. The re-test of a new branch tip, the marking of missing checks by `land`, the refused first push that keeps its changesets, and the rule that asking again does not undo a pass are text only; the prototype does undo it.

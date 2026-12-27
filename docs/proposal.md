@@ -4,7 +4,7 @@ Name: Talea (command `tal`). Draft for discussion, 2026-12-26, revised on 2026-1
 
 Why the name: *talea* is Latin for a cutting used to grow a new plant, which is also what a scion is, and this design grows from Scion. It is also the root of *tally*, the notched stick that was split so that each side kept a matching record. The name `scion` itself was already taken by other Go projects.
 
-Nothing is built. The design and this proposal were each reviewed several times by agents; the reviews are in `research/`. Tests before a land have a short proposal of their own, `proposal-ci.md`.
+Nothing is built. The design and this proposal were each reviewed several times by agents; the reviews are in `research/`. Tests before a land have a short proposal of their own, `proposal-ci.md`, with two more decisions to take now.
 
 ## Summary
 
@@ -19,11 +19,11 @@ The aim is a base that forge products can be built on, as GitHub and GitLab were
 
 Go and an MCP-first API are requirements set by the project owner. The group is asked to agree on the direction and to decide the six questions at the end.
 
-Terms: a *changeset* is one commit, stored as the files it changed. To *land* is to have the server put a change on a branch. A *path rule* says who may change which paths. *Version 1* is the server at the end of step 4 of the plan.
+Terms: a *changeset* is one commit, stored as the files it changed. To *land* is to have the server put a change on a branch. A *path rule* says who may change which paths. *Version 1* is the server at the end of step 4 of the plan. A *protected branch* follows the stricter push rule listed under the limits of the git interface; how a branch is marked protected is not designed yet. A *draft* is a changeset on no branch.
 
 ## Why
 
-> **To fill in before this circulates:** our own numbers: repositories and their sizes, agent sessions and clones a day, CI checkout time, forge API limits we hit. Without them the case rests on the goal, not on a load problem of ours.
+> **Missing:** our own numbers: repositories and their sizes, agent sessions and clones a day, CI checkout time, forge API limits we hit. Without them the case rests on the goal, not on a load problem of ours.
 
 - **The goal is a base for forge products**: operations a product can call on the server, and code in and out with the tools users have.
 - **Git has almost no way to read or commit on a server without a clone.** Each forge adds its own API for that. It differs per vendor and is rate-limited.
@@ -83,7 +83,7 @@ Metadata sits in SQL tables: changesets, branches and their log, rules, and the 
 
 **Branches and landing.** Moving a branch appends a row `(name, sequence + 1)`. That insert is the compare-and-swap and the audit log. To land, the server rebases the change onto the tip, checks the path rules and moves the branch, in one transaction.
 
-Version 1 refuses a land when both sides changed the same file, and the caller creates the change again on the new tip. This keeps content merge off the server at first, so a file that many changes touch, such as a lock file, is refused often. Content merge and merge commits through the tool API come later. Required checks, such as tests, come in step 5: tests write a result for a changeset, and a land on a branch that requires it is refused until it passes (`proposal-ci.md`).
+Version 1 refuses a land when both sides changed the same file, and the caller creates the change again on the new tip. This keeps content merge off the server at first, so a file that many changes touch, such as a lock file, is refused often. Content merge and merge commits through the tool API come later. Required checks, such as tests, come in step 5: tests write a result for a changeset, and a land on a branch that requires it is refused until it passes. The land may still rebase, so the exact result on the branch may be untested (`proposal-ci.md`).
 
 **Tool API.** Seven server tools first. `changeset_get`, `file_read`, `dir_list`, `history` and `diff` read. `changeset_create` makes a changeset from edits with no checkout, and `land` puts it on a branch. An agent that fixes a typo calls `file_read`, `changeset_create`, then `land`.
 
@@ -91,11 +91,11 @@ Results are capped at 24 KiB and paged. Text goes through the tools. Large and b
 
 **Git interface.** For each repository the server keeps a copy in git's format, updated at every branch move, and git's own server programs answer clone, fetch and push from it. The server therefore writes no negotiation, delta or shallow-clone code. It does read the wanted ids of each fetch, to refuse ids that no branch or tag reaches, and it speaks git's packet format in the push hooks.
 
-The git objects of a change go into the copy before its branch moves, and the branch in the copy is updated right after; then the caller gets the answer and the event is recorded. By design a landed commit can then be fetched at once, and the copy falls behind only after a fault. A fetch then waits up to two seconds and is refused with a request to retry. What this adds to the time of a land is not measured; step 2 measures it.
+The git objects of a change go into the copy before its branch moves, and the branch in the copy is updated right after; then the event is recorded and the caller gets the answer. By design a landed commit can then be fetched at once, and the copy falls behind only after a fault. A fetch then waits up to two seconds and, if the copy is still behind, is refused with a request to retry. What this adds to the time of a land is not measured; step 2 measures it.
 
 - A git commit id does not change once a client has seen it, except when a leaked secret is removed. Imported history keeps its ids.
 - `git push origin <branch>` keeps the pushed commits, never rebases, and passes the same checks as a land.
-- `git push origin HEAD:refs/for/<branch>` asks the server to land. The ref name is Gerrit's; here the push lands at once. From step 5, on a branch with required checks, the first push starts them and a second one lands.
+- `git push origin HEAD:refs/for/<branch>` asks the server to land. The ref name is Gerrit's; here the push lands at once. From step 5, on a branch with required checks, the first push is refused and starts them; once they pass, a second one lands.
 
 ## Ways of working
 
@@ -112,7 +112,7 @@ The server fits trunk-based work best. Styles built on long-lived branches work 
 
 ## Alternatives
 
-Staying on a forge's API costs no work, but the APIs differ per vendor, are rate-limited, and are no base of our own. Waiting for GitLab or Pando, running Mononoke and extending a Scion reimplementation are ruled out by the table under Why; Mononoke and the most complete reimplementation are also in Rust, against the Go requirement.
+Staying on a forge's API costs no work, but the APIs differ per vendor, are rate-limited, and are no base of our own. Waiting for GitLab or Pando, buying Code Storage, running Mononoke and extending a Scion reimplementation are ruled out by the table under Why; Mononoke and the most complete reimplementation are also in Rust, against the Go requirement.
 
 | Alternative | For | Against |
 |---|---|---|
@@ -121,9 +121,9 @@ Staying on a forge's API costs no work, but the APIs differ per vendor, are rate
 
 The first row is the fallback, and the research behind this proposal first recommended it: at small scale the value is the tool API and not the storage engine, and git is already right for small repositories (`research/assessment.md`). The owner of this proposal prefers the Scion model and chose the native store. Decision 1 puts that choice to the group.
 
-- **Only the native store gives:** primary data in SQL and object storage, so that several servers can share one store, backup is the database's, and the git copy is disposable. History, branch moves and verified identity are rows written in one transaction. None of this helps git users or CI before step 6; until then the fallback serves them equally well.
+- **Only the native store gives:** primary data in SQL and object storage, so that several servers can share one store, backup needs only the database and the file contents, and the git copy is disposable. History, branch moves and verified identity are rows written in one transaction. None of this helps git users or CI before step 6; until then the fallback serves them equally well.
 - **It costs:** a permanent format of our own, a second copy of each repository for git, and the import and push work of steps 3 and 4.
-- **The fallback is not a dead end:** its repositories can enter the native store later through the importer of step 3.
+- **The fallback is not a dead end:** its repositories can enter a native store later, through an importer like that of step 3.
 
 ## Plan
 
@@ -134,7 +134,7 @@ The first row is the fallback, and the research behind this proposal first recom
 | 2 | Branches, landing, path rules, history, diff; the git copy, served read-only | An agent lands a change; `git clone`, `git pull` and `git clone --depth 1` show it |
 | 3 | Import of existing git repositories, with annotated tags and submodule entries | The criteria below. **Decision point.** The format is frozen after this step. |
 | 4 | `git push` and `refs/for/<branch>`; a tool to create, move and delete branches and to create tags; repack and prune timers for the git copy | A push from an editor and an agent's change land on one branch |
-| 5 | What a forge needs. Designed: required checks (`proposal-ci.md`). Not designed yet: repository management, an event on every branch move, sign-in and admission callbacks, SSH, removal of leaked secrets, snapshots of the git copy, LFS and work with submodules, the published protocol and client package | An outside program creates a repository, receives the events, and refuses a push |
+| 5 | What a forge needs. Designed: required checks (`proposal-ci.md`). Not designed yet: repository management, delivery of branch-move events, sign-in and admission callbacks, SSH, removal of leaked secrets, snapshots of the git copy, LFS and work with submodules, the published protocol and client package | An outside program creates a repository, receives the events, and refuses a push |
 | 6 | As measurements require: the checkout client, indexes for blame and history, content merge, object storage, packs generated from the native store | |
 
 Step numbers are this plan's own. `research/design.md`, the tables in `research/git-compat.md` and the reviews of 2026-12-26 use an older numbering, in which the import is step 4.
@@ -147,7 +147,7 @@ Step numbers are this plan's own. `research/design.md`, the tables in `research/
 
 If a criterion fails, the fallback takes over: the tool API and its tests stay; the store, the importer and the format go. Step 3 shows that the native store works, not that it beats the fallback; that comparison needs load, which comes in step 6. Push is not tested by then. If the group wants it proven first, the decision point moves to step 4.
 
-**Budget, proposed for discussion:** a time box of six to ten weeks for steps 0 to 3, for one or two engineers working with coding agents. It is not an estimate: nothing is built, and the only size figure is a guess of about 3,000 lines of Go for the git layer.
+**Budget, proposed for discussion:** a time box of six to ten weeks for steps 0 to 3, for one or two engineers working with coding agents. It is not an estimate: nothing is built, and the only size figure for this plan is a guess of about 3,000 lines of Go for the git layer.
 
 ## Risks and open questions
 
@@ -176,7 +176,7 @@ If a criterion fails, the fallback takes over: the tool API and its tests stay; 
 
 | Gap | Why it matters | Next action |
 |---|---|---|
-| Erasing a secret or personal data from a commit message, author line or path | The native id covers those bytes. Removal is designed for file contents only. Free to decide before the format is frozen, impossible after. | Step 0: decide what an erased message does to the ids, with a test vector. |
+| Erasing a secret or personal data from a commit message, author line or path | The native id covers those bytes. Removal is outlined for file contents only. Free to decide before the format is frozen, impossible after. | Step 0: decide what an erased message does to the ids, with a test vector. |
 | Living beside the current forge | Review and issues stay there after step 4. Two systems that both accept writes give two histories. | One writer per repository at a time: first the forge writes and the importer follows, then the server writes and mirrors out. Add to step 3: importing new commits changes no existing id. |
 | Order and replay of events | Every product needs them, and a consumer that was down must not lose one. | Step 2: give the branch row an event number, filled in order once the git copy holds the move, and filled later if a crash left it empty. |
 | Drafts are never deleted, and no limit per caller | Every refused land leaves a permanent changeset behind. | Step 0: drafts on no branch expire. Step 1: limits per token. |

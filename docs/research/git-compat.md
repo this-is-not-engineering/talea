@@ -1,6 +1,6 @@
 # Git compatibility layer
 
-The shape chosen on 2026-12-26 for the git face of the native store. Three independent designs were written (`git-compat/design-*.md`) and two reviewers tried to break them (`git-compat/review.md`). Both reviewers chose the same shape. Nothing here is built. Small probes ran with git 2.43 and Go 1.27; the reviewers' fixes are text and untested.
+The shape chosen on 2026-12-26 for the git face of the native store. Three independent designs were written (`git-compat/design-*.md`) and two reviewers tried to break them (`git-compat/review.md`). Both reviewers chose the same shape. Nothing here is built. Small probes ran with git 2.43 and Go 1.27; the reviewers' fixes are text; only the path-rule fix was tried, in an emulation.
 
 Where this document and `design.md` differ, this one is newer and wins.
 
@@ -75,7 +75,7 @@ Not measured: the cost of writing git objects inside a land. Step 2 of the propo
 - A push and an agent's `land` call one ref-move function under one lock. Path write rules run there for both.
 - Path write rules and merges. Checked on each changeset against its first parent, the rules refuse a token limited to some paths when it pushes a branch that merged main, because the merge carries main's changes. The reviewers' fix: check the first-parent chain from the old tip to the new one, on refs that carry rules; in a merge, a path whose entry equals the entry in another parent that is already an ancestor of a protected ref is exempt. A probe broke this fix: a token limited to `docs/` pushed a hand-made merge whose second parent was an older main commit, and so restored an old source file. One more condition refused it in an emulation: the first parent's entry must also equal the entry at the merge base of the two parents (`dev-styles.md`).
 - A merge commit pushed to `refs/for/<branch>` is refused.
-- Conversion and admission run in git's `pre-receive` hook, inside git's quarantine, so a push refused there leaves nothing behind. The branch moves in `proc-receive`, when git has moved the objects into the copy. A push that loses the compare-and-swap there leaves objects until the next prune; they are not served, because no ref reaches them.
+- Conversion and admission run in git's `pre-receive` hook, inside git's quarantine, so a push refused there leaves no git objects behind. From step 5, one refused only for missing checks leaves its changesets as drafts in the native store. The branch moves in `proc-receive`, when git has moved the objects into the copy. A push that loses the compare-and-swap there leaves objects until the next prune; they are not served, because no ref reaches them.
 
 ## Security
 

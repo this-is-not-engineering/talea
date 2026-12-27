@@ -18,6 +18,7 @@ Five agents reviewed the first version of `../proposal-ci.md`, and the parts of 
 - **Kept from the security review:** only `pass` opens the gate, one gate for every way to move a branch, a separate right to ask for a check, one expiring token per runner, network off by default with the metadata address and the host blocked, no new privileges, and limits on disk.
 - **Corrected facts:** GitHub, GitLab and Gitea can start a workflow for code they do not hold; an existing general job runner can be used unchanged.
 - **In `../proposal.md` and `git-compat.md`:** the first fix for path rules on merges has a bypass; an event survives a crash; the hook in which a push moves the branch is named; tags are created and not moved; the gaps have a decision of their own.
+- **Second reading of the rewritten text, by two more agents:** no blocker in the design and seven major gaps, all closed with a sentence each. They were: what asking twice does, who may start a test, what a refused push leaves behind, which changeset of a stack is tested, a weaker test script on an old base, and the reporter's token inside a CI job. One limit stays open and is stated: nothing stops a change built on an old base from being tested by that base's older script.
 - **Not applied:** letting the server wait and land by itself. It is decision 2 of the proposal.
 
 ## Security
