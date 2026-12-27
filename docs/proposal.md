@@ -103,7 +103,7 @@ The git objects of a change go into the copy before its branch moves, and the br
 
 ### Interfaces for programs and people
 
-**The API** is remote calls over HTTP with JSON, `POST /v1/<operation>`, from the same table as the MCP tools. It is not REST, because the operations are verbs such as `land`. It is not GraphQL, because the cost of a free query is hard to bound and HTTP caches do not see it. It is not gRPC either, because MCP needs the JSON form in any case, and agents, scripts and browsers can call it directly.
+**The API** is remote calls over HTTP with JSON, `POST /v1/<operation>`, from the same table as the MCP tools. It is not REST, because the operations are verbs such as `land`. It is not GraphQL, because the cost of a free query is hard to bound and HTTP caches do not see it. It is not gRPC either, because MCP needs the JSON form in any case, and agents, scripts and browsers can call it directly. MCP itself also stays on its two standard transports, stdio and HTTP. Google has proposed gRPC as a third, but it is not part of the standard, and there is no Go version that we could find. If the clients our users have start to support it, it is one more listener on the same table.
 
 **Inside the server it is gRPC, from step 1.** Everything that crosses from one of our own processes to another uses one internal gRPC service. Its first caller is the git push hook in step 4, which runs as a separate process; the second is a server that forwards a write to a repository's home in step 6. Until step 4 the server calls the service in its own process, and the tests also run it over a real connection, so the later split changes no interface. It has its own socket or port, never the public one, and can change with every release.
 
