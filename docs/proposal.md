@@ -17,9 +17,11 @@ The server keeps history in its own format: changesets as rows, with trees, hist
 
 The aim is a base that forge products can be built on, as GitHub and GitLab were built on git. The design follows Scion, the system Anthropic described in October 2026 and has not released. It adds git compatibility and an open protocol, and it treats branches as ordinary, where Scion discourages them.
 
+This proposes the full product, not a first version. All steps of the plan are in scope; they are the order of work.
+
 Go and an MCP-first API are requirements set by the project owner. The group is asked to agree on the direction and to decide the six questions at the end.
 
-Terms: a *changeset* is one commit, stored as the files it changed. To *land* is to have the server put a change on a branch. A *path rule* says who may change which paths. *Version 1* is the server at the end of step 4 of the plan. A *protected branch* follows the stricter push rule listed under the limits of the git interface; how a branch is marked protected is not designed yet. A *draft* is a changeset on no branch.
+Terms: a *changeset* is one commit, stored as the files it changed. To *land* is to have the server put a change on a branch. A *path rule* says who may change which paths. A *protected branch* follows the stricter push rule listed under the limits of the git interface; how a branch is marked protected is not designed yet. A *draft* is a changeset on no branch.
 
 ## Why
 
@@ -48,7 +50,7 @@ One server binary, plus an installed git (2.29 or newer) for the git interface:
 3. **Many repositories, large ones included.** A goal that is not designed yet (see risks).
 4. **Ordinary branches and tags.**
 5. **The same checks on every write**, push or land.
-6. **Identity inside the tool.** Every write records a verified principal from the caller's token. Version 1 checks static tokens set by the operator.
+6. **Identity inside the tool.** Every write records a verified principal from the caller's token. Tokens set by the operator come first; sign-in follows in step 5.
 7. **Growth by replacing the storage underneath**: SQLite, then PostgreSQL; local disk, then object storage. The git copy does not follow this path (see risks).
 8. **Open.** A published, versioned protocol and a Go client package. Not designed yet.
 
@@ -83,7 +85,7 @@ Metadata sits in SQL tables: changesets, branches and their log, rules, and the 
 
 **Branches and landing.** Moving a branch appends a row `(name, sequence + 1)`. That insert is the compare-and-swap and the audit log. To land, the server rebases the change onto the tip, checks the path rules and moves the branch, in one transaction.
 
-Version 1 refuses a land when both sides changed the same file, and the caller creates the change again on the new tip. This keeps content merge off the server at first, so a file that many changes touch, such as a lock file, is refused often. Content merge and merge commits through the tool API come later. Required checks, such as tests, come in step 5: tests write a result for a changeset, and a land on a branch that requires it is refused until it passes. The land may still rebase, so the exact result on the branch may be untested (`proposal-ci.md`).
+When both sides changed the same file, the server merges the contents. That comes in step 6, with merge commits through the tool API. Until then such a land is refused and the caller creates the change again on the new tip, so a file that many changes touch, such as a lock file, is refused often. Required checks, such as tests, come in step 5: tests write a result for a changeset, and a land on a branch that requires it is refused until it passes. The land may still rebase, so the exact result on the branch may be untested (`proposal-ci.md`).
 
 **Tool API.** Seven server tools first. `changeset_get`, `file_read`, `dir_list`, `history` and `diff` read. `changeset_create` makes a changeset from edits with no checkout, and `land` puts it on a branch. An agent that fixes a typo calls `file_read`, `changeset_create`, then `land`.
 
@@ -135,7 +137,7 @@ The first row is the fallback, and the research behind this proposal first recom
 | 3 | Import of existing git repositories, with annotated tags and submodule entries | The criteria below. **Decision point.** The format is frozen after this step. |
 | 4 | `git push` and `refs/for/<branch>`; a tool to create, move and delete branches and to create tags; repack and prune timers for the git copy | A push from an editor and an agent's change land on one branch |
 | 5 | What a forge needs. Designed: required checks (`proposal-ci.md`). Not designed yet: repository management, delivery of branch-move events, sign-in and admission callbacks, SSH, removal of leaked secrets, snapshots of the git copy, LFS and work with submodules, the published protocol and client package | An outside program creates a repository, receives the events, and refuses a push |
-| 6 | As measurements require: the checkout client, indexes for blame and history, content merge, object storage, packs generated from the native store | |
+| 6 | The checkout client, content merge and merge commits through the tool API, indexes for blame and history, object storage with several servers. Measurements set the order. Packs generated from the native store replace the git copy only if measurements call for it. | Two servers answer the tool API over one store; two changes to different parts of one file both land; an agent checks out a tree without git |
 
 Step numbers are this plan's own. `research/design.md`, the tables in `research/git-compat.md` and the reviews of 2026-12-26 use an older numbering, in which the import is step 4.
 
@@ -147,7 +149,7 @@ Step numbers are this plan's own. `research/design.md`, the tables in `research/
 
 If a criterion fails, the fallback takes over: the tool API and its tests stay; the store, the importer and the format go. Step 3 shows that the native store works, not that it beats the fallback; that comparison needs load, which comes in step 6. Push is not tested by then. If the group wants it proven first, the decision point moves to step 4.
 
-**Budget, proposed for discussion:** a time box of six to ten weeks for steps 0 to 3, for one or two engineers working with coding agents. It is not an estimate: nothing is built, and the only size figure for this plan is a guess of about 3,000 lines of Go for the git layer.
+**Budget, proposed for discussion:** a time box of six to ten weeks for steps 0 to 3, for one or two engineers working with coding agents. It is not an estimate: nothing is built, and the only size figure for this plan is a guess of about 3,000 lines of Go for the git layer. Steps 4 to 6 get their budget at the decision point, from what steps 0 to 3 cost.
 
 ## Risks and open questions
 
@@ -156,10 +158,10 @@ If a criterion fails, the fallback takes over: the tool API and its tests stay; 
 | Two interfaces on one store | The hardest part. Scion has no git interface and Pando has no native store. Mononoke does both, with its own git protocol server and not with a git copy. | Git's own programs serve the git side. Steps 2 to 4 test it. |
 | The format is permanent | Ids last for ever, and the commit header is stored in git's own syntax. | Every store is disposable until step 3 passes on real repositories. |
 | Several repositories on one server | Not designed. Open: what repositories share, what a fork costs on the git side, and who may fetch an object by hash across repositories. | Decide in step 0. The safe start: repositories share nothing. |
-| Read permission | Permission by directory conflicts with `git clone` and with fetching by hash. No design reviewed solved it. | Version 1: per repository only, checked on every read by id. |
+| Read permission | Permission by directory conflicts with `git clone` and with fetching by hash. No design reviewed solved it. | Per repository only, checked on every read by id. Permission by directory has no design. |
 | Removing a leaked secret | It changes the git id of every later commit. Old clones keep the secret, as with git today. | Pause that repository's git endpoint for the length of a rebuild, then publish the list of old and new ids. |
 | The git copy | A second copy of each repository, on local disk. It is an ordinary git repository and needs repack and prune on a timer. A probe exported the git objects of one 12 MiB repository at 105 to 238 commits a second: 1.2 to 2.6 hours for a million commits. A real rebuild also derives trees, which was not measured. | Seed new servers from snapshots. The replacement, if measurements call for it, generates packs from the native store: about 6,700 lines in a design whose review found holes. It changes no id. |
-| Scale and availability | Unmeasured. At Anthropic's figures writes are light (0.35 merges a second) and reads are the load (about 290 checkouts a second). CI keeps using git. Version 1 is one node with no failover. | Git reads scale as git does today. CI load falls only when CI moves to the tool API or the checkout client. PostgreSQL with object storage (step 6) lets several servers answer the tool API. How a land on one server updates the git copy on another is not designed. |
+| Scale and availability | Unmeasured. At Anthropic's figures writes are light (0.35 merges a second) and reads are the load (about 290 checkouts a second). CI keeps using git. Until step 6 the server is one node with no failover. | Git reads scale as git does today. CI load falls only when CI moves to the tool API or the checkout client. PostgreSQL with object storage (step 6) lets several servers answer the tool API. How a land on one server updates the git copy on another is not designed. |
 | Path rules and git merges | A token limited to some paths is refused when it pushes a branch that merged main, because the merge carries main's changes. | Open. The reviewers' first fix let such a token restore an old version of any file. With one more condition, that the path is unchanged on the pusher's side since the two branches split, an emulation refused that attack (`research/dev-styles.md`). |
 
 **Limits of the git interface**, for decision 2:
