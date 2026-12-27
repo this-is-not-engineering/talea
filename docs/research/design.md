@@ -18,7 +18,7 @@ One static binary, `tal`, with subcommands `tal serve`, `tal mcp` and `tal check
 
 ## 1. MCP is the API
 
-- One Go table of typed functions. Each row registers an MCP tool and `POST /v1/<name>`. The command line calls `/v1`, so there is one handler per operation.
+- One Go table of typed functions. Each row registers an MCP tool and `POST /v1/<name>`. The command line calls `/v1`, so there is one handler per operation. Calls between our own processes are gRPC (`interfaces.md`).
 - MCP revision 2026-07-28 has no sessions and no `initialize` handshake, so any replica can answer any call.
 - Serve with `StreamableHTTPOptions{Stateless: true, JSONResponse: true}`.
 - Set `SupportedProtocolVersions: []string{"2026-07-28"}`. For older versions the SDK skips header validation and accepts JSON-RPC batches.

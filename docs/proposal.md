@@ -103,7 +103,9 @@ The git objects of a change go into the copy before its branch moves, and the br
 
 ### Interfaces for programs and people
 
-**The API** is remote calls over HTTP with JSON, `POST /v1/<operation>`, from the same table as the MCP tools. It is not REST, because the operations are verbs such as `land`. It is not GraphQL, because the cost of a free query is hard to bound and HTTP caches do not see it. gRPC is left open: MCP needs the JSON form in any case, file contents never pass through JSON, and at scale the load is in reading storage, not in encoding. The operations are plain Go structs, so gRPC can be added beside JSON, first between our own servers in step 6, if a profile shows encoding to matter.
+**The API** is remote calls over HTTP with JSON, `POST /v1/<operation>`, from the same table as the MCP tools. It is not REST, because the operations are verbs such as `land`. It is not GraphQL, because the cost of a free query is hard to bound and HTTP caches do not see it. It is not gRPC either, because MCP needs the JSON form in any case, and agents, scripts and browsers can call it directly.
+
+**Inside the server it is gRPC, from step 1.** Everything that crosses from one of our own processes to another uses one internal gRPC service. Its first caller is the git push hook in step 4, which runs as a separate process; the second is a server that forwards a write to a repository's home in step 6. Until step 4 the server calls the service in its own process, and the tests also run it over a real connection, so the later split changes no interface. It has its own socket or port, never the public one, and can change with every release.
 
 **The protocol** is `v1beta` from step 1 and `v1` at the end of step 5, once a program outside this project has used it. Within `v1` changes only add. The OpenAPI description, the Go client package and the `tal` commands come from the same table.
 
@@ -163,7 +165,7 @@ The first row is the fallback, and the research behind this proposal first recom
 | Step | Built | Shown working |
 |---|---|---|
 | 0 | The format as a draft: encoding, ids, the mapping to git ids, test vectors checked with git. The repository model of `research/repositories.md`, as tables and tests of who can read what. A few days on Gitaly and git-ai, to settle whether either can be the base of the fallback. | The vectors pass |
-| 1 | Store on SQLite and PostgreSQL, the tools that create and read, each with a repository argument, the same as `tal` commands, `v1beta`, token check, backup and restore | An agent commits and reads over MCP with no checkout |
+| 1 | Store on SQLite and PostgreSQL, the tools that create and read, each with a repository argument, the same as `tal` commands, `v1beta`, the internal gRPC service, token check, backup and restore | An agent commits and reads over MCP with no checkout |
 | 2 | Branches, landing, path rules, history, diff; the git copy, served read-only | An agent lands a change; `git clone`, `git pull` and `git clone --depth 1` show it |
 | 3 | Import of existing git repositories, once or following the old host, with annotated tags and submodule entries | The criteria below. **Decision point.** The format is frozen after this step. |
 | 4 | `git push` and `refs/for/<branch>`, over HTTPS and SSH; a tool to create, move and delete branches and to create tags; repack and prune timers for the git copy | A push from an editor and an agent's change land on one branch |

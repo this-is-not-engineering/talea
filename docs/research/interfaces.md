@@ -17,17 +17,39 @@ It is called `v1beta` from step 1, and `v1` when step 5 ends, once a program out
 
 ## Which kind of API
 
-Remote calls over HTTP with JSON: `POST /v1/<operation>`. It is not REST, not GraphQL and not gRPC. File contents are the exception: they are plain `PUT` and `GET`.
+Remote calls over HTTP with JSON: `POST /v1/<operation>`. It is not REST, not GraphQL and not gRPC. File contents are the exception: they are plain `PUT` and `GET`. This is the public API; calls between our own processes are gRPC, see below.
 
 | Style | Verdict |
 |---|---|
 | REST | No. The operations are verbs, such as `land` and `diff`, and MCP needs named operations with an input. REST would be a second shape of the same thing. |
 | GraphQL | No. It lets the caller compose any query, so the cost of one is hard to bound, and HTTP caches do not see it. It suits a web page over many related objects; a forge product can put it in front. |
-| gRPC | Not now. It saves encoding time and gives typed streams. MCP is JSON-RPC, so the JSON form is needed in any case, and browsers cannot call gRPC without a proxy or gRPC-Web. |
+| gRPC | Not in public. MCP is JSON-RPC, so the JSON form is needed in any case, and browsers cannot call gRPC without a proxy or gRPC-Web. Used inside. |
 
-What limits speed at a large scale is reading: file contents, trees and history. Those are answered by an HTTP cache with the content hash as the `ETag`, by many servers over one store, and by fewer round trips, such as several paths in one `file_read`. Large bytes never pass through JSON, where gRPC would win most. In a small measurement on 2026-12-27, encoding a directory of 100 entries as JSON in Go took 36 microseconds, decoding it 69, and a whole local HTTP call 126. A database read or a network hop costs more than that. Protobuf was not measured beside it.
+What limits speed at a large scale is reading: file contents, trees and history. Those are answered by an HTTP cache with the content hash as the `ETag`, by many servers over one store, and by fewer round trips, such as several paths in one `file_read`. Large bytes never pass through JSON, where gRPC would win most. In a small measurement on 2026-12-27, encoding a directory of 100 entries as JSON in Go took 36 microseconds, decoding it 69, and a whole local HTTP call 126. A database read or a network hop costs more than that. Protobuf is measured in the next section.
 
-gRPC stays open. The operations are Go structs in one table, so a second encoding is an addition and not a change. `connect-go` serves gRPC, gRPC-Web and JSON from one handler on the standard HTTP server (its documentation, read as search excerpts), at the price of `.proto` files as the source of the structs. The place where it would pay first is between our own servers in step 6, which no client sees. The trigger is a profile in which encoding is a large part of the time.
+If products ever ask for public gRPC, `connect-go` v2.2.0 serves it and JSON from one handler. In a probe a stock `grpc-go` client and a plain JSON `POST` both worked against one such server, errors and a stream of events included.
+
+## Between our own processes: gRPC from step 1
+
+Decided by the project owner on 2026-12-27: gRPC from day one, for internal calls only.
+
+- One internal service, described in a `.proto` file and served with `grpc-go`. The public operations stay Go structs and do not come from this file.
+- Who calls it:
+
+| Caller | Calls | Step |
+|---|---|---|
+| The server itself, in its own process | The write path: create a changeset, land, move branches | 1 |
+| The git push hook, a child process of git, over a unix socket | The checks and the branch move of a push | 4 |
+| Another server, over TCP | A write forwarded to the repository's home | 6 |
+
+- With one server there is nothing to send over a network before step 4. A call in the same process is a Go method call on the generated interface, without encoding. The tests run the same calls over a real connection as well, so that the split is proven early.
+- Not on it: git traffic for another server's repository, which is forwarded as HTTP or SSH bytes; and `tal runner`, which stays on the public HTTP calls, because any script must be able to be a runner.
+- **Security.** It has its own socket or port and never shares the public one. The unix socket is readable only by the server's account. Between servers it needs TLS with a certificate on both sides. A forwarded write carries the principal and rights that the first server verified, so whoever can call this service can act as anybody.
+- It is not a published protocol. A rolling upgrade runs two releases side by side, so fields are only added within one release step; `buf breaking` checks this, and in a probe it reported a changed field type.
+- Paths are `bytes` in it. A `string` field refused a path that is not valid UTF-8 in the probe.
+- Permanent ids never depend on protobuf. The hashed encoding stays the hand-written one.
+
+Measured on 2026-12-27 on one machine, for a directory of 100 entries: encoding took 10 microseconds with protobuf and 33 with Go's JSON package; the message was 5.9 KB against 10.4 KB; a whole call took 145 microseconds over a unix socket and 156 over local TCP. These are small numbers beside a database read. The gain is a typed, checked contract and streams, more than speed.
 
 ## Size of a tool result
 
@@ -80,4 +102,4 @@ An import by URL makes the server open a connection on a caller's word. It needs
 
 ## Not checked
 
-The SSH server, OpenAPI generation from the structs, the size of `tal`, and an import of a large repository. No LFS repository was tried.
+The internal service was tried only as a probe with one read call: no certificates, no hook and no second server. The SSH server, OpenAPI generation from the structs, the size of `tal`, and an import of a large repository. No LFS repository was tried.

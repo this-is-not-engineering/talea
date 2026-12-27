@@ -31,7 +31,7 @@ It was gathered on 2026-12-26, and the files from `improvements-check.md` down o
 | `ci.md` | The survey of CI engines and runners, the first CI design and its review. |
 | `proposal-ci-review.md` | The review of `../proposal-ci.md` and of the changes of 2026-12-27 to `../proposal.md`. |
 | `repositories.md` | The repository model: forks, who may read what, the home server of a repository. With probes of a leak between forks. |
-| `interfaces.md` | The published protocol and why it is not REST, GraphQL or gRPC; SSH; the `tal` command for people; import, what it keeps and what it drops. |
+| `interfaces.md` | The published protocol and why it is not REST, GraphQL or gRPC; gRPC between our own processes; SSH; the `tal` command for people; import, what it keeps and what it drops. |
 | `ci-prototype/` | A throwaway prototype of the check table, the gate and the runner. A probe, not product code. |
 
 ## Goal
