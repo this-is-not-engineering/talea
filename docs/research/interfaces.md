@@ -29,6 +29,19 @@ What limits speed at a large scale is reading: file contents, trees and history.
 
 If products ever ask for public gRPC, `connect-go` v2.2.0 serves it and JSON from one handler. In a probe a stock `grpc-go` client and a plain JSON `POST` both worked against one such server, errors and a stream of events included.
 
+### MCP over gRPC
+
+Checked on 2026-12-27, after the project owner shared links. It changes nothing for now: MCP stays on its two standard transports.
+
+- [Google proposed it](https://cloud.google.com/blog/products/networking/grpc-as-a-native-transport-for-mcp) in January 2026, for companies whose services already speak gRPC and would otherwise need a translating proxy. Talea has no such services: one table of Go functions already serves MCP and `/v1`. The post gives no measurements of its own.
+- The MCP maintainers [keep two official transports](https://blog.modelcontextprotocol.io/posts/2025-12-19-mcp-transport-future/), stdio and Streamable HTTP. Others are custom. The proposal for pluggable transports, [SEP-2598](https://github.com/modelcontextprotocol/modelcontextprotocol/pull/2598), was deferred in May 2026 and has a revised draft.
+- Clients decide this. The MCP page of Claude Code does not mention gRPC, so an agent there could not connect to such a server.
+- [JSON-RPC 2.0](https://www.jsonrpc.org/specification) defines messages and leaves the transport open, but the data format is JSON. The Go SDK v1.9.1 has a `Transport` interface that carries JSON-RPC messages. gRPC under it would therefore wrap JSON, with no gain from protobuf encoding.
+- [Google's protobuf definitions](https://github.com/GoogleCloudPlatform/mcp-grpc-transport-proto) follow MCP 2026-07-28. We found a Python transport and no Go one.
+- [`mcp-grpc-transport`](https://github.com/danielsmithdevelopment/ClawQL/tree/main/packages/mcp-grpc-transport) from ClawQL is TypeScript, so it cannot be used here. Its page says 1.0.0, while npm has 0.2.0 from May 2026.
+
+Look again when a client that our users have can connect over gRPC, or when a Go transport is released. It would then be one more listener on the same table.
+
 ## Between our own processes: gRPC from step 1
 
 Decided by the project owner on 2026-12-27: gRPC from day one, for internal calls only.
