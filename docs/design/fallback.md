@@ -64,14 +64,18 @@ All on one machine with 4 cores and a load of 4 to 12 from other work, on git's 
 | File | In the fallback |
 |---|---|
 | [access.md](access.md) | Stays. A path rule compares trees instead of reading `changeset_files`. |
-| [events.md](events.md) | Stays, with the import and the living beside another forge. An import is a fetch and a check, without conversion. |
+| [events.md](events.md) | Stays, with the living beside another forge. |
+| [import.md](import.md) | An import is a fetch and a check, without conversion. |
+| [git-side.md](git-side.md) | Clone, fetch and the two hooks stay. A push is not converted. The object writer becomes `Write`. |
 | [merging.md](merging.md) | Stays. Its reader of trees and its writer of objects change. |
 | [reading.md](reading.md) | Paths, limits, cursors, tools, search and diff stay. The graph is filled from git. History of a path and blame use git. |
+| [writing.md](writing.md) | The rules for the input, the edits and the uploads stay. Its last steps write git objects in place of rows. |
+| [checks.md](checks.md), [../proposal-ci.md](../proposal-ci.md) | Stay. The tar comes from `git archive`. |
+| [quality.md](quality.md) | Stays. The rules about native rows go. `git fsck` takes their place. |
 | [servers.md](servers.md) | Stays for one server. With several servers see "Several servers". |
 | [large-files.md](large-files.md) | Stays. `contents`, `uploads` and `lfs_objects` stay, for uploads and LFS objects only. |
-| [../proposal-ci.md](../proposal-ci.md) | Stays. The tar comes from `git archive`. |
 | [removal.md](removal.md) | The pause, the block list, the scan and the lookup by old id stay. The new native values are dropped. All ids change. |
-| [checkout.md](checkout.md) | `tal mcp` stays. The checkout client does not: its manifests are native trees. Partial clone and sparse checkout take its place. |
+| [checkout.md](checkout.md) | `tal mcp` stays. The checkout client does not: its lists come from native trees. Partial clone and sparse checkout take its place. |
 | [format.md](format.md), [storage.md](storage.md) | Dropped, except accounts, repositories, refs, moves, drafts, uploads, jobs and backup. |
 
 ### Data
@@ -161,9 +165,9 @@ The steps of `merging.md` stay. Step 7 there becomes `Write`. `moveRefs` and `sy
 
 ### Pushing and importing
 
-A push keeps the two hooks of `servers.md`. The server reads the new commits for rights, path rules, authors and sizes. It converts nothing.
+A push keeps the two hooks of `git-side.md`. The server reads the new commits for rights, path rules, authors and sizes. It converts nothing.
 
-An import fetches into staging, runs the checks of `events.md`, moves the directory into place, and writes `refs` and `ref_moves`. All ids are the ids of the source by construction.
+An import fetches into staging, runs the checks of `import.md`, moves the directory into place, and writes `refs` and `ref_moves`. All ids are the ids of the source by construction.
 
 ### Repack without losing drafts
 
@@ -234,19 +238,19 @@ Equal tips prove equal history, because each id covers all its ancestors.
 |---|---|---|---|
 | 5 | Rebuild of the git copy | The start in row 1: time until `git ls-remote $DST` answers | More than 8 hours for our largest repository |
 | 6 | Disk | `du -sb contents git/<repo>`, plus the size of the database, against `du -sb` of a fresh bare clone | More than 10 times |
-| 7 | Reading | `tal bench read $DST` | p95 of `file_read` above 10 ms, or p95 of `history` with a path above 160 ms. The second means: not better than git. |
-| 8 | Writing | `tal bench write $DST` | p95 above 100 ms for a create, or above 150 ms for a land |
+| 7 | Reading | `tools/load -fixed`, one caller | p95 of `file_read` above 10 ms, or p95 of `history` with a path above 160 ms. The second means: not better than git. |
+| 8 | Writing | The same | p95 above 100 ms for a create, or above 150 ms for a land |
 | 9 | Need | Ask: does a repository need more than one server within a year? Must ids stay after a removal? | Both answers are no |
 
-`tal bench` does not exist. It is a small program that calls `/v1` with a fixed list of files and prints p50, p95 and calls per second. Step 2 needs it anyway to find slow calls. It knows nothing about storage, so it measures the fallback too.
+`tools/load` is the program under "The load test" in [quality.md](quality.md). It speaks only `/v1` and knows nothing about storage, so it measures the fallback too. `quality.md` also says how each number is made, and its gates use the same limits. If one changes here, it changes there.
 
 Row 9 is the most important. If all other rows pass and both answers are no, the native store works but nobody needs it.
 
 ## What the switch costs
 
-**Do three things now.** They are cheap today and expensive later.
+**Three rules of the design keep the switch cheap.** They cost little today and much later.
 
-1. **Ids are opaque in the protocol.** The description of `/v1` and of the tools says: an id is a text of hex digits, compare it only for equality, do not test its length. A client then survives the switch.
+1. **Ids are opaque in the protocol.** A client compares an id only for equality and does not test its length (`reading.md`). So it survives the switch.
 2. **Only the package `store` names the tables** `changesets`, `changeset_parents`, `changeset_files`, `contents`, `trees`, `changeset_trees`, `git_trees`, `tags`, `git_ids` and `reached`. Other packages call its functions. One test searches the source for the names. No interface is needed: the fallback replaces the package.
 3. **The tests of the tools speak only `/v1` and MCP.** They then judge both stores.
 
@@ -313,14 +317,12 @@ If the group moves the decision after step 4, people have pushed by then. The sa
 
 ## Needs from other parts
 
-- **reading.md:** say that ids are opaque for clients. The rule about 64 digits is a rule of the server.
-- **storage.md:** the rule that only the package `store` names its tables.
-- **proposal.md:** the results of this file, see Conflicts. `tal bench` in step 2.
+- **quality:** the test that searches the source for the table names.
 
 ## Conflicts
 
 1. `proposal.md` says that **only** the native store gives a disposable git copy, a backup of database and bucket alone, and branch moves and verified identity as rows. That is too strong. With `git_packs` the fallback has all of these. What only the native store gives: any server answers any read and creates drafts, ids stay after a removal, and history and blame are fast.
-2. `proposal.md` says that Gitaly and git-ai were not evaluated, and plans some days for it in step 0. This file did it.
+2. `proposal.md` says that Gitaly and git-ai were not evaluated, and plans some days for it in step 0. This file did it, so step 0 does not need them.
 
 ## Checked and not checked
 

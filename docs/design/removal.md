@@ -15,8 +15,8 @@ Nothing here is built. `[P]` marks what a probe showed; see the last section.
 | The usual input is the secret text itself. The server finds all places and replaces only that text. | If 30 versions of `config.yml` hold the key, all 30 stay useful without it. | Only "erase this file". It stays possible. |
 | Lands go on during the rewrite. Git waits. | The tool API can hide one file. A git clone cannot: it needs every object. | Stopping all work for hours. |
 | New values are prepared beside the old ones and exchanged in one transaction. | A crash before it changes nothing. A crash after it needs only the clean-up. | Changing rows step by step. |
-| The new git copy is made from the old one plus the changed objects. | Most objects stay. The result was equal to `git filter-repo`, id by id `[P]`. | A full export from the native rows. It is the way back if the old copy is lost. |
-| **No public list of old and new git ids.** A caller sends an old id and gets the new one. | An old git id is a hash over the removed bytes. With a list, any reader could test guesses. | The list that `git-compat.md` promised. See "Conflicts". |
+| The new git copy is made from the old one plus the changed objects. | Most objects stay. The new ids were equal to those of `git filter-repo` `[P]`. | A full export from the native rows. It is the way back if the old copy is lost. |
+| **No public list of old and new git ids.** A caller sends an old id and gets the new one. | An old git id is a hash over the removed bytes. With a list, any reader could test guesses. | The list that `../proposal.md` promises. See "Conflicts". |
 | An old clone is refused by commit id, by content id, and by a fingerprint of the removed text. | Each one catches a case that the others miss. | Only the first. A person who edits the old file could bring the key back `[P]`. |
 | An LFS object is deleted without a rewrite. | History has only the pointer. No git id changes. | Treating it like an ordinary file. |
 
@@ -27,11 +27,11 @@ Nothing here is built. `[P]` marks what a probe showed; see the last section.
 - A **mask** is what stands there afterwards. Default `***REMOVED***`.
 - **Affected** changesets are those that hold a target, and all their descendants.
 
-How an erased part looks in the native format, with salts, tokens and the table `erased`, is defined in `format.md`. This file decides when and by whom it happens.
+How an erased part looks in the native format, with salts, tokens and the columns of the table `erased`, is defined in `format.md`. This file decides when and by whom it happens.
 
 ## Data
 
-It uses the rules at the top of `schema.sql`. All of it loads on SQLite and PostgreSQL `[P]`.
+It uses the rules at the top of `schema.sql`. It loads on SQLite and PostgreSQL `[P]`.
 
 ```sql
 CREATE TABLE removals (                  -- one row for each request and pool
@@ -40,7 +40,7 @@ CREATE TABLE removals (                  -- one row for each request and pool
   pool_id      BYTEA  NOT NULL,          -- no foreign key: the row outlives the pool
   repo_id      BYTEA,                    -- set: a block by a repo_admin, for this repository only
   state        TEXT   NOT NULL,          -- 'blocked', 'running', 'done', 'cancelled'
-  phase        TEXT   NOT NULL,          -- 'scan', 'ready', then 'rewrite', 'copies', 'switch', 'open', 'purge', ''
+  phase        TEXT   NOT NULL,          -- 'scan', 'ready', then 'rewrite', 'copies', 'hold', 'switch', 'open', 'purge', ''
   position     BYTEA,                    -- where the phase goes on after a crash
   whole_repo   BIGINT NOT NULL,          -- 1: every read of the repositories is refused meanwhile
   plan_id      BYTEA,                    -- SHA-256 over the sorted targets and repositories; set with 'ready'
@@ -61,7 +61,7 @@ CREATE TABLE removal_targets (           -- the block list; server only, never s
   target_id    BYTEA  NOT NULL,          -- content id, content id, changeset id, tag id, SHA-256 of the component
   pool_id      BYTEA  NOT NULL,
   replacement  BYTEA,                    -- new content id, NULL, new tail, new tag tail, new component
-  PRIMARY KEY (removal_id, kind, target_id)
+  PRIMARY KEY (removal_id, pool_id, kind, target_id) -- a pool split off gets copies of the rows
 ) /*sqlite WITHOUT ROWID, STRICT */;
 CREATE INDEX removal_targets_by_id ON removal_targets (pool_id, kind, target_id);
 
@@ -110,9 +110,21 @@ CREATE TABLE retired_git_ids (           -- old ids of commits and tags; server 
   removal_id   BYTEA  NOT NULL REFERENCES removals (removal_id),
   PRIMARY KEY (pool_id, git_id)
 ) /*sqlite WITHOUT ROWID, STRICT */;
+
+CREATE TABLE erased (
+  pool_id          BYTEA  NOT NULL REFERENCES pools (pool_id),
+  object_id        BYTEA  NOT NULL,      -- changeset_id or tag_id; no foreign key, whoever deletes the object deletes this row
+  removal_id       BYTEA  NOT NULL,      -- the last removal that changed this object; no foreign key, tal verify checks it
+  record           BYTEA  NOT NULL,      -- the bytes that hash to object_id
+  tail_salt        BYTEA,                -- NULL: this part is erased
+  changes_salt     BYTEA,                -- NULL: erased; always NULL for a tag
+  git_tree_salt    BYTEA,                -- NULL: erased, or the record has no such part
+  signed_tail_salt BYTEA,                -- NULL: erased, or the record has no such part
+  PRIMARY KEY (pool_id, object_id)
+) /*sqlite STRICT */;
 ```
 
-`request` holds the literal in clear text while the removal runs. That is no loss: until the end, the same database or store holds the secret itself. The job needs the text again after a crash. It is set to NULL in the transaction that sets `done` or `cancelled`.
+`request` holds the literal in clear text while the removal runs. That is no loss: until the end, the same database or store holds the secret itself. The job needs the text again after a crash. It is set to NULL in the transaction that sets `done` or `cancelled`. Targets, prints and retired ids stay after `done`, because they keep the text out. When a pool is split later, the new pool gets copies of them (`storage.md`).
 
 After a second removal an old id still leads to the present one, because `native_id` never changes.
 
@@ -121,11 +133,11 @@ After a second removal an old id still leads to the present one, because `native
 ```
             removal_create                removal_start
   (nothing) ─────────────► blocked/scan ─► blocked/ready ─────────────► running ─► done
-                               │                │                       rewrite, copies,
+                               │                │                       rewrite, copies, (hold,)
                                └── removal_cancel ──► cancelled         switch, open, purge
 ```
 
-`removal_cancel` works only in `blocked`. After `removal_start` there is no way back. An operator who made a mistake lets it finish.
+`removal_cancel` works only in `blocked`. After `removal_start` there is no way back. If it was started by mistake, it still runs to its end.
 
 ## Operations
 
@@ -133,21 +145,21 @@ None is an MCP tool. An agent would put the secret into its context, and its own
 
 | Operation | Input | Output | Right | Errors | Step |
 |---|---|---|---|---|---|
-| `removal_create` | `repo`, or `from`: a block that a `repo_admin` made; one or more of `literals: [{find, mask?, keep_out?}]`, `files: [{path, rev?}]`, `changesets: [id]`, `tags: [name]`; `whole_repo?`; `all_pools?`; `reason` | `removal_id`, what is blocked now | `repo_admin` for the own repository; `server_admin` for the pool | `invalid`, `too_large` | 5 |
+| `removal_create` | `repo`, or `from`: a block that a `repo_admin` made; one or more of `literals: [{find, mask?, keep_out?}]`, `files: [{path, rev?}]`, `changesets: [id]`, `tags: [name]`; `whole_repo?`; `all_pools?`; `reason` | `removal_id`, what is blocked now | `repo_admin` for the own repository; `server_admin` for the pool | `invalid`, `too_large`, `rate_limited`; `conflict` with the id of the open block if the caller has one for this repository: use `from` | 5 |
 | `removal_get` | `removal_id`, `cursor?` | State, phase, progress, `last_error`, `plan_id`, and the plan: places, counts, repositories, warnings. A `repo_admin` sees only what the own repository holds. | The same | `not_found` | 5 |
 | `removal_list` | `repo?`, `cursor?` | Rows without `request` | The same | | 5 |
 | `removal_start` | `removal_id`, `plan_id`: what the caller has read | State | `server_admin` | `conflict` if the plan has changed, or for a block of one repository | 5 |
 | `removal_cancel` | `removal_id` | State | Who created it, or `server_admin` | `conflict` when it runs | 5 |
-| `git_id_lookup` | `repo`, `ids`: at most 1,000 old or present git ids | For each: `new_id` if it was replaced, else nothing | `read` | | 5 |
+| `git_id_lookup` | `repo`, `ids`: at most 1,000 old or present git ids | For each: `new_id` if it was replaced, else nothing | `read` | `rate_limited` | 5 |
 
 Input rules:
 
 - A literal has 6 bytes to 16 KiB. It may contain line feeds, for a private key. At most 100 in one request. Longer ones are applied first.
 - A mask has at most 200 bytes, no line feed, NUL, `<` or `>`, and does not contain any of the literals. For a person, a good mask is `Former member`.
-- `keep_out` stores a fingerprint, so that the text is refused in future. Default: yes from 12 bytes on. Set it to `false` for a person's name, or nobody can ever write that name again in this pool.
+- `keep_out` stores a fingerprint, so that the text is refused in future. Default: yes from 20 bytes on, because a fingerprint of a short text lets a writer guess it (see "Security"). Use `true` for a shorter text only if it is random. Use `false` for a person's name, or nobody can ever write that name again in this pool.
 - `files` with `rev` means the content at that place. Without `rev` it means **every version** of the path, for example a `.env` that was committed many times. The whole content is replaced by `erased <token>`.
 - `changesets` erases the whole tail of these changesets: author, committer and message.
-- `from` takes over the request of a block that a `repo_admin` made. The new removal covers the pool. The old row becomes `cancelled` in the same transaction, and nothing opens in between. So nobody has to send the secret twice.
+- `from` takes over the request of a block that a `repo_admin` made, and adds what the call brings. For `server_admin` the new removal covers the pool. A `repo_admin` can use it on the own block to add a second text. The old row becomes `cancelled` in the same transaction, and nothing opens in between. So nobody has to send the secret twice.
 - `all_pools` searches every pool of the server. Without it, `server_admin` gets the pool of `repo` and all pools that were split from it or that it was split from (`pools.split_from`). Each pool with a target gets its own row with the same `case_id`.
 
 The command reads the secret from a file or from standard input, never from the command line. There it would stay in the shell history and in the process list:
@@ -176,16 +188,19 @@ The wrapper that writes `access_changes.input` and the request log leaves out `l
 
 In one transaction:
 
-1. Insert the `removals` row, a `removal_prints` row for each literal with `keep_out`, and a `removal_targets` row for each target that is known already. `files` with a `rev` and `changesets` are known. The places of literals are not.
-2. Set `repos.mode = 'removing'` and insert a `removal_repos` row. For a `repo_admin` this is one repository. For `server_admin` it is every repository of the pool. A deleted repository gets the row, but keeps its mode, or it would become visible again.
-3. Write the event `removal`.
+1. Lock the row of the pool with `FOR UPDATE`, several pools in order of id. Then, in a new statement, read the repositories of the pool and lock them in order of id. For a `repo_admin` this is one repository. For `server_admin` it is every one. A fork that is being made at this moment needs the pool row too, so it is either in the list, or it waits and finds the mode `removing`. Without the lock on the pool the fork stayed `normal` `[P]`.
+2. Insert the `removals` row, a `removal_prints` row for each literal with `keep_out`, and a `removal_targets` row for each target that is known already. `files` with a `rev` and `changesets` are known. The places of literals are not.
+3. For each repository insert a `removal_repos` row and set `repos.mode = 'removing'`. `old_mode` is `repos.mode`, or, if another removal holds the repository, the `old_mode` in that row. A deleted repository gets the row, but keeps its mode, or it would become visible again.
+4. Append the event `removal` with the state `started` to each repository.
+
+While a removal of a whole pool is open, no repository joins the pool and none leaves it. `repo_fork` answers `unavailable`, also for a source that is open again: the fork would borrow from the old base. A job `split_pool` deletes the half-filled new pool, which may hold the secret, and starts again when the removal has ended. It does the same while a block holds the repository that it moves.
 
 Then:
 
-- **Git closes.** The git handler reads the mode at the start of each request. It answers 503 with `Retry-After: 600`. Over SSH it prints the reason and exits with 1. A clone that already runs would go on sending the secret. So each server asks every 2 seconds, in one query, for the modes of all repositories that it is sending from. It stops the git processes and the long downloads of those that are `removing`. This needs no message between servers.
-- **The tools go on**, except for the targets. Three functions are the only way to stored bytes: `openContent`, `readTail`, `readTag`. While a removal is open for the repository, each of them asks `removal_targets`, and searches what it read for the literals before it returns the first byte. So a literal is blocked everywhere at once, before the scan knows a single place. The answer is `unavailable`: "this file is blocked by removal 3f2a…". A content above 100 MiB is refused until the scan has read it.
+- **Git closes.** The git handler reads the mode at the start of each request. It answers 503 with `Retry-After: 600`. Over SSH it prints the reason and exits with 1. A clone that already runs would go on sending the secret. So each server asks every 2 seconds, in one query, for the modes of all repositories that it is sending from. It stops the git processes, the long downloads and the pushes of an outgoing mirror for those that are `removing`. This needs no message between servers.
+- **The tools go on**, except for the targets. Three functions are the only way to stored bytes: `OpenContent`, `ReadTail`, `ReadTag`. Each gets the repository and not only the pool, because a block can hold for one repository. While a removal is open for it, each function asks `removal_targets`, and searches what it read for the literals before it returns the first byte. So a literal is blocked everywhere at once, before the scan knows a single place. It returns `ErrBlocked`. The answer of `raw` is then `unavailable`: "this file is blocked by removal 3f2a…". In a call for several files only this file has `"omitted":"blocked"` (`reading.md`). A content above 100 MiB is refused until the scan has read it.
 - `history`, `diff` and search show a gap and not an error for the whole call. `tree`, which a runner uses, fails: a test on half a tree means nothing.
-- **Text columns**, such as the output of a check, go through one function on their way out. It replaces the literals of open removals.
+- **Text columns** with free text, such as the output of a check, go through one function on their way out. It replaces the literals of open removals.
 - **New data with a literal is refused**, by the prints (see "What clients see"). This also stops a merge on the server that would write a new version of the file with the secret. Literals with `keep_out: false` are not refused.
 - **HTTP caches.** `raw` and LFS answers have `Cache-Control: private, no-cache`. A cache must ask each time. The block is checked **before** the `ETag` is compared, or a 304 would confirm the old copy.
 - **Memory caches** may hold file bytes by id, because the check comes first. They may not hold the result of the check.
@@ -202,10 +217,11 @@ A job, `removal_scan`. It goes on from `position` after a crash.
 2. Look in each `changesets.tail` and `tags.tail`, in each different path component of `changeset_files`, in ref names, and in the text columns (below).
 3. For each target, find the changesets that hold it (`changeset_files_by_content`), and the repositories that reach them (`reached`, `drafts`).
 4. Find the affected changesets: read all changesets of the pool with their parents in the order of `generation`, and mark each one that holds a target or has a marked parent. One pass over 200,000 rows took 2 to 6 seconds `[P]`.
-5. Open every repository that has no affected changeset and whose git copy has none of the old objects (`git cat-file --batch-check`). If only drafts are affected, git is often open again at this point.
-6. Compute `plan_id`. Write the phase `ready`.
+5. Search the tails of all other changesets and tags for old ids of affected ones, whole or shortened. They are for the plan only.
+6. Open every repository that has no affected changeset and whose git copy has none of the old objects (`git cat-file --batch-check`), as in the phase `open`. If only drafts are affected, git is often open again at this point.
+7. Compute `plan_id`. Write the phase `ready`.
 
-The plan in `removal_get` lists, without ever repeating the literal: the paths with the number of versions, the first changeset with date and author, the branches where it is **still in the present files**, messages, tags, names, LFS objects, refs and rules that contain it, drafts, all repositories with their owners, the number of git ids that will change, how many of those commits lose a signature, and a time estimate from the speed of the scan.
+The plan in `removal_get` lists, without ever repeating the literal: the paths with the number of versions, the first changeset with date and author, the branches where it is **still in the present files**, messages, tags, names, LFS objects, refs and rules that contain it, drafts, all repositories with their owners, the number of git ids that will change, how many of those commits lose a signature, the messages from step 5, and a time estimate from the speed of the scan.
 
 Lands that name no target do not change the plan. The number of ids grows, but `plan_id` stays.
 
@@ -215,7 +231,7 @@ Warnings it gives: more than 1,000 contents match; a content is empty or is in m
 
 ### Step 7: the rewrite
 
-A job, `removal_run`. Each phase can be repeated.
+A job, `removal_run`. Each phase can be repeated. For the crash tests of `quality.md`, `fault.Point` stands after each stored `position` (`removal.scan`, `removal.rewrite`), between a finished directory and its row (`removal.copies`), before the commit (`removal.in_switch`), between the rename and the transaction (`removal.open_renamed`), and after the files are gone (`removal.purge_files`).
 
 **`rewrite`.** Prepare all new values beside the old ones.
 
@@ -223,15 +239,21 @@ A job, `removal_run`. Each phase can be repeated.
 2. For each content target, make the new content: each literal exchanged for its mask. A content with a NUL is binary, and there the whole content becomes `erased <token>`, because a mask of another length would break it. Store it like any content.
 3. For each tail or tag target, make the new tail in the same way, then check the author and committer lines with the validator. A line that is no longer valid becomes `erased <erased>` with the old time.
 4. For each `name` target, the whole component becomes `erased-<token>`.
-5. In the order (`generation`, `changeset_id`), for each affected changeset: rewrite its root tree, its changes and its tail as "Rewriting" in `format.md` says. In the tail, exchange each run of 40 hex digits that is the old id of a changeset already done for the new id. (A commit on an unaffected branch keeps such text. A change there would give new ids to that branch too.) Compute the git id. Write one row in `removal_rewrites`. Commit every 1,000 rows and store `position`.
+5. Take the affected changesets in the order (`generation`, `changeset_id`). A row in `removal_rewrites` means done. Before one, do the affected changesets that it needs and that are not done: its parents, and those whose old id its message names. For each: rewrite its root tree, its changes and its tail as "Rewriting" in `format.md` says, with the rule there for two commits that get the same git id. Exchange the old ids in the message, as below. Compute the git id. Write the row. Commit every 1,000 rows and store `position`.
 6. The same for each tag on an affected changeset.
-7. Search the changesets, contents and texts that were created since the scan, and repeat steps 2 to 6 for what is affected. Do this until a round finds fewer than 100. This also finds a `keep_out: false` name that someone used meanwhile.
+7. Search the changesets, contents and texts that were created since the last search, and repeat steps 2 to 6 for what is affected. Stop when a round finds fewer than 100, and after three rounds in any case. This also finds a `keep_out: false` name that someone used meanwhile.
+
+**Old ids in messages.** An old id that stays is a test for guesses, because everything else about the commit is still there. From a masked file and 12 digits of the old id in a later message, a Python loop found a password of 6 digits in under 2 seconds `[P]`. So in the message of a rewritten commit or tag, take each run of 7 to 40 hex digits that no other hex digit touches. If it is the start of exactly one commit or tag id of the pool, and that id gets replaced, write the same number of digits of the new id. A letter may stand before it, as in `v2.1-14-g1a2b3c4`, and capitals count too.
+
+The order in step 5 matters. In git's own repository 10,753 ids stand in messages, and 239 of them name a commit with a higher `generation`, for example after a cherry-pick `[P]`. Without the extra rule those stay. The rule has no circle, because a hash can only name what was there before it. If a short id makes a circle by chance, it stays.
+
+A message on a branch that is not affected keeps an old id, because a change there would give new ids to that branch too. The plan lists these messages. To change them as well, name the id as a literal with `keep_out: false`.
 
 New tree nodes and contents are inserted at once. They have new ids, so they disturb nobody.
 
 **`copies`.** Before this phase starts, the server writes `removals/<case_id>.json` next to the pool's contents, **outside the database**. It holds the targets and the prints. For each content and tail it holds a list of offset, length and new text, so that the new bytes can be made again from the old ones. It has no literal. See "Snapshots, backups and restore".
 
-1. **The base** of the pool, if it holds an old object. One server builds it, and the others fetch it from object storage as usual. A base stores the list of its tips in the file `tips`.
+1. **The base** of the pool, if it holds an old object. One server builds it, and the others fetch it from object storage as usual. The tips of a base are in its file list (`servers.md`).
 2. **Each repository** in `removal_repos` that is `closed`. Its home does it.
 3. When it is complete, set `state = 'built'`.
 
@@ -255,37 +277,49 @@ Step 2 repacks because git does not look for deltas between objects that lie in 
 
 If the old directory is lost or damaged, the copy is built from the native rows after the switch, like every lost copy.
 
+**`hold`.** Do step 7 of `rewrite` again. In normal work a round or two find a few changesets, and the phase goes on to `switch`. If the third round still finds 100 or more, somebody creates them faster than the job can follow. Then the job locks the pool row for a moment, so that open creates end, and sets the phase `hold`. From now on a new changeset whose parent has a row in `removal_rewrites` is refused with `unavailable`, also when a `land` would make it. One more round finds the rest.
+
 **`switch`.** One transaction:
 
-1. Lock the row of the pool with `FOR UPDATE`, then the rows of its repositories in order of id. Whoever creates a changeset reads `pools.salt_key` first, `FOR KEY SHARE`, in its transaction. So no changeset can be half created with an old parent id `[P]`.
+1. Lock the row of the pool with `FOR UPDATE`, then the rows of its repositories in order of id with `FOR NO KEY UPDATE`. Whoever creates a changeset reads `pools.salt_key` first, `FOR KEY SHARE`, in its transaction. So no changeset can be half created with an old parent id `[P]`.
 2. Do step 7 of `rewrite` for the last few changesets.
 3. Insert the old git ids into `retired_git_ids`.
-4. Copy record and salts from `removal_rewrites` into `erased`.
+4. Copy record and salts from `removal_rewrites` into `erased`, with this `removal_id`.
 5. Update `changesets` (`git_id`, `tree_id`, `git_tree_fix`, `tail`), the rows in `changeset_files` and `changeset_trees` where they changed, and `tags`.
-6. For each repository that is still `closed` or `built`: raise `repos.removal_no`, and delete its rows in `snapshots`, bundles included. Register the new base under the new number. Set the phase `open`.
+6. For each repository that is still `closed` or `built`: raise `repos.removal_no`, and delete its rows in `snapshots`. Delete the row of the old base, which is found by `pool_id`, because its `repo_id` may be gone. Register the new base under the new number. Set the phase `open`.
 
-It took 40 to 45 seconds for 200,000 changesets, on a busy machine `[P]`. Writers wait up to 10 seconds and then get `unavailable`. Readers of PostgreSQL do not wait.
+It took 40 to 45 seconds for 200,000 changesets, on a busy machine `[P]`. The transaction sets `statement_timeout = 0` for itself. Writers wait 5 seconds, on SQLite 10, and then get `unavailable`. Readers do not wait.
 
 Branch rows and `ref_moves` name native ids, so they do not change. Checks, approvals, landed rows and origins stay valid.
 
 **`open`.** For each repository, on its home, when its row is `built`:
 
 1. Bring the new directory up to date with the ordinary function that repairs a copy that is behind. It adds what was landed since `copies`.
-2. Run check 6 again. Rename the directory into place.
-3. In one transaction: `repos.mode = old_mode`, `removal_repos.state = 'open'`.
+2. Run check 6 again. Under the maintenance lock, rename the directory to the place for the present epoch (`servers.md`). After a crash it may be there already.
+3. In one transaction: `removal_repos.state = 'open'`, and `repos.mode = old_mode` if no other removal holds the repository.
 
 Git is open again. The tools show the masked text since the switch. Between `switch` and `open` a land still works, but its event waits until the new copy has it (`events.md`).
 
 **`purge`.**
 
-1. Delete the old git directories, the old base, all old snapshots, bundles and bases with their files, and the rows of contents and trees that nothing names now. Delete the files of the contents, in object storage with all their versions. This does not wait for the usual age of the collector. One day later a job deletes the prefix of the old removal number again, because a slow snapshot may still have been on its way (`servers.md`).
-2. Exchange the literals in the text columns. Exchange old git ids in `events.data`. The number of an event stays.
-3. Delete `uploads` and `lfs_objects` of removed contents, and the rows of `removal_rewrites`.
-4. SQLite: `VACUUM`, then `PRAGMA wal_checkpoint(TRUNCATE)`. Without it the deleted text stayed in the file, also with `secure_delete=on` `[P]`. PostgreSQL: see "Snapshots, backups and restore".
-5. Take a new snapshot of each copy.
-6. Set `request` to NULL, `state = 'done'`. Write the event.
+1. Delete the rows in `uploads` and `lfs_objects` that name a removed content or LFS object. They would keep it.
+2. Delete the old git directories, the old base, and all old snapshots with their files. Delete the rows of contents and trees that nothing names now, and the files of these contents, in object storage with all their versions. This does not wait 14 days as the collector does.
+3. Run all waiting `unlink` jobs of the pool now. A content that the collector dropped earlier has no row, so the scan did not see it, but its file is still there.
+4. Exchange the literals and the old git ids in the text columns. The number of an event stays. Delete the rows of `removal_rewrites`.
+5. SQLite: `VACUUM`, then `PRAGMA wal_checkpoint(TRUNCATE)`. Without it the deleted text stayed in the file, also with `secure_delete=on` `[P]`. The checkpoint gives no error when a reader is active: the first number in its row is then 1, and the text is still in the WAL. Repeat it until the number is 0 `[P]`. PostgreSQL: see "Snapshots, backups and restore".
+6. Take a new snapshot of each copy.
+7. Set `request` to NULL, `state = 'done'`. Append the event.
 
-**Text columns.** A Go table lists every column with free text: `events.data`, `ref_moves.ref`, `ref_moves.acting_for`, `landed.ref`, `origins.acting_for`, `checks.output`, `tokens.label`, `principals.display`, `jobs.payload`, `jobs.last_error`, `follows.problem`, `access_changes.input`, `changes.title`, `removals.reason`. A test reads the schema and fails when a `TEXT` column is neither in this table nor in a short list of columns without free text. So a new part cannot forget it. `refs.name`, `path_rules.path`, `ref_rules.pattern` and names of accounts are only **reported** in the plan: a person renames the branch or changes the rule before the start.
+One day later a job deletes the prefix of the old removal number again, because a slow snapshot may still have been on its way (`servers.md`). Every server empties its caches of trees and files within a minute after it sees the new number. A file without a row that a crash left behind goes with the weekly sweep.
+
+**Text columns.** Two Go tables name every `TEXT` column with words from callers:
+
+- **Exchanged:** `access_changes.input`, `changes.label`, `changes.target`, `checks.output`, `events.data`, `follows.problem`, `follows.skipped`, `jobs.last_error`, `jobs.payload`, `landed.ref`, `origins.acting_for`, `principals.display`, `ref_moves.acting_for`, `ref_moves.ref`, `ref_moves.request_key`, `removals.last_error`, `removals.reason`, `ssh_keys.label`, `tokens.label`.
+- **Only reported in the plan,** because they are names and rules in use. A person renames the branch or changes the rule before the start: `refs.name`, `repos.owner`, `repos.name`, `repos.default_branch`, `checks.name`, `ref_rules.pattern`, `ref_rules.check_name`, `path_rules.pattern` and `path`, `grants.pattern`, `tokens.scope`, `ssh_keys.scope`, `trusts.scope`, `trusts.claims`, `follows.url`, `principals.name`, `emails.email`, `emails.shown`, `identities.issuer`, `identities.subject`. For the data of an account there is `principal_set` with `erase` (`access.md`).
+
+A test reads the schema and fails when a `TEXT` column is in neither table nor in a short list of columns without free text. So a new part cannot forget it.
+
+In a column with JSON the search looks at the decoded strings, because `"` and a line feed are written differently there. `ref_moves.ref`, `ref_moves.request_key`, `landed.ref`, `changes.label` and `changes.target` are parts of keys, and two values could become equal under a mask. There the whole value becomes `erased <token>`, with one token for each different value.
 
 ### LFS objects
 
@@ -295,13 +329,13 @@ A clone still works when no branch has the pointer in its present files. A check
 
 ### Following another host
 
-The other host has the secret too, and would send it again. `removal_start` therefore ends the follow: its row becomes `stopped`. The plan says so. Clean the source first. When the source has new ids, start a new follow. The importer refuses commits that are in `retired_git_ids`, so a source that was not cleaned cannot undo the removal. An outgoing mirror stops as well; after the removal it must overwrite the forge once (`events.md`).
+The other host has the secret too, and would send it again. `removal_start` therefore ends the follow: its row becomes `stopped` with the reason `removal`. The plan says so. Clean the source first. When the source has new ids, start a new follow. The importer refuses commits that are in `retired_git_ids`, so a source that was not cleaned cannot undo the removal. An outgoing mirror stops as well; after the removal it must overwrite the forge once (`events.md`).
 
 ## What clients see
 
 **Fetch.** An old clone fetches the new history as a forced update. A fetch of an old commit id is refused: `upload-pack: not our ref` `[P]`.
 
-**Push from an old clone.** The client has the old commits, and nothing in git stops it from sending them. The server refuses in `pre-receive`, before anything leaves the quarantine. The checks run in this order for everything the push brings, and in one function, `RefuseRemoved`, that the tool API, the import and the LFS upload call as well:
+**Push from an old clone.** The client has the old commits, and nothing in git stops it from sending them. The server refuses in `pre-receive`, before anything leaves the quarantine. The checks run in this order for everything the push brings, and in one function, `RefuseRemoved`, that the tool API, the uploads, the import and the follow call as well. The API answers `denied` with `details.reason = "removed"`, `removal_id` and the paths:
 
 1. **Commit or tag id** in `retired_git_ids`. This catches a push from an old clone, a merge of old and new history after `git pull`, and an old tag.
 2. **Content id or path component** in `removal_targets`. This catches the old file in a new commit. The content id is computed anyway.
@@ -336,13 +370,15 @@ func (p *Print) In(b []byte) bool // the literal is somewhere in b
 
 It is about 60 lines. It agreed with `bytes.Contains` in 200,000 random cases and read 44 MB/s on a busy core `[P]`. It costs nothing in a pool without prints.
 
-**Old ids elsewhere.** Issues, deployments and lock files name old commits. A product calls `git_id_lookup` with the ids it holds. In a clone:
+**Old ids elsewhere.** Issues, deployments and files such as a change log name old commits. The server does not exchange ids in file contents. A product calls `git_id_lookup` with the ids it holds. In a clone:
 
 ```
 git rev-list --all | tal git-id-lookup acme/shop -    # prints "old new" for each replaced id
 ```
 
-Only someone who already has an old id learns its new one. A `rev` that is an old git id gives `not_found` with the same hint.
+Only someone who already has an old id learns its new one. A `rev` that is an old git id gives `not_found` with the new id.
+
+An honest caller sends only ids that exist or existed. So an id that is neither present nor retired counts. After 1,000 such ids in a day for one account, or for one address without an account, the answer is `rate_limited`. A `rev` with 40 hex digits uses the same counter. It lives in memory, like `calls_per_minute` in `access.md`.
 
 **Submodules.** Another repository may name an old commit in a submodule entry. It breaks and must be updated there. The plan cannot know such repositories outside this server.
 
@@ -350,7 +386,7 @@ Only someone who already has an old id learns its new one. A `rev` that is an ol
 
 ## Snapshots, backups and restore
 
-- **Snapshots** of git copies, bases and bundles carry `repos.removal_no`. A restore uses only one with the present number. Read copies and disk caches on other servers compare the same number and throw their data away (`servers.md`). Until the number rises, the mode and `openContent` protect them.
+- **Snapshots** of git copies and bases carry `repos.removal_no`. A restore uses only one with the present number. Read copies and disk caches on other servers compare the same number and throw their data away (`servers.md`). Until the number rises, the mode and `OpenContent` protect them.
 - **Backups** keep the secret until they expire. A removal cannot change them. The operator writes down how long backups live. A backup made before the removal also holds old packs. For PostgreSQL the same is true of archived WAL files, and of dead rows in the table files until `VACUUM FULL` or a dump and reload. Only someone with access to the disk can read those. The final answer to a person who asked for erasure is the date when the last old backup expires.
 - **Restore of an old backup** brings the secret back into the database. The file `removals/<case_id>.json` lies in the store of the contents (`Objects` in `servers.md`) and is not part of the database backup. At start the server compares these files with the `removals` rows. For a file without a finished row, it sets the repositories of the pool to `removing`, inserts the rows from the file, and runs the job again from `rewrite`. The new bytes are the same, so the git ids are the same as before the restore. If the contents come from an old backup as well, the operator must keep the newest `removals/` directory. The server cannot notice that it is missing. So the directory is copied to a second place each time a file is added to it.
 
@@ -394,20 +430,25 @@ A repository with 40 commits. Commit 10 added `d/conf` with a key, commit 15 cha
 | A new git copy fails its check | The repository stays closed, `last_error` names the check. Before the switch this stops the removal. The operator can still use the tools. |
 | Someone lands a draft that itself names a target | `moveRefs` refuses with `unavailable`. The check is part of the mode check, and looks only at the changesets that are new on the branch. Their base may hold the target. |
 | Someone uploads the content before the block and uses it after | The list is asked again in the transaction that inserts the changeset. |
-| Two removals in one pool | One runs. `removal_start` of the next gives `conflict`. When the first is done, the scan of the next runs again, because the ids changed. A repository opens only when no removal holds it. |
-| A removal is cancelled | One transaction gives the modes back, deletes targets and prints, and sets `request` to NULL. |
+| Two removals in one pool | One runs. `removal_start` of the next gives `conflict`. When the first is done, the scan of the next runs again, because the ids changed. A repository opens only when no removal holds it, and gets the mode that it had before the first one. |
+| A removal is cancelled | One transaction gives back the mode of each repository that no other removal holds, sets the rows in `removal_repos` to `open`, deletes targets and prints, sets `request` to NULL, and appends the event `cancelled`. |
+| Somebody restores a deleted repository, or starts or ends a follow, during the removal | `unavailable`. Only the removal changes the mode (`events.md`). |
 | The home of a repository is lost in `copies` | Another server takes over, finds no usable snapshot, and builds from the old rows, or after the switch from the new ones. The removal waits for it. |
 | The disk is too small | The old and the new copy exist together, and a pack without deltas for a while (1.4 GB for the example above). `copies` asks for free space of 6 times the old copy and stops before it writes. |
 | Someone restores an old snapshot by hand | Its number is old, and the server refuses it. |
 
 ## Security
 
-- **Closing the repository of others.** A `repo_admin` block touches only that repository. Only `server_admin` reaches the pool. A `repo_admin` can have one open block for each repository, because each one makes the server read the whole pool.
+- **Closing the repository of others.** A `repo_admin` block touches only that repository. Only `server_admin` reaches the pool. Each block makes the server read the whole pool, and one person can own 100 forks in it. So an account without `server_admin` can have one open block for a repository and three in a pool; the next is `rate_limited`. A block always works at once, but the scan of the fourth one in a day waits for the next day.
 - **The administrator as an attacker.** A block of a file looks like a fault. `removal_list`, the event and `access_changes` show who did it. A block does not expire. It is visible in `repo_get` as the mode.
 - **The secret leaks through the removal itself.** It is not in the command line, the request log, `access_changes`, events, errors or metrics. `removal_get` shows places and never the text. `last_error` from git goes through the literal replacement before it is stored.
 - **A block points at the place.** A reader who sees "this file is blocked" knows where to look in an old clone. That is why the key is changed first.
 - **The same text in another repository.** Someone with an old clone can push it to a new repository in another pool. Prints work for one pool only. For a changed key this does not matter. For personal data the operator repeats the removal with `all_pools`.
-- **Guessing after the removal.** `format.md` lists what remains. `git_id_lookup` is one more way: who knows all the rest of a commit can compute the old id for each guess of a short name, and ask. A long random key is safe from this. The calls count against the request limit and are logged. Block list, prints and old git ids are never sent to anyone. A writer can test a guess by pushing it and reading the refusal. Each try is one logged call.
+- **Guessing after the removal.** `format.md` lists what remains. A long random key is safe. A name, a short number or a word from a list is not, if everything around it is known. There are three ways:
+  - **An old id** in a message, a file, an issue or a CI log is a test without the server. The removal exchanges those in messages and text columns. It cannot reach the others.
+  - **`git_id_lookup`** answers whether an id was there. The counter above allows an honest caller and stops a search.
+  - **A refused write.** The server must recognise what it keeps out, so a writer can ask by uploading. One refused upload can test millions of guesses: with 8,065,969 candidates in one file of 100 MiB, halving found the text after 24 uploads `[P]`. A limit on refusals does not help: with lists cut in 25 parts, 5 refusals and at most 125 uploads are enough `[P]`. Everyone who can fork the repository can do this. So `keep_out` is for long random text. Each refusal is in the request log with the account.
+  Block list, prints and old git ids are never sent to anyone.
 - **The prints in a stolen database.** The key is beside them. A long random secret cannot be guessed from them. A short one or a name can. This is one more reason for `keep_out: false` on names.
 - **Old bytes on the disk.** Deleting a file does not overwrite a disk. Disk encryption is the answer to that.
 - **What stays outside:** clones, forks on other servers, CI logs, package registries, mail, search engines, the caches of agents. The plan ends with this list.
@@ -428,49 +469,50 @@ A repository with 40 commits. Commit 10 added `d/conf` with a key, commit 15 cha
 ## Tests that prove it
 
 1. **Rehearsal.** A repository with a secret in contents, in a message, in an author line, in a tag and in a path. After the removal, `grep` over every table, every file of the store and `git cat-file --batch-all-objects --batch` of each copy and base finds nothing.
-2. **Same as git filter-repo.** On a public repository: same literal, same mask, all commit and tag ids equal. Known difference: filter-repo also drops signatures before the first affected commit.
+2. **Same as git filter-repo.** On a public repository: same literal, same mask, `--preserve-commit-hashes`, and our exchange of ids turned off: all commit and tag ids are equal. The literal must stand in the first commits, because filter-repo also drops signatures before the first affected commit. Then with the exchange: no message of a rewritten commit holds an old id, whole or shortened.
 3. **Native ids.** All verify after it, with exactly the expected parts erased.
 4. **Refusals.** Push from an old clone; push after a merging `git pull`; the old tag; the old file in a new commit; the edited old file; the same through `changeset_create`, an import and an LFS upload. All refused. The advice in the text, run by a script, then succeeds.
-5. **Forks.** Source, fork, a fork with its own commits, and a private split-off. All are clean. No copy names the old base. A `repo_admin` block in the fork leaves the source open.
+5. **Forks.** Source, fork, a fork with its own commits, and a private split-off. All are clean. No copy names the old base. A `repo_admin` block in the fork leaves the source open. A fork that is half made when the block comes is closed too. A split after the removal: the new pool refuses the old clone as well.
 6. **Emergency.** Start a slow clone, then block. The clone ends within 5 seconds, and `file_read` with the old `ETag` gets `unavailable` and never 304.
 7. **Merge with the secret.** During the block, change another line of the file on two branches and land both: refused, and the text says why. A land that does not touch the file succeeds.
 8. **Crash.** Kill the server at 20 random moments of the job. The end state is byte for byte the one of an undisturbed run.
 9. **Lands during the job.** A script lands every second. All lands are in the new copy, no event is missing, and each event names a git id that a clone finds.
-10. **Restore.** Back up the database, remove, restore the database. The server closes the pool, runs the removal again, and reaches the same git ids.
-11. **Schema guard.** Add a `TEXT` column in a test schema: the test for text columns fails.
-12. **Size.** On git's repository: time for each phase, and the size of the new copy at most 1.2 times the old one.
+10. **Two blocks** hold one repository, in both orders of ending, and a `from`. Git opens only after the last one, with the mode from before the first, also `archived` and `following`.
+11. **Leftovers.** Before the removal, let the collector drop a draft with the secret, and leave an upload and an LFS row for the same bytes. After `done` no file of the store has it. With SQLite, a reader is active during the checkpoint.
+12. **A flood.** An account creates 600 drafts a minute on an affected parent. The removal still ends, and creates on other parents go on.
+13. **Lookup.** 1,000 random ids pass, the next is `rate_limited`, and old ids from a clone never count.
+14. **Restore.** Back up the database, remove, restore the database. The server closes the pool, runs the removal again, and reaches the same git ids.
+15. **Schema guard.** Add a `TEXT` column in a test schema: the test for text columns fails.
+16. **Size.** On git's repository: time for each phase, and the size of the new copy at most 1.2 times the old one.
 
 ## Needs from other parts
 
-- **format:** as in `format.md`. The salts and the table `erased` must be in the format before the freeze. All that is here can come later.
-- **storage:** `pools.salt_key`, and `repos.removal_no` as `servers.md` asks. Every creation of a changeset reads the pool row `FOR KEY SHARE` first. One function each for reading a content, a tail and a tag. The collector can delete a content at once. The directory `removals/` beside the contents, and a rule for it in backup and restore. `changeset_files_by_content`, `reached` and `drafts` as they are.
-- **git copy:** the git handler checks `repos.mode` first, and every 2 seconds for requests that run. The function that repairs a late copy works on a new directory. A base stores its tips. No repack or prune runs in mode `removing`.
-- **access:** `removal_create` without literals in `access_changes`. Rights as above.
-- **servers:** snapshots, bundles, read copies and caches compare `removal_no`, as `servers.md` says. The home does `copies` and `open` for its repositories. Bundles and read copies also check the mode at each request, and every 2 seconds while they send.
-- **events:** a `removal` event in each repository, at the block and at the end. The states need a third value, `cancelled`. A consumer that kept old git ids asks `git_id_lookup`.
-- **ci:** `checks.output` is a text column. A runner deletes its work after a job.
-- **moves:** in mode `removing`, `moveRefs` accepts `land` and the branch tool, refuses new changesets that name a target, and refuses import, follow and push. If the old mode was `following`, it refuses lands as before.
+- **format:** the order of the rewriting is "parents first, and before a changeset the ones that its message names", as in step 5.
+- **storage:** `OpenContent`, `ReadTail` and `ReadTag` take the repository and can return `ErrBlocked`. The collector can delete a content at once. A create asks for the phase `hold` after it has the pool row. `repo_fork` takes the pool row `FOR KEY SHARE` first and refuses while a removal of the pool is open. `split_pool` locks the old pool row in its last transaction, starts again after a removal, and copies `removal_targets`, `removal_prints` (new `print_id`), `retired_git_ids` and `erased`. Backup and restore keep the directory `removals/`.
+- **servers:** no `base` job and no prune runs in the mode `removing`, as for repack and snapshot. The function that repairs a late copy works on a new directory too.
+- **git side:** `repos.mode` before each request, and every 2 seconds for those that run, a mirror push included. `RefuseRemoved` in `pre-receive`, with the text above.
+- **moves:** in the mode `removing`, `moveRefs` accepts `land` and the branch tool, and refuses import, follow and push. If `old_mode` is `following` or `archived`, it refuses lands as before.
+- **checks:** a runner deletes its work after a job.
 
 ## Conflicts
 
-- **The published list.** `git-compat.md`, `repositories.md` and `proposal.md` promise a list of old and new git ids. `format.md` shows that it lets every reader test guesses about the removed text. This file follows `format.md`: a lookup, not a list. Who has an old clone can translate every id in it, which is what the list was for. If the owner wants the list for removals of long random keys, it is one `SELECT` over `retired_git_ids` and `changesets`.
-- **Order of events.** `git-compat.md` says that lands go on while a copy is rebuilt and that their events get their number afterwards. Here the old copy stays up to date until `switch`, only for our own use. So lands and events run as always, also for CI that uses the tool API. Only between `switch` and `open` do events wait.
-- **"Rebuild from the native rows."** The earlier texts mean a full export. Here the new copy comes from the old one plus the changed objects, which the probe did in minutes. `servers.md` leaves this choice to this file.
-- `access.md` says that later signatures "no longer verify". They are removed.
-- `merging.md` names a removed content as a reason for a merge conflict. After a removal the content is the masked one, and a merge works as usual. Only during the block is the answer `unavailable`.
+`../proposal.md` and `../research/git-compat.md` promise a published list of old and new git ids. There is none, because it would let every reader test guesses about the removed text. Who has an old clone can translate every id in it, which is what the list was for. The owner of the project should know this change.
 
 ## Checked and not checked
 
 Run on 2026-12-27 with git 2.43.0, git-lfs 3.8.1, git-filter-repo from PyPI, Go 1.27.5, `modernc.org/sqlite` 1.64.0 (SQLite 3.54.1), PostgreSQL 16.16:
 
-- A Go program of about 330 lines that rewrites a bare repository: contents, commit and tag text, path components, with a memory of finished trees. On the public repository of git-lfs (10,382 commits, 203 refs): for a text in 405 contents, and for a person's name in 142 contents and 873 commits, all commit, tag and ref ids were equal to those of git-filter-repo. For a path component the trees, dates and subjects of all commits were equal; the ids differ because filter-repo removes all signatures and we keep those before the first affected commit.
+- A Go program of about 330 lines that rewrites a bare repository: contents, commit and tag text, path components, with a memory of finished trees. On the public repository of git-lfs (10,382 commits, 203 refs): for a text in 399 contents, where 9,768 commits got new ids, all commit, tag and ref ids were equal to those of git-filter-repo 2.47.0, with the exchange of ids off on both sides, and also with it on in filter-repo's own order. For a path component the trees, dates and subjects of all commits were equal; the ids differ because filter-repo removes all signatures and we keep those before the first affected commit.
+- Old ids in messages, on the same repository: in the order of `generation` alone 3 full ids stayed, with filter-repo 2, with the rule of step 5 none of 765. Two refs and 4 commits then differ from filter-repo. In git's own repository a count gave 10,753 ids in messages: 239 later in that order, 53 after a letter or in capitals, 1 that fits two commits. Nothing was rewritten there with the exchange on.
+- Guesses: the password of 6 digits from 12 digits of an old id; the search with one file of 8,065,969 candidates, with a function in place of the server; the count of uploads when only 5 may be refused.
 - The same program on git's own repository, for the times above. A second build repacked only the 205,967 new objects first (51 s to list them, 89 s for deltas, 74 MB) and then the whole (35 s). Afterwards all 82,206 old ids were missing in the new copy, and `git fsck --connectivity-only` passed.
 - The 40-commit example: refusal by commit id and by content id in a shell `pre-receive` hook, the merging pull, the advice, the fetch of an old id, and the edited file that passed without prints.
 - A fork that borrowed the secret from a base: new base, new fork copy with 3 own objects, old base deleted, `git fsck --strict` clean, no hit for the secret.
 - `Print` against `bytes.Contains`.
-- The tables on both databases, the pass that finds affected changesets, the switch transaction with 200,000 rows, and on PostgreSQL that `FOR UPDATE` waits for an open `FOR KEY SHARE`.
-- Deleted text in the SQLite file: still there after an update with WAL, after `secure_delete=on`, and after a truncated WAL; gone after `VACUUM` and `wal_checkpoint(TRUNCATE)`.
+- The tables on both databases, the pass that finds affected changesets, the switch transaction with 200,000 rows, and on PostgreSQL that `FOR UPDATE` waits for an open `FOR KEY SHARE`. The block beside an open fork, on PostgreSQL: without the lock on the pool the fork stayed `normal`, with it both were `removing`, and a fork that came second waited and read `removing`.
+- Deleted text in the SQLite file: still there after an update with WAL, after `secure_delete=on`, and after a truncated WAL; gone after `VACUUM` and `wal_checkpoint(TRUNCATE)`. With an open read transaction the checkpoint returned `1`, and the WAL had all of it; after the reader ended it returned `0`, and nothing was left.
+- The two lists of text columns against every `TEXT` column of `schema.sql` and of the tables in the other files.
 
 Read on 2026-12-27: GitHub's page on removing sensitive data, which describes the same effects on ids, signatures, forks and old clones (https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/removing-sensitive-data-from-a-repository).
 
-Not checked: the search inside `openContent`; the rewrite from native rows, and so its speed; several servers; object storage with versions; stopping running git processes; a restore; more than 87,000 commits. All job phases, the lookup and the text columns are text only. No legal reading was made of what an erasure request demands.
+Not checked: the search inside `OpenContent`; the phase `hold`; two removals at once; the rewrite from native rows, and so its speed; several servers; object storage with versions; stopping running git processes; a restore; more than 87,000 commits. All job phases, the lookup and the text columns are text only. No legal reading was made of what an erasure request demands.

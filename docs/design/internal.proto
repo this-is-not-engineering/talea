@@ -26,23 +26,34 @@ option go_package = "tal/internal/internalpb;internalpb";
 // The write path. The server itself calls it in its own process. Another server
 // calls it to forward a write to the home of the repository.
 service WriteService {
-  // Stores a draft. Any server can do it; it is never forwarded.
-  rpc CreateChangeset(CreateChangesetRequest) returns (CreateChangesetResponse);
   // Puts a changeset and those below it on a branch. Runs on the home.
   rpc Land(LandRequest) returns (LandResponse);
   // Creates, moves or deletes one branch or tag. Runs on the home.
   rpc MoveRef(MoveRefRequest) returns (MoveRefResponse);
 }
 
-// Who asked. The receiving server loads the token and its grants again from the
-// database by these ids. It takes no right from this message.
+// Who asked. The receiving server loads the account, the token or key, and the
+// grants again from the database. It takes no right from this message, with one
+// exception: an access token of the identity provider has no row, so its scopes
+// travel along. They can only narrow the rights of the account.
 message Caller {
-  bytes principal_id = 1; // must equal the principal of the token or key
-  bytes token_id = 2; // empty for an SSH key
-  bytes ssh_key_id = 3; // empty for a token
-  Via via = 4;
-  string request_id = 5; // for logs; the same on every server
-  string client_addr = 6; // for logs only
+  bytes principal_id = 1; // the owner of the credential; empty for anonymous
+  // Exactly one is set. A Caller without one is refused.
+  oneof credential {
+    bytes token_id = 2;
+    bytes ssh_key_id = 3;
+    OAuthToken oauth = 4;
+    bool anonymous = 5; // always true; only for git reads
+  }
+  Via via = 6;
+  string request_id = 7; // for logs; the same on every server
+  string client_addr = 8; // for logs only
+}
+
+// An access token that the first server has verified (access.md).
+message OAuthToken {
+  repeated string scopes = 1; // empty: the token can do nothing
+  string client = 2; // becomes `acting_for`
 }
 
 // The interface that the first server received the request on.
@@ -52,46 +63,6 @@ enum Via {
   VIA_HTTP = 2;
   VIA_GIT_HTTPS = 3;
   VIA_GIT_SSH = 4;
-}
-
-message CreateChangesetRequest {
-  Caller caller = 1;
-  bytes repo_id = 2;
-  repeated bytes parent_ids = 3; // in order; the first is the base of `changes`
-  bytes tail = 4; // the commit from the author line to the end of the message
-  repeated FileChange changes = 5; // sorted by path, no path twice
-}
-
-message FileChange {
-  bytes path = 1;
-  FileMode mode = 2;
-  bytes content_id = 3; // set for regular, executable and symlink
-  bytes submodule_id = 4; // set for submodule only: a git commit id
-  // When set, the first parent must hold exactly these contents at `path`.
-  bytes base_content_id = 5;
-}
-
-// The values are those of changeset_files.mode plus one.
-enum FileMode {
-  FILE_MODE_UNSPECIFIED = 0; // refused
-  FILE_MODE_DELETED = 1;
-  FILE_MODE_REGULAR = 2;
-  FILE_MODE_EXECUTABLE = 3;
-  FILE_MODE_SYMLINK = 4;
-  FILE_MODE_SUBMODULE = 5;
-}
-
-message CreateChangesetResponse {
-  oneof outcome {
-    CreatedChangeset created = 1;
-    ErrorDetail refused = 2;
-  }
-}
-
-message CreatedChangeset {
-  bytes changeset_id = 1;
-  bytes git_commit_id = 2;
-  bool existed = 3; // the same changeset was already a draft here
 }
 
 // The fields are the inputs of the public `land`, with names resolved to ids.
@@ -122,9 +93,15 @@ message Landed {
   int64 move_no = 5; // 0 for a dry run
   int64 event_no = 6; // 0 for a dry run
   repeated LandedPair mapping = 7; // from the bottom of the stack to the top
-  repeated bytes merged_files = 8;
+  repeated MergedFile merged_files = 8;
   bool already = 9; // an earlier call did the work
   bool copy_behind = 10; // the git copy does not have it yet; the event follows
+}
+
+// A file whose text the server merged. A stack can merge one path several times.
+message MergedFile {
+  bytes changeset_id = 1; // the new changeset
+  bytes path = 2;
 }
 
 message LandedPair {
@@ -138,7 +115,7 @@ message MoveRefRequest {
   bytes repo_id = 2;
   string ref = 3; // full name
   bytes expect_id = 4; // changeset or tag; empty means the ref must not exist
-  bytes to_id = 5; // empty means delete
+  bytes to_id = 5; // empty means delete; a changeset, or a tag for refs/tags/ only
   bool force = 6;
   string tag_message = 7; // not empty: make an annotated tag that names to_id
   string request_key = 8;
@@ -163,7 +140,7 @@ message MovedRef {
 // ------------------------------------------------------------------ git hooks
 
 // Served on the unix socket only. `run_id` is the secret that names one running
-// `git receive-pack` or `git upload-pack`. The server keeps the caller and the
+// `git receive-pack` or `git upload-pack`: 64 hex digits, random. The server keeps the caller and the
 // repository of a run itself; a hook cannot choose them.
 service GitHookService {
   // Git's pre-receive: the new objects are in quarantine. Refusal drops them.

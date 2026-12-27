@@ -1,6 +1,6 @@
 # Checkout client and the local MCP process
 
-`tal checkout` puts the files of one changeset into a directory, and `tal commit` makes a draft from the changes there. `tal mcp` is a small local process that gives an agent the server's tools and three tools for such a directory. **Main decision: do not start with this client.** Stock git with a shallow, partial, sparse clone is almost as good for most repositories. This file says which measurement would start the work, and then designs the whole client, so that nobody has to design it under pressure.
+`tal checkout` puts the files of one changeset into a directory, and `tal commit` makes a draft from the changes there. `tal mcp` is a small local process that gives an agent the server's tools and three tools for such a directory. **Main decision: do not start with this client.** Stock git with a shallow, partial, sparse clone is almost as good for most repositories. The client is not for CI, and a large repository alone is no reason to build it. This file says which measurement would start the work, and then designs the whole client, so that nobody has to design it under pressure.
 
 `[P]` marks a claim that was probed. The last section says how.
 
@@ -180,9 +180,8 @@ type Moved struct {
 |---|---|---|---|---|---|---|
 | `tree_list` | `GET /v1/repos/<o>/<n>/tree/<rev>?dir=…&base=<changeset>` | stream of lines, below | `read` | `not_found`, `invalid` | 6 | no: for programs |
 | `file_batch` | `POST /v1/repos/<o>/<n>/files/<rev>`, body `{"paths":[…],"lfs":false}`, 1 to 2,000 paths, body at most 4 MiB | tar, below | `read` | the same, `too_large` | 6 | no |
-| `blob_batch` | `POST /v1/repos/<o>/<n>/blobs`, a tar of 1 to 2,000 files, at most 16 MiB | `items[]`: `{content_id, git_id, size}` in the same order | `write` | `invalid`, `too_large`, `rate_limited` | 6 | no |
 
-`blob_batch` exists because an agent has 300 calls a minute, and one `PUT` for each file would use them up. Like the single `PUT`, it never says that the server had a content already.
+New contents go up with the single `PUT` of `writing.md`. It does not count for `calls_per_minute`.
 
 ### On the client
 
@@ -309,7 +308,7 @@ Rule 3 is git's rule for files changed in the same tick, without a fixed number 
 | row outside of the new directories, D clean / not clean | delete / blocked, kind `outside` |
 
    A parent of N that is now a file or a link on the disk is `untracked` too. If anything is blocked, stop with `conflict` and the paths. Nothing was written.
-6. **Both changed.** Check these files for secrets as in a commit. Upload them and call `changeset_create(parent=base, files=<only these>)`, then `changeset_combine(how=rebase, source=<that draft>, since=base, onto=<target>)`. On success read these paths at `head`: that text and mode go to the disk, and the row gets N. The file stays "changed", with only the user's edit in it. On a conflict stop: nothing was written, and the answer has the hunks and the way out below. The helper draft expires like every draft. Without the right `write` the answer is `denied`: "Commit needs write. Copy your changes away, or restore the files."
+6. **Both changed.** Check these files for secrets as in a commit. Upload them and call `changeset_create(parent_id=base, changes=<only these>)`, then `changeset_combine(how=rebase, source=<that draft>, since=base, onto=<target>)`. On success read these paths at `head`: that text and mode go to the disk, and the row gets N. The file stays "changed", with only the user's edit in it. On a conflict stop: nothing was written, and the answer has the hunks and the way out below. The helper draft expires like every draft. Without the right `write` the answer is `denied`: "Commit needs write. Copy your changes away, or restore the files."
 7. Fetch all contents. Write merged texts into `.git/objects`. On Linux call `syncfs` for the working copy; elsewhere `fsync` these files. Then one transaction: rows of `pending`, `moving_to`, `moving_rev`, `dirs`. The cache needs no `fsync`: what is lost or damaged there is fetched again.
 8. **Apply** `pending`, deletions first, links last. For each path open the directory and read what is there now:
    - It is the wanted state: nothing to do.
@@ -333,11 +332,11 @@ Rule 3 is git's rule for files changed in the same tick, without a fixed number 
 4. **Secrets**, below. Any hit stops the commit.
 5. Nothing chosen: answer the base id and `"nothing": true`.
 6. Read each file as described above. If size or `mtime` changed while reading, read again, at most 3 times, then `unavailable`: "the file changes all the time". The bytes that were checked for secrets are the bytes that are sent.
-7. Upload: `blob_batch` up to 8 MiB for each file, the single `PUT` above.
-8. `changeset_create(parent=base, message, files[])` with `content_id`, `mode`, and `base_content_id` for paths that have a row. The server changes line ends and makes LFS pointers.
+7. Upload each new content with the single `PUT`, 8 at once over one HTTP/2 connection. An agent may have 10 calls at once.
+8. `changeset_create(parent_id=base, message, changes[], time)`. Each change has `content_id` and `mode`, or `delete`, and `base_content_id` for a path that has a row. The server changes line ends and makes LFS pointers. One call takes at most 2,000 changes. With more, stop with `too_large` before the upload: commit parts of it by path.
 9. `move` to the new id. Every committed file is "D is N", so only rows change. An edit made during the commit stays as an edit.
 
-If step 9 fails, the commit still succeeded. The answer has `changeset_id` and `"moved": false`, and `tal checkout <id>` repeats the move. If the answer of step 8 was lost, the next `tal commit` makes a second draft with the same content, and the first expires. Nothing lands twice, because nothing lands here.
+If step 9 fails, the commit still succeeded. The answer has `changeset_id` and `"moved": false`, and `tal checkout <id>` repeats the move. If the answer of step 8 is lost, the command repeats the call with the same `time`, which gives the same draft. If the command itself dies there, the next `tal commit` makes a second draft with the same content, and the first expires. Nothing lands twice, because nothing lands here.
 
 `tal commit` runs no git hooks.
 
@@ -413,7 +412,7 @@ untracked cmd/app/retry.go
 
 1. `wc_checkout(dir="app", repo="acme/app", dirs=["client"])`. One list, one batch: 212 files on `91bc…`.
 2. The agent edits `client/http.go`, creates `client/retry.go`, and runs the tests in its shell.
-3. `wc_commit(dir="app", message="Retry requests", paths=["client"])`. One `blob_batch`, one `changeset_create`, one `tree_list`. Answer: draft `3f2a…`, 2 files. Without `paths` the answer would name `client/retry.go` as left out.
+3. `wc_commit(dir="app", message="Retry requests", paths=["client"])`. Two uploads, one `changeset_create`, one `tree_list`. Answer: draft `3f2a…`, 2 files. Without `paths` the answer would name `client/retry.go` as left out.
 4. `land(repo="acme/app", ref="main", source="3f2a…")`. `main` moved meanwhile in another file. The draft lands as `c0d1…`, and `_meta` has the pair. `tal mcp` moves `app` to `c0d1…`: one list, one content, one file written. The text ends with `== app is now at c0d1…`.
 5. If the agent had edited `client/http.go` again between 3 and 4, this edit would still be there, on the new base.
 
@@ -463,7 +462,7 @@ untracked cmd/app/retry.go
 
 The repository cannot change this list, because its files come from others. A person can allow one path with `--allow-secret <path>`. `tal mcp` does not offer it and says that a person must do it. This list stops accidents, not an agent that wants to send a secret: such an agent has the server's tools too.
 
-**Trust in the server.** The client believes the list, which comes over TLS from the server itself. Contents are checked against it. A cache or proxy between them can therefore not change a file, but it could if it served the list. Whoever does not trust the server uses `changeset_proof` of `format.md`.
+**Trust in the server.** The client believes the list, which comes over TLS from the server itself. Contents are checked against it. A cache or proxy between them can therefore not change a file, but it could if it served the list. Whoever does not trust the server uses a git clone and compares the commit id with one from another source.
 
 ## Left out
 
@@ -476,8 +475,9 @@ The repository cannot change this list, because its files come from others. A pe
 | `wc_` tools for a stock git clone | `git push` is the way there | Many agents have clones and no right to push |
 | Submodule contents | `git clone` in the empty directory works | |
 | A setting for cache size or place | `XDG_CACHE_HOME` moves it on Linux | Disks that fill up |
-| Bundles made in advance | A warm cache does it better | The gate opens because of CPU for lists and batches |
-| Verifying with `changeset_proof` in each checkout | See "Trust in the server" | A server run by somebody the user does not trust |
+| Archives of contents made in advance | A warm cache does it better | The gate opens because of CPU for lists and batches |
+| `blob_batch`: many small files in one upload | `PUT` calls do not use up the call limit, and HTTP/2 carries many at once. One way to upload is enough. | Commits of many small files are measured as slow |
+| A proof of each changeset in a checkout | See "Trust in the server". The format allows it (`format.md`). | A server run by somebody the user does not trust |
 
 ## Tests that prove it
 
@@ -500,22 +500,13 @@ The repository cannot change this list, because its files come from others. A pe
 
 | Part | What |
 |---|---|
-| reading | `tree_list` and `file_batch` (step 6), built from the functions of `dir_list`, `diff` and `archive`; `resolve` as the only door. `raw` answers `If-Range`. `ancestry` for `contains_base`. |
-| storage | `contents.git_id`, `contents.size`, `trees.git_id`, `changesets.git_id` for the list, without reading contents. |
-| large files | `blob_batch`, with the same limits and counters as the single `PUT`. `check-attr` for all files of a list: `text`, `eol`, `filter`. 6,000 paths took 35 ms there. No process if the revision has no `.gitattributes`. `toStored` in a package that the client can import. |
-| changesets | `changeset_create` accepts 2,000 files with `content_id` in one call, and `base_content_id`. |
-| merging | `mapping[]` also in `_meta["talea/mapping"]` of the MCP results of `land` and `changeset_combine`. `--edit` in the command line of `changeset_combine`. |
-| format | One Go package for the path validator, used by server and client. |
-| access | `TAL_SERVER` and `TAL_TOKEN` as names. The keychain entry is bound to a host. |
-| events | In the request log: the operation, bytes, processor time of git programs, and whether a fetch was shallow. The gate needs them. |
+| reading | The functions of `dir_list`, `diff`, `archive` and `ancestry`, for `tree_list` and `file_batch`; `resolve` as the only door. |
+| large files | `check-attr` for all files of a list: `text`, `eol`, `filter`. 6,000 paths took 35 ms there. No process if the revision has no `.gitattributes`. `toStored` in a package that the client can import. |
+| access | `tal mcp` takes `TAL_SERVER` and `TAL_TOKEN`, and never the keychain. |
 
 ## Conflicts
 
-1. **`events.md` starts the checkout client when full clones by CI cause most of the traffic.** This client would not help there: CI uses the tar stream or a cached pack, and a complete checkout costs us the same bytes. Use the gate of this file.
-2. **`proposal.md`, `README.md` and `interfaces.md` say that `tal checkout` is for repositories too large to clone.** With `--depth 1 --filter=blob:none --sparse` git handles 100,000 files in 0.8 s `[P]`. The sentence should say "later, if measurements ask for it".
-3. **`interfaces.md` does not plan "branch switching".** `tal checkout <rev>` moves a working copy to another revision. There are no local branches, so this file reads it as allowed.
-4. **`research/design.md` has the client in step 3 and fetches `/o/<id>` by hash.** `repositories.md` and the plan are newer and win. `research/mcp-surface.md` returns `skipped_dirty` from `wc_checkout`. That skips edited files and is refused here.
-5. **`access.md` limits an agent to 300 calls a minute.** With batches this is enough for 600,000 files a minute. With one `PUT` for each file it is not. Hence `blob_batch`.
+`README.md` here, the README of the project and `proposal.md` say that `tal checkout` is for repositories too large to clone. With `--depth 1 --filter=blob:none --sparse` git handles 100,000 files in 0.8 s `[P]`. The sentence should say "later, if measurements ask for it".
 
 ## Checked and not checked
 
@@ -540,7 +531,7 @@ The repository cannot change this list, because its files come from others. A pe
 **Not checked:**
 
 - Windows and macOS: nothing was run there. A file system without case was not available either.
-- Merging through the server, `<path>.mine`, `blob_batch`, `conv`, LFS files and `refs/kept`: designed, not written.
+- Merging through the server, `<path>.mine`, uploads, `conv`, LFS files and `refs/kept`: designed, not written.
 - The small `.git` with JGit, libgit2 or go-git. Editors and tools built on them may ignore `refs/replace`, and would then show files outside of the chosen directories as deleted.
 - Scalar itself was read about and not run. Newer git versions than 2.43 were not run.
 - A repository with millions of files. The number for it is calculated from 100,000.

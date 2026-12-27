@@ -18,7 +18,7 @@ Nothing here is built. `[P]` marks a claim that a probe confirmed.
 | Decision | Why | Refused |
 |---|---|---|
 | Text of one file is merged by the installed `git merge-file`. | In 17,526 files of real merges it never gave a clean result that differs from `git merge-tree` `[P]`. Our own merge did so in 28. It is a separate process, so a time limit can stop it. Git is on every server already. | Our own three-way merge over a Go diff library. Two ready Go libraries. |
-| The server compares entries by path itself. Git sees only the files that both sides changed. | It needs no git objects, works on native rows, and works while the git copy is absent. | `git merge-tree`: it needs git 2.38, all objects of both sides in the git copy, and its rename guess moves edits to files that nobody named. |
+| The server compares entries by path itself. Git sees only the files that both sides changed. | It needs no git objects, works on native rows, and works while the git copy is absent. | `git merge-tree`: it needs all git objects of both sides in the git copy, and its rename guess moves edits to files that nobody named. |
 | No rename detection. A conflict names the new path if the file moved unchanged. | It would have saved at most 68 of 15,893 real merges `[P]`. | Similarity search. |
 | One operation, `changeset_combine`, makes drafts. `land` does the same and moves the branch. | One tool costs an agent less context than five. | A tool for each verb. |
 | `land` never takes a resolution. | What a person or a model wrote must be a draft first, so that it can be read and tested. | `land` with resolutions. |
@@ -47,13 +47,13 @@ Each kind is the same three-way step with other inputs:
 
 | `how` | Range | Base tree | Change tree | Result |
 |---|---|---|---|---|
-| `rebase` | the chain above `since` | first parent of each changeset | that changeset | the same number of changesets, one parent each |
+| `rebase` | the chain above `since` | first parent of each changeset; for a root the empty tree | that changeset | the same number of changesets, one parent each |
 | `pick` | as `rebase`; default: only `source` | the same | the same | the same, as a new change |
 | `squash` | everything above the merge base | merge base of `source` and `onto` | `source` | one changeset, parent `onto` |
 | `merge` | the same | the same | `source` | one changeset, parents `onto`, then `source` |
-| `revert` | `since` (exclusive) to `source`; default: only `source` | `source` | `since`; default: first parent of `source` | one changeset, parent `onto` |
+| `revert` | `since` (exclusive) to `source`; default: only `source` | `source` | `since`; default: first parent of `source`, or the empty tree | one changeset, parent `onto` |
 
-- `since` must be on the first-parent chain of `source`. Default for `rebase`: walk first parents from `source` and stop at the first changeset that `onto` contains, or that has a row in `landed` for the target branch.
+- `since` must be on the first-parent chain of `source`. Default for `rebase`: walk first parents from `source` and stop at the first changeset that `onto` contains, or that has a row in `landed` for the target branch whose result `onto` contains.
 - **Nothing to rewrite.** If the lowest changeset of the range already has `onto` as its first parent, `rebase` returns the same ids, also if there is a merge in the range.
 - **A merge inside a chain.** Otherwise `rebase` answers `invalid` with the reason `chain_has_merge` and names `merge` and `squash`. Replaying a merge as if it were an edit would bring old versions of the target's own files back. `pick` and `revert` accept a merge and use its difference to its first parent.
 - **Already there.** `source` is contained in `onto`: `rebase`, `merge` and `squash` return an empty plan.
@@ -75,11 +75,11 @@ Input: the trees `base` and `change`, and the tree `branch` as it stands now.
 | one side deleted, the other changed | Conflict `delete_edit`. |
 | anything else: a symbolic link or a submodule is involved | Conflict `link` or `submodule`. |
 
-3. Apply the clean results to `branch`. If a path is now both a file and a directory, the conflict is `file_dir`.
+3. Apply the clean results to `branch`. If a path is now both a file and a directory, the conflict is `file_dir`. If a **new** path equals another name in its directory after case folding and NFC, the conflict is `case` (`large-files.md` has the comparison).
 4. If there is any conflict, stop. In a rebase, the finished changesets below stay. Without a conflict, build the new changeset: its files are the entries that differ from `branch`, which is its new first parent.
-5. If the source had changed files and none is left, drop the changeset and map it to its new parent, as `git rebase` does. A changeset that was empty from the start stays. A dropped one gets no row in `rewrites`.
+5. If the source had changed files and none is left, drop the changeset and map it to its new parent, as `git rebase` does. A changeset that was empty from the start stays. If the new parent was made in this call, a row in `rewrites` says that it also came from the dropped one. Otherwise there is no row. Without that row, a `land` whose top changeset is dropped would not find its candidate again.
 
-Steps 1 to 5 without text merge are what step 2 of the plan builds for `land`. The row "branch = change" should be there from step 2 as well: it needs no merge.
+Step 2 of the plan builds all of this for `rebase`, with the text merge. The other kinds, and several merge bases, come in step 5.
 
 ### Several merge bases
 
@@ -107,7 +107,7 @@ func mergeText(ctx context.Context, dir string, base, branch, change []byte) ([]
 
 1. **Not text** if any version holds a NUL byte, or starts with `version https://git-lfs.github.com/spec/`: conflict `binary`. Two LFS pointers must never be mixed.
 2. **Too large** if a version is over 8 MiB: conflict `too_large`.
-3. **Ask the attributes** of the branch side's tree, with the function that `large-files.md` defines (`git check-attr` in a directory that holds only the `.gitattributes` files). Attribute `merge`: `unset` or `binary` gives the conflict `no_merge`. `union` adds `--union` in step 6. Every other value means the normal merge, as git does for a driver it does not know. All paths of one call go into one process.
+3. **Ask the attributes** of the branch side's tree, with the function that `large-files.md` defines (`git check-attr` in a directory that holds only the `.gitattributes` files). It has a time limit, because a pattern can be made to run for ever; the answer is then `invalid`. Attribute `merge`: `unset` or `binary` gives the conflict `no_merge`. `union` adds `--union` in step 6. Every other value means the normal merge, as git does for a driver it does not know. All paths of one call go into one process.
 4. **Final newline.** If a version is not empty and lacks it, add it and remember. After the merge, take it from the side that changed it. Without this, "x" and "x\n" look equal in git's output.
 5. **Marker size**: one more than the longest run of `<`, `|`, `=` or `>` at a line start in the three versions, at least 7. A file that contains conflict markers, such as documentation, is then still read correctly `[P]`.
 6. Write three files into an empty directory of the call and run, with a limit of 10 seconds:
@@ -123,7 +123,7 @@ git merge-file -p -q --diff3 --marker-size=<n> -L branch -L base -L change branc
 
 The parser is about 60 lines. A test version ran on every file of the replay and on 3,000 random cases. The merged bytes were those of the plain `git merge-file`, and putting one side in every hunk gave the bytes of its `--ours` and `--theirs` `[P]`. One file more was clean, because of rule 8. At least half of the files with a conflict have one hunk.
 
-At most 4 of these processes run at once per call, and at most one per processor in the whole server. One call merges at most 2,000 files and runs at most 60 seconds, else `too_large`.
+At most 4 of these processes run at once per call, and at most one per processor in the whole server. One call merges at most 2,000 files and runs at most 60 seconds, else `too_large`. For a `land` the 60 seconds cover all its plans together.
 
 **Where it runs.** `changeset_combine` only writes drafts, so any server runs it, like `changeset_create`. It reads rows and contents and never the git copy. `land` runs on the home, dry runs included. Any server can become a home, so every server has git. `tal checkout` does not merge on the client: it sends its base and its version to the server, so a person who uses it needs no git for that.
 
@@ -137,11 +137,11 @@ At most 4 of these processes run at once per call, and at most one per processor
 | `merge` | the caller | none | `message`, or `Merge <12 hex digits of the git id> into <branch>` and the first line of the source | new |
 | `revert` | the caller | none | `message`, or git's text: `Revert "<first line>"`, an empty line, `This reverts commit <git id>.` | new |
 
-The committer line is always the caller and the time of the call. `encoding` is an "other header" and stays, because the message bytes stay. For a revert of a range the text is `This reverts commits <since>..<source>.`; for a merge it adds git's `, reversing changes made to <first parent>.` Git ids are used in messages because every git tool can follow them.
+The committer line is always the caller, with name and address as in `access.md`, and the time of the call. `Sign` runs when the git tree id and the git ids of the parents are known; the native id comes after it. `encoding` is an "other header" and stays, because the message bytes stay. For a revert of a range the text is `This reverts commits <since>..<source>.`; for a merge it adds git's `, reversing changes made to <first parent>.` Git ids are used in messages because every git tool can follow them.
 
 ## Data
 
-These tables belong to this part. The text runs on both databases with the replacements of `schema.sql` `[P]`.
+These tables belong to this part. The text is that of `schema.sql` and runs on both databases `[P]`.
 
 ```sql
 CREATE TABLE rewrites (                  -- the server made this changeset from another one
@@ -155,7 +155,7 @@ CREATE TABLE rewrites (                  -- the server made this changeset from 
   merged_files BIGINT NOT NULL,          -- files in it whose contents the server merged
   resolved_files BIGINT NOT NULL,        -- files in it that the caller sent in `resolve`
   created_at   BIGINT NOT NULL,
-  PRIMARY KEY (repo_id, changeset_id, from_id),
+  PRIMARY KEY (pool_id, changeset_id, repo_id, from_id),
   FOREIGN KEY (repo_id, pool_id)      REFERENCES repos (repo_id, pool_id) ON UPDATE CASCADE,
   FOREIGN KEY (pool_id, changeset_id) REFERENCES changesets (pool_id, changeset_id) ON DELETE CASCADE
 ) /*sqlite STRICT */;
@@ -181,26 +181,30 @@ CREATE TABLE change_versions (
   changeset_id BYTEA  NOT NULL,
   pool_id      BYTEA  NOT NULL,
   PRIMARY KEY (repo_id, change_id, version),
-  UNIQUE (repo_id, changeset_id),
+  UNIQUE (pool_id, changeset_id, repo_id),
   FOREIGN KEY (repo_id, change_id)    REFERENCES changes (repo_id, change_id),
   FOREIGN KEY (repo_id, pool_id)      REFERENCES repos (repo_id, pool_id) ON UPDATE CASCADE,
   FOREIGN KEY (pool_id, changeset_id) REFERENCES changesets (pool_id, changeset_id) ON DELETE CASCADE
 ) /*sqlite STRICT */;
 ```
 
-`rewrites` holds the rows that older files call `rebased_from`. It is written from step 2, because `land` rebases then. The other two come in step 5. Older drafts then have no change, which is allowed.
+`rewrites` is written from step 2, because `land` rebases then. The other two come in step 5. Older drafts then have no change, which is allowed.
 
 ## Operations
 
 | Operation | Input | Output | Right | Errors | Step | MCP |
 |---|---|---|---|---|---|---|
-| `changeset_combine` | `repo`, `how`, `source`, `source_repo?`, `since?`, `onto`, `message?`, `resolve[]?`, `cursor?` | `head`, `mapping[]`, `merged_files[]` | `write`; `read` on `source_repo` | `conflict`, `invalid`, `not_found`, `too_large`, `unavailable` | 5 | yes |
-| `land` | `repo`, `ref`, `source`, `source_repo?`, `how?`, `message?`, `dry_run?`, `request_key?` | `ref`, `old`, `new`, `move_no`, `mapping[]`, `merged_files[]`, `already` | `land` on the ref; `read` for a dry run | the same, `denied`, `checks_missing`, `behind` | 2; `merge` and `squash` in 5 | yes |
+| `changeset_combine` | `repo`, `how`, `source`, `source_repo?`, `since?`, `onto`, `message?`, `resolve[]?`, `cursor?` | `head`, `mapping[]`, `merged_files[]`, `note?` | `write`; `read` on `source_repo` | `conflict`, `denied`, `invalid`, `not_found`, `too_large`, `unavailable` | `rebase` 2, the others 5 | yes |
+| `land` | `repo`, `ref`, `source`, `source_repo?`, `how?`, `message?`, `dry_run?`, `request_key?` | `ref`, `old`, `new`, `new_git_id`, `move_no`, `event_no`, `mapping[]`, `merged_files[]`, `already`, `copy_behind?` | `land` on the ref; `read` for a dry run | the same, `checks_missing`, `behind` | 2; `merge` and `squash` in 5 | yes |
 | `change_get` | `repo`, `change_id` or `changeset_id` | name, label, versions, where it landed, what it stands on | `read` | `not_found` | 5 | no |
 | `change_list` | `repo`, `state` (`open`, `landed`), `cursor` | the same without versions | `read` | | 5 | no |
 
-- `ref` must exist; `ref_set` creates branches. `source` and `since` are changeset ids. `onto` is a branch or a changeset id. A branch is resolved once, and the answer names the id.
-- `changeset_combine` stores its results as drafts of `repo`. `source_repo` is a fork or the source of a fork, in the same pool.
+- `ref` is a branch and must exist, except the default branch: see "The first land". `ref_set` creates all others. `source` and `since` are changeset ids. `onto` is a branch or a changeset id. A branch is resolved once, and the answer names the id.
+- `changeset_combine` stores its results as drafts of `repo`. `source_repo` is a fork or the source of a fork, in the same pool. Each repository has its own list of LFS objects. So when changesets made from `source_repo` are stored, `repo` gets a row in `lfs_objects` for each pointer in them, if `source_repo` has one. The later `land` names only `repo`.
+- `mapping[]` has a pair `from`, `to` for each changeset of the chain, also when the id stays. A `merge` has one pair, for `source`. For the checkout client both operations also put it into `_meta["talea/mapping"]` of the MCP result (`checkout.md`).
+- `request_key` has at most 255 bytes; a longer one is `invalid`. `copy_behind` and `event_no` are explained in `events.md`.
+- In an archived repository both answer `denied` with `details.reason = "archived"`.
+- **Paths of a token** (`access.md`). For a token with path limits, `combine` checks each path in `resolve`, and each path of a result whose entry differs both from `onto` and from every changeset that it was made from. One outside the limits gives `denied`. `land` checks the paths again in `moveRefs`.
 - `how` in `land`: `rebase` (default), `merge`, `squash`, or `exact`. `pick` and `revert` need a draft first, because the caller should see what comes out.
 
 **Four ways to land**
@@ -235,21 +239,19 @@ The error code is `conflict`. Over MCP it is a normal result, printed as text as
     {"path": "old/util.go", "kind": "delete_edit", "deleted_on": "branch", "moved_to": "internal/util.go"}
   ],
   "next": {"operation": "changeset_combine",
-           "arguments": {"how": "rebase", "source": "3f2a…", "since": "77aa…", "onto": "c0d1…"},
-           "text": "Send this call with resolve[] for each path. Then land the new head."},
-  "next_cursor": null
+           "arguments": {"repo": "acme/app", "how": "rebase", "source": "3f2a…", "since": "77aa…", "onto": "c0d1…"},
+           "text": "Send this call with resolve[] for each path. Then land the new head."}
 }
 ```
 
-- `at` is the changeset of the chain that conflicts. Those below it are done and stored as drafts, except in a dry run. `next` starts exactly there, so the caller never sends the same resolution twice.
+- `at` is the changeset of the chain that conflicts. Those below it are done and stored as drafts, except in a dry run. `next` starts exactly there, so the caller never sends the same resolution twice. It has `source_repo` too if the call had one.
 - In a dry run nothing is stored, so `done` is empty and `next` is the whole range.
-- `next_cursor` goes into `cursor` of the call in `next`.
 - `next.onto` is an id, not a branch. The same call therefore gives the same hunks with the same numbers, although the branch moves meanwhile.
 - `line` is the line in the merged file, with earlier hunks counted with their branch side. `before` and `after` are up to 3 lines each.
-- Kinds: `content`, `add_add`, `delete_edit`, `binary`, `link`, `submodule`, `file_dir`, `no_merge`, `bases`, `too_large`.
+- Kinds: `content`, `add_add`, `delete_edit`, `binary`, `link`, `submodule`, `file_dir`, `no_merge`, `bases`, `too_large`, `case`. For `case`, `other_path` names the path that it clashes with.
 - `moved_to` appears when the deleting side added a file with exactly the base content. The search stops after 10,000 changed paths.
-- Each side of a hunk is cut at 4 KiB and marked `"cut": true`. All paths and kinds come first, then hunks until the size limit of the answer, then `next_cursor`. To see a whole file, call `file_read` with the revision `onto` (branch side), `at` (change side) or the first parent of `at` (base).
-- If a side is not valid UTF-8, `hunks` is absent. The caller reads the three files over HTTP.
+- Each side of a hunk is cut at 4 KiB and marked `"cut": true`. All paths and kinds come first, then hunks until the size limit of the answer. If more follow, the answer has a `cursor`; it goes into `cursor` of the call in `next`. To see a whole file, call `file_read` with the revision `onto` (branch side), `at` (change side) or the first parent of `at` (base).
+- If a side is not valid UTF-8, each bad byte is shown as U+FFFD and the file has `"lossy": true`. `take` uses the real bytes. A `text` with U+FFFD for a hunk of such a file is `invalid`.
 
 **Resolving.** `resolve` is applied to the lowest changeset of the range:
 
@@ -258,7 +260,8 @@ type Resolve struct {
 	Path  string    `json:"path"`
 	Take  string    `json:"take,omitempty"`  // "branch" or "change": that side of the whole path
 	Hunks []HunkFix `json:"hunks,omitempty"` // each hunk of the file exactly once
-	// Or one of the forms that changeset_create has: text, content_id, edits (on the branch side), delete.
+	// Or one content form of changeset_create (writing.md), with mode? as there.
+	// `edits` work on the branch side. No base_content_id: `at` and `onto` are fixed ids.
 }
 type HunkFix struct {
 	N    int     `json:"n"`
@@ -267,7 +270,9 @@ type HunkFix struct {
 }
 ```
 
-A hunk that is missing or named twice is `invalid`. A path that is not in conflict is allowed only with a `changeset_create` form; that is how a caller moves an edit to `moved_to`. Paths left out come back as a new `conflict`. The result is a draft like any other, and a later version of the same change.
+A hunk that is missing or named twice is `invalid`. A path that is not in conflict is allowed only with a `changeset_create` form; that is how a caller moves an edit to `moved_to`. Paths left out come back as a new `conflict`. Without `mode`, the path gets the merged mode, else that of the branch side, else that of the change side. What the caller sends goes through the same code and checks as in `changeset_create` (`writing.md`). A merged file named `.gitmodules` or `.gitattributes` must pass git's own check too, else `invalid`. The result is a draft like any other, and a later version of the same change.
+
+A person with a clone needs none of this: `git pull --rebase`, an editor and a push do the same. `tal changeset combine --edit` opens the hunks in an editor for work without a clone (`checkout.md`).
 
 **Worked example.** An agent has the chain A, B on an old `main`. B and `main` changed line 41 of `client/http.go`.
 
@@ -278,32 +283,34 @@ A hunk that is missing or named twice is `invalid`. A path that is not in confli
 ## How `land` works
 
 1. Resolve `source` in its repository. Check the right `land` on the ref.
-2. If `landed` has a row for this ref and `source`, or `source` is contained in the tip, answer that with `already: true`.
+2. **Landed before?** Answer the old result with `already: true` in three cases: `request_key` has a move and the tip still contains its result; `landed` has a row for this ref and `source` and the tip still contains its `landed_id`; the tip contains `source` itself. If a forced push dropped the result, the work is gone, so go on. A `request_key` whose result was dropped is `invalid`: the caller sends a new key.
 3. Take a lock in memory for this ref. Wait at most 10 seconds, then `unavailable`. This only avoids useless work; the compare-and-swap in step 8 gives the correctness.
-4. Read the tip. **Look for a candidate**: a draft of the same principal with `origins.via = 'land'` and a row in `rewrites` where `from_id` is `source`, `onto_id` is the tip and `how` is equal. If the call has a `message`, the candidate must have it too. If there is one, use it. Without this, every repeated `land` would make a new id, and tests would never belong to the right one. Drafts from `changeset_combine` do not count here, because they can hold a resolution that this call did not ask for.
+4. Read the tip. **Look for a candidate**: a draft of the same principal with `origins.via = 'land'` and a row in `rewrites` where `from_id` is `source`, `onto_id` is the tip and `how` is equal. If the call has a `message`, the candidate must have it too. If there is one, use the newest. Without this, every repeated `land` would make a new id, and tests would never belong to the right one. Drafts from `changeset_combine` do not count here, because they can hold a resolution that this call did not ask for.
 5. Else call `combine`. On a conflict store the finished lower part as drafts and answer.
-6. For a dry run: evaluate rights, path rules and checks by reading, write nothing, and answer `would` with `landed`, `conflict`, `denied` or `checks_missing`. The answer is advice, because the tip may move.
-7. Write the merged contents, then the rows of the new changesets, their `origins`, `rewrites` and drafts, then their git objects into the git copy.
+6. For a dry run: evaluate rights, path rules and checks by reading, and write nothing. The answer is the result or the error that the real call would give now. In a result `move_no` and `event_no` are 0, and an id that does not exist yet is left out. It is advice, because the tip may move.
+7. Write the merged contents, then the rows of the new changesets, their `origins`, `rewrites` and drafts, then their git objects into the git copy. The point `land.objects_in_copy` of `quality.md` stands here.
 8. Call `moveRefs` with the tip of step 4 as the old value. Rights, path rules and checks are evaluated there. If the tip is another one now, go to step 4, at most three times, then `unavailable`.
-9. In the same transaction write `landed` rows: for each new changeset, for each changeset in `rewrites` that it came from, and further back. So a caller can ask "where did my change land" for any earlier version, also after a merge queue rebuilt it. `pick` and `revert` rows are not followed, and rows with `resolved_files` above 0 neither (see "Security"). A row that exists stays as it is. Set `changes.landed_id`.
-10. The git copy, the event and the answer follow, as in `git-compat.md`.
+9. In the same transaction write `landed` rows: for each pair of `mapping`, for each changeset in `rewrites` that its source came from, and further back. So a caller can ask "where did my change land" for any earlier version, also after a merge queue rebuilt it. `pick` and `revert` rows are not followed, and rows with `resolved_files` above 0 neither (see "Security"). An existing row stays if the tip still contained its `landed_id`; otherwise it is replaced. Set `changes.landed_id`.
+10. The git copy, the event and the answer follow (`syncCopy` in `events.md`).
 
-If `combine` returned an empty plan because every change is already on the branch, nothing moves. `landed` gets rows with the tip and its `move_no`, and the answer has `already: true`.
+**The first land.** If the default branch does not exist, there is nothing to combine with. `land` checks the path rules and checks as always and creates the branch at `source`, with unchanged ids and merges included. The old value in step 8 is "absent", and `old` is `null`. `squash` and `merge` are `invalid` here. If two callers do this at once, the second one meets the new branch: its own root changeset is then rebased like any other.
 
-**Landing again after a revert.** A `land` of the same source answers `already: true` with the old landed id, although a later revert took the change out. That is on purpose: a retry must not land twice. To bring it back, revert the revert, or `pick` the landed changeset onto the branch and land the new draft.
+If `combine` returned an empty plan because every change is already on the branch, nothing moves. `landed` gets rows with the tip and its `move_no`, by the rule of step 9, and the answer has `already: true`.
 
-**A reverted merge.** After the revert of a merge, a second merge of the same branch brings only the new commits. The first ones count as merged. Git behaves the same `[P]`. The answer of `revert` for a merge says so and names the way back: revert the revert first.
+**Landing again after a revert.** A `land` of the same source answers `already: true` with the old landed id, although a later revert took the change out: the branch still contains it. That is on purpose: a retry must not land twice. To bring it back, revert the revert, or `pick` the landed changeset onto the branch and land the new draft.
+
+**A reverted merge.** After the revert of a merge, a second merge of the same branch brings only the new commits. The first ones count as merged. Git behaves the same `[P]`. The field `note` in the answer of `revert` for a merge says so and names the way back: revert the revert first.
 
 ## Checks and merged results
 
-A check belongs to one changeset id. For each required check of the branch, the gate in `moveRefs` accepts a `pass` on the new tip. It also accepts a `pass` on `source`, if both are true:
+A check belongs to one changeset id. The gate is in `checks.md`; this is what it means for a land. For each required check of the branch, it accepts a `pass` on the new tip. It also accepts a `pass` on `source`, if both are true:
 
 1. The rule does not demand the exact result (`ref_rules.on_result = 0`).
 2. For each new changeset, each changed path has the same entry there as in its source. So no content was merged. `merged_files` is 0 for all of them.
 
 If the gate refuses, the candidate stays as a draft, its missing checks are marked requested, and `details` is `{"candidate": "…", "missing": ["test"]}`. The caller waits with `check_list` on the candidate and calls `land` again, with the old source or with the candidate. If the tip did not move, step 4 finds the candidate and exactly the tested id lands. If it moved, there is a new candidate.
 
-So: on a branch without required checks a merged file lands untested, as with `git rebase`. The answer and the `landed` row show it. On a branch with required checks it never does.
+So: on a branch without required checks a merged file lands untested, as with `git rebase`. The answer, the event and the row in `rewrites` show it. On a branch with required checks it never does.
 
 **Two changes that pass alone and break together.** A renames a function. B adds a call to the old name in another file. Both pass, no path is shared, git merges them cleanly, and the build fails `[P]`. Condition 2 does not catch this, because no content was merged. `on_result = 1` does: only a check on the new tip counts. The price is a race. If tests take time T and other lands come at a rate r, a candidate is still current after its test with a probability of about e^(-r·T): 37 % for a test of 10 minutes and 6 lands an hour. Above that, use a queue. Without `on_result`, CI tests each new tip after the move and a program reverts; `proposal-ci.md` describes that.
 
@@ -333,9 +340,11 @@ Changeset ids never change, so an edit or a rebase gives a new id. `changes` kee
 One function runs for every new draft, in its transaction:
 
 1. The changeset is already a version of a change: nothing to do.
-2. **We know the predecessor.** `changeset_create` with `replaces`, or `changeset_combine` with `rebase`: next version of the predecessor's change. `squash`: next version of the change of `source`.
+2. **We know the predecessor.** `changeset_create` with `replaces` (refused if that change has landed), or `changeset_combine` with `rebase`: next version of the predecessor's change. `squash`: next version of the change of `source`. A dropped changeset gives no version.
 3. **The commit names itself.** The label is the value of `Change-Id:` in the last paragraph of the message, else of a `change-id` header; at most 100 visible ASCII characters. If an open change has this label and the same target branch, add a version. Not for `pick`, `revert` and `merge`.
 4. Else insert a new change with version 1, with the label if there is one.
+
+A forced push that drops the landed result does not open the change again; a new land sets a new `landed_id`.
 
 If one push brings two commits with the same label, the second gets a change without a label. A landed change is closed: the same label then starts a new change. Git keeps the trailer in a cherry-pick, so the target branch is part of the key, as in Gerrit.
 
@@ -356,11 +365,11 @@ So a git user who edits a change and pushes it again needs the trailer, from Ger
 
 - **Versions of a stack**: `change_get`, and the parents in `changeset_get`.
 - **Drafts for a git user**: `git fetch origin refs/changes/<change_id>/<version>`, or `refs/changes/<change_id>/*` for all versions.
-  1. These names are never advertised. The handler starts `git upload-pack` with `-c uploadpack.hideRefs=refs/changes`.
-  2. In protocol version 2 the client sends `ref-prefix` lines. If one starts with `refs/changes/<32 letters>/`, the server first writes the git objects of those versions into the copy, creates the refs there, and leaves the option out for this request. A wildcard over all changes gets nothing.
+  1. These names are never advertised. `git upload-pack` gets `-c uploadpack.hideRefs=refs/changes`, and `git receive-pack` always gets `-c receive.hideRefs=refs/changes`. Without the second one, `git push --mirror` from a clone asks to delete them `[P]`.
+  2. In protocol version 2 the client sends `ref-prefix` lines. If one starts with `refs/changes/<32 letters>/`, the server first writes the git objects of those versions into the copy, creates the refs there, and leaves the option out for this request. A wildcard over all changes gets nothing. Over SSH one `git upload-pack` for the whole session cannot do this, because its options are fixed before the client sends a name `[P]`. So there too the server starts one `git upload-pack --stateless-rpc` for each request (`git-side.md`).
   3. So a draft costs nothing on the git side until somebody asks for it. A clone and a plain `git fetch` never see one `[P]`. The refs are derived: when a draft expires, the job deletes its ref in the copy.
   4. A push to `refs/changes/` is refused. A client with protocol version 0 cannot fetch by this name.
-  5. The home does this. A server with a read copy sends such a fetch to the home.
+  5. The home does this. A server with a read copy sends a request to the home if it has a `ref-prefix` under `refs/changes/`, or if it wants an id that the read copy does not have. The second half is needed because a fetch is two requests, and only the first has the name `[P]`.
   6. These refs count as refs of the repository in the check of wanted ids, because every reader may read its drafts anyway.
 - **Compare two versions.** `diff(base=v1, rev=v2)` also shows what came from `main` if the base moved. To remove that: `changeset_combine(how=rebase, source=v1, onto=<parent of v2>)`, then `diff` from that draft to v2. With git: `git range-diff`. No operation of its own.
 - **Comments that follow lines** belong to the product. It stores changeset, path, side and line. For a new version it asks `diff` for that path without context lines and goes through the hunks in order. A hunk that ends before the line adds `new_lines - old_lines`. A hunk that covers the line makes the comment outdated. Else the comment moves by the sum. If the path is gone, the comment is outdated.
@@ -368,11 +377,11 @@ So a git user who edits a change and pushes it again needs the trailer, from Ger
 
 ### `refs/for/<branch>` with a merge commit
 
-Today's text refuses it, because the server could not merge. From the step that has `merge`:
+Before step 5 a chain with a merge commit is refused: "a merge cannot land here yet; run git pull --rebase". From step 5 on the handler calls `land` like this:
 
-1. The lowest pushed changeset stands on the tip: the push lands with its ids, merges included.
-2. Else, if the chain has a merge: the server lands it with `how = merge`. Nobody's ids change, and `git pull` followed by this push works.
-3. Else it lands with `rebase`, as before.
+1. The lowest pushed changeset stands on the tip, or the default branch does not exist yet: `how = rebase`. Nothing is rewritten, so all ids stay, merges included.
+2. Else, if the chain has a merge: `how = merge`. Nobody's ids change, and `git pull` followed by this push works.
+3. Else `how = rebase`.
 
 ## Lock files and generated files
 
@@ -392,9 +401,10 @@ With `-merge`, the path is a conflict `no_merge` as soon as both sides changed i
 |---|---|
 | The server stops during a merge | Nothing is written. Temporary directories are deleted at start. |
 | The server stops after writing contents or drafts, before `moveRefs` | Unused rows. The candidate expires as a draft, or the next `land` finds it. |
-| The server stops after the branch moved | `git-compat.md` repairs the copy. A repeated `land` answers from `landed`. |
+| The server stops after the branch moved | The repair in `events.md` brings the copy up to date. A repeated `land` answers from `landed`. |
 | The answer of `changeset_combine` is lost | The caller sends it again and gets a second draft with another time and id. The first one expires. |
 | Two callers land on one branch | One waits for the lock in memory, then plans on the new tip. |
+| A forced push drops a landed change | The same `land` lands it again and replaces the row in `landed`. |
 | One land merges for a long time, 60 seconds at most | Other lands on this branch get `unavailable` after 10 seconds. Only an account that may land there can cause it. Pushes do not wait. |
 | A push moves the branch between plan and move | The compare-and-swap fails, and the land plans again, at most three times. |
 | The home changes during a land | The epoch check in `moveRefs` refuses. The caller gets `unavailable` and tries again. |
@@ -438,34 +448,36 @@ With `-merge`, the path is a conflict `no_merge` as soon as both sides changed i
 7. **Untested result.** Two changes to one file, both with `pass`. The first lands. The second is refused with a candidate, and after a `pass` there exactly that id is on the branch.
 8. **`on_result`.** The example with the renamed function: with 0 it lands and the build is broken; with 1 it is refused.
 9. **Queue.** The loop above as a test program, with 16 requests of which one is bad: 15 land, and `landed` answers for every original id.
-10. **False landing.** Combine a stranger's draft with `take: branch` for its only file and land it. The stranger's `land` does not answer `already`.
+10. **False landing.** Combine a stranger's draft with `take: branch` for its only file and land it. The stranger's `land` does not answer `already`. With a token limited to `docs`, a `resolve` for a path in `src` is `denied`.
 11. **Fork leak.** A private changeset of the source as `source`, `since` and `onto` from a fork: `not_found` each time, and never a hunk.
-12. **Drafts over git.** `git ls-remote` and `git clone` show no `refs/changes`. `git fetch origin refs/changes/<id>/2` works with git 2.43 and the newest git. Another user's read token works, no token does not.
+12. **Drafts over git**, each over HTTPS and over SSH. `git ls-remote` and `git clone` show no `refs/changes`. `git fetch origin refs/changes/<id>/2` works with git 2.43 and the newest git. Afterwards `git clone --bare` and `git push --mirror` say "Everything up-to-date". Another user's read token works, no token does not.
 13. **Names.** Amend and push with the trailer: version 2. The same with the header only: version 2 after `--amend`, a new change after `git rebase`. 20 pushes at once with one label: one change, versions 1 to 20.
-14. **`tal verify`** passes after all of the above: each new id is recomputed.
+14. **Dropped by force.** Land, force the branch back, land again: it lands again, and a third call answers `already: true` with the second result.
+15. **A top that changes nothing.** The top changeset of a chain is already on the branch, and a check is required. Two calls of `land` name the same candidate.
+16. **First land.** Two callers land on a new repository at once. One creates `main` with its own id, the other is rebased onto it.
+17. **`tal verify`** passes after all of the above: each new id is recomputed.
 
 ## Needs from other parts
 
 | Part | Needed |
 |---|---|
-| format | The vectors with a `change-id` header, unknown headers and merges, and the committer rule of `land`. `format.md` has them. |
-| storage | `rewrites`, `changes` and `change_versions` next to its tables. The job `expire` deletes a change without versions and without `landed_id`. An open review needs a way to extend `drafts.expires_at`. `landed` rows as in step 9 of `land`. |
-| access | `ref_rules.on_result BIGINT NOT NULL`, 0 or 1. |
-| ci | The gate as above; `checks_missing` with `candidate`. `check_set` and `check_list` on a candidate. |
-| reading | `treeDiff`, `mergeBases` with all bases, and `diff` with four numbers for each hunk and `context: 0`. `reading.md` has them. |
-| large files | Its attribute function, with `merge` as one more name. |
-| changesets and git side | `changeset_create` takes `replaces`. The `ref-prefix` rule for `refs/changes`. |
-| servers | A fetch with a `refs/changes/` prefix goes to the home. `merged_files` in `internal.proto` is a list of pairs, not of paths. |
-| events | `via: "land"` with `how` and the number of merged files. |
+| large files, writing | The attribute function gives `merge` as well. The comparison for `case` and git's strict check are functions that `combine` can call. |
+| git side | The rules above for `refs/changes/` and `refs/for/`. |
+| checks | The gate with the two conditions above, and `candidate` in `checks_missing`. |
+| quality | The two rules below for `tal verify`; after each name stands the damage for its test. The three tables keep no object alive, so the "unowned" rules do not change. |
+
+```sql
+-- rewrite_row         UPDATE rewrites SET how = 'land'
+SELECT changeset_id, merged_files FROM rewrites WHERE from_id = changeset_id
+  OR how NOT IN ('rebase', 'merge', 'squash', 'pick', 'revert') OR merged_files < 0 OR resolved_files < 0;
+-- change_version      UPDATE changes SET versions = 0
+SELECT v.change_id, v.version FROM change_versions v JOIN changes c
+  ON c.repo_id = v.repo_id AND c.change_id = v.change_id WHERE v.version < 1 OR v.version > c.versions;
+```
 
 ## Conflicts
 
-1. `git-compat.md` and `proposal.md` say that a merge commit pushed to `refs/for/<branch>` is refused, for good. This file changes that once `merge` exists.
-2. The plan puts content merge in step 6. It needs nothing else from step 6, and it is about 200 lines. **It should move to step 2**, next to `land`; until then the same `land` answers `content` conflicts for files that git would merge. `merge`, `squash`, `pick`, `revert` and names belong to step 5, because a forge product needs them for its merge button.
-3. `proposal.md` and `proposal-ci.md` say that a land may put an untested result on the branch. With merged contents and required checks that is no longer so. `access.md` states the same rule.
-4. `design.md` gives `busy` as a result of `land`. The fixed error list has `unavailable` for it.
-5. `proposal.md` asks for git 2.29, and `servers.md` wants 2.43. This part works with both: the options of `merge-file` are in the source of 2.29.0. Only 2.43.0 ran.
-6. `schema.sql` has no table for `rebased_from`. The three tables above fill that gap.
+`../proposal.md` still has the state before this design. It puts content merge and merge commits in step 6; here they are in steps 2 and 5. It refuses a merge commit pushed to `refs/for/<branch>` for good; here it lands from step 5 on. It and `../proposal-ci.md` say that a land may put an untested result on the branch. With merged contents and required checks that is not so here.
 
 ## Checked and not checked
 
@@ -489,12 +501,13 @@ The file that people committed differs from the clean result in 92 files with `g
 - Time for one file of 778 lines: 9 ms with the start of the process, of which 7 ms are the start alone. Median in the replay: 14 to 39 ms, on the busy machine.
 - Several merge bases: the numbers above. A script did the steps with `git merge-tree` for each inner merge, not with our own function.
 - The parser, on all files and on random ones. It skipped 729 random cases without a final newline, because the plain call treats them differently; hand-written cases cover that rule.
-- The tables, on both databases and after `schema.sql`: 20 writers at once gave versions 1 to 20 of one change. Landing frees the label. Deleting a changeset deletes its version.
+- The tables, on both databases inside the complete `schema.sql`: 20 writers at once gave versions 1 to 20 of one change. Landing frees the label. Deleting a changeset deletes its version. The query for a candidate finds it for a dropped top changeset, and not for another tip. A `landed` row is kept or replaced as told. The way back through `rewrites` stops at a resolution. The two rules for `tal verify` are silent on good rows and report their damage.
 - `change-id` header and trailer through push, clone, amend, rebase and cherry-pick, with `receive.fsckObjects=true`. The round trip with Jujutsu 0.48.0.
 - `ref-prefix` lines of the client for each form of fetch, and `uploadpack.hideRefs`, with protocol versions 0 and 2.
+- `refs/changes` over SSH, with a stand-in for the `ssh` program: with one process for the session the fetch of a draft fails; with one process for each request it works, and so does a clone with `--depth 1 --filter=blob:none`. The second request has the wanted id and no name. `git push --mirror` asks to delete the draft's ref, and does not with `receive.hideRefs`.
 - The renamed function that breaks the build, the merge by a writer limited to `docs`, the attack with an old file, and the reverted merge: with git commands, not with the server.
 - `git check-attr merge` in a directory with only `.gitattributes`.
 
 **Read, on 2026-12-27:** Jujutsu and git (`docs.jj-vcs.dev/latest/git-compatibility/`), Gerrit on `Change-Id` and uploads (`gerrit-review.googlesource.com/Documentation/user-changeid.html`, `user-upload.html`), GitHub's merge queue (`docs.github.com`, "Managing a merge queue"), GitLab's merge trains (`docs.gitlab.com/ci/pipelines/merge_trains/`), git's `gitattributes` and `merge-file` texts and source. A web search showed a patch on the git list in April 2026 that keeps `change-id` in `git rebase`; we could not open it, and git's source of 2026-12-24 does not have it.
 
-**Not checked:** `combine`, `land` and the gate as Go code of the server. The limits (8 MiB, 10 s, 4 processes, 60 s, 100 inner merges) are guesses. The materialised `refs/changes` inside the real handler. The queue loop. `git range-diff` with these refs. The formula for the race assumes that lands arrive at random.
+**Not checked:** `combine`, `land` and the gate as Go code of the server. The limits (8 MiB, 10 s, 4 processes, 60 s, 100 inner merges) are guesses. The materialised `refs/changes` inside the real handler, and a real SSH server. The kind `case`, the checks of `resolve`, the path limits of a token, the rows in `lfs_objects` after a combine from a fork, and the first land are text only. The queue loop. `git range-diff` with these refs. The formula for the race assumes that lands arrive at random.

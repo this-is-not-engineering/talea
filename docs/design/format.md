@@ -111,7 +111,7 @@ The **pool salt key** is 32 random bytes, made with the pool and never changed. 
 
 ### What a decoder refuses
 
-It never skips what it does not know. It refuses: an unknown kind, mode or optional part; optional parts out of order; bytes left over; a count that the remaining bytes cannot hold (checked before memory is reserved); paths out of order or twice; a bad path; the null id for a submodule. It also refuses `p` and `p/x` in one list, unless exactly one of them is a deletion: that is a file that became a directory, or the reverse.
+It never skips what it does not know. It refuses: an unknown kind, mode or optional part; optional parts out of order; bytes left over; a count that the remaining bytes cannot hold (checked before memory is reserved); paths out of order or twice; a bad path; the null id for a submodule. It also refuses `p` and `p/x` in one list, unless exactly one of them is a deletion: that is a file that became a directory, or the reverse. In a tree node it refuses a received git tree id that is equal to the id of the standard tree, because then two node ids would name one directory.
 
 Decoding and encoding again must give the same bytes.
 
@@ -145,7 +145,7 @@ id        = SHA-256( record )
 
 The signature of a tag is the end of its message, inside `Tail`.
 
-A tag, light or annotated, that names a file or a tree is not kept. The import lists it. This is rare: git's own repository has one among 1,021 annotated tags. A later target kind changes no existing id.
+A tag, light or annotated, that names a file or a tree is not kept. A push of one is refused, and the report of an import names it (`import.md`). This is rare: git's own repository has one among 1,021 annotated tags. A later target kind changes no existing id.
 
 ## Directory tree
 
@@ -198,21 +198,22 @@ As long as nothing was erased, a changeset has one git id and a git commit has o
 
 ### Creating a changeset
 
-One function does this for the tool API, a land, a push and an import. The inserts are one transaction. Contents are hashed and stored before it.
+One function does this for the tool API, a land, a push and an import. The inserts are one transaction (`storage.md`). Contents are hashed and stored before it.
 
 1. A push or an import first looks up the git id in the pool. Found: done, that is the changeset. An id that an erasure replaced is refused.
+   **This lookup is no proof of access.** The pool also holds private forks, deleted branches and expired drafts. So every parent, tree and content that a pushed commit names must come in the same push, or be readable in **this** repository: `reached`, or one of its drafts. Otherwise the push is refused with `missing object <id>`, the same text as for an id that does not exist. Git does not check this: it accepted a hand-made commit that named a file which no ref reached, and then showed the file. `git-side.md` says where the check runs.
 2. Check the input for its door (see Validation).
 3. A git commit: read its trees into nodes, and take `diff(first parent root, root)` as `Changes`. The tool API: `apply` gives the root.
 4. Set `GitTree` by its rule.
-5. For a commit that we write: build the tail without a signature, sign the git commit bytes, and insert the `gpgsig` header (access part).
-6. Read `pools.salt_key` with a shared lock on the row (PostgreSQL: `FOR KEY SHARE`), so that a removal cannot exchange the parents meanwhile. Compute salts, record and id. If the row exists, use it as it is, even if parts of it are erased, and never fill an erased part again. The answer does not say that the row was there: it may be a draft of another fork.
+5. For a commit that we write: build the tail without a signature, sign the git commit bytes, and insert the `gpgsig` header (`access.md`).
+6. Read `pools.salt_key` with a shared lock on the row (PostgreSQL: `FOR KEY SHARE`), so that a removal cannot exchange the parents meanwhile. Compute salts, record and id. If the row exists, use it as it is, even if parts of it are erased, and never fill an erased part again. The answer says that the row was there only if this repository could read it before (`existed` in `writing.md`): it may be a draft of another fork.
 7. Compute the git commit id. For a git commit it must equal the received one, else `invalid`. If another changeset has this git id and its git commit bytes are equal, return that changeset. If the bytes differ, answer `invalid`.
-8. Insert the changeset, its files and its tree nodes.
+8. Insert the changeset, its files and its tree nodes, and the rows that show it in this repository (`storage.md`).
 
 ### Header text that we write
 
 - `author <name> <<email>> <seconds> <zone>` and `committer …` likewise, an empty line, the message. If the message does not end in a line feed, add one.
-- A time given as RFC 3339 becomes whole seconds since 1970 and its offset as `+HHMM` or `-HHMM`. `Z` is `+0000`.
+- The time is whole seconds since 1970. The zone is always `+0000`.
 - A `land` that rebases takes `Unsigned(Tail)`, removes the `committer` header, and inserts the new committer line after the author header and its continuation lines. Then it signs. All other headers and the message stay.
 
 ## Erasure
@@ -222,21 +223,7 @@ Erasure removes bytes and leaves the record. Any part can be erased.
 ### What an erased object looks like
 
 - The row in `changesets` or `tags` holds a **replacement**: a tail, a list of changes or a git tree id. All code reads it like any other value. Git ids and trees are derived from it.
-- The table `erased` holds the original record and the salts of the parts that remain.
-
-```sql
-CREATE TABLE erased (
-  pool_id          BYTEA NOT NULL REFERENCES pools (pool_id),
-  object_id        BYTEA NOT NULL,   -- changeset_id or tag_id
-  removal_id       BYTEA NOT NULL,   -- the last removal that changed this object
-  record           BYTEA NOT NULL,   -- the bytes that hash to object_id
-  tail_salt        BYTEA,            -- NULL: this part is erased
-  changes_salt     BYTEA,            -- NULL: erased; always NULL for a tag
-  git_tree_salt    BYTEA,            -- NULL: erased, or the record has no such part
-  signed_tail_salt BYTEA,            -- NULL: erased, or the record has no such part
-  PRIMARY KEY (pool_id, object_id)
-);
-```
+- One row in the table `erased` (`schema.sql`) holds `record`, the original bytes that hash to the id; `removal_id`, the last removal that changed the object; and one salt for each part. A salt that is NULL means that this part is erased, or that the record has no such part. A tag uses only the salt of its tail. Only the job of `removal.md` writes this table.
 
 A changeset with nothing erased has no row here. Its salts and record are computed when needed, so the normal case stores nothing extra. The salts of the remaining parts must be saved **before** the old bytes go, because they depend on the whole changeset. Whoever deletes a changeset or tag deletes this row too.
 
@@ -251,7 +238,7 @@ Branches, checks, landed rows and events name changesets by native id, so an era
 | Path | One component gets a new name, `erased-<token>`. For a directory, this covers all below it. | `changes` of each changeset that lists a path there |
 | Text of a tag | A new tag `Tail` | `tail` of the tag |
 
-The old content id is erased with the list. It would be an unsalted hash of a possibly short secret. The server keeps it in the block list of the removal part, and never shows it.
+The old content id is erased with the list. It would be an unsalted hash of a possibly short secret. The server keeps it in the block list of `removal.md`, and never shows it.
 
 `<token>` is random and different for each replaced item, so two erased things do not become equal. A mask is the same everywhere. Two changesets that differed only in the masked text can then get the same git id; rule 6 below keeps them apart.
 
@@ -281,17 +268,19 @@ For one object:
 3. For each part in the record: with a salt, the leaf must match. Without one, the part is *erased*: report it, do not fail.
 4. If `signed_tail` is absent or erased, the stored tail must equal its own `Unsigned`.
 
+`changeset_get` shows the erased parts, as `erased: ["tail"]`. `tal verify` runs these steps for every object; `quality.md` has all its rules.
+
 The result is `ok`, `ok, erased: [parts]` or `damaged`. The server also requires that `removal_id` names a removal in `removals` that has finished or is running; otherwise the object is `damaged`. A client cannot check that. It must show an erased part as "replaced by the server, not proven" and must never report it as verified. So a server can hide or replace a part only with a visible mark. It can never change a parent.
 
 ### What erasure cannot do
 
 - Old clones, forks elsewhere, logs and caches keep the data. **A leaked secret must still be changed.**
 - An old git id is itself a hash of the erased bytes. Who has one, and has all the rest, can test guesses. So the server must not publish old ids. It answers "replaced by …" only to a caller who sends an old id. A message such as `This reverts commit <old id>` holds one too; the removal should exchange such ids, which erases the `tail` of those commits.
-- A caller with `write` can create the original again. The answer is then the existing id, which confirms the guess. This is one logged and limited call for each guess, with all the rest of the changeset right. For a file it is one refused upload for each guess. It cannot be avoided: a server that keeps a secret out must recognise it.
+- A caller with `write` can create the original again. The answer is then the existing id, which confirms the guess. This is one logged and limited call for each guess, with all the rest of the changeset right. A refused upload tells more. The server looks for the removed text inside each new file, so one file with millions of candidates tests them all at once. This cannot be avoided: a server that keeps a secret out must recognise it. So only a long random text stays unknown after a removal. A word or a short password can be found (`removal.md`).
 
 ## Why not the root tree
 
-The id does not cover the resulting root tree, so a client trusts the server for it (`merkle.md`). We keep it so, for four reasons:
+The id does not cover the resulting root tree, so a client trusts the server for it. We keep it so, for four reasons:
 
 1. **Erasure.** A root covers every file and name in the snapshot. A secret that lived for 10,000 commits would be in 10,000 roots, and all of them would lose their proof. Today only the changesets that touched it do.
 2. It would freeze the tree encoding for ever.
@@ -312,7 +301,7 @@ Two layers. The **format** rules hold for every door and are in the encoder and 
 | Tag tail | The same, but begins with `tag ` | `refs/tags/<name>` is a valid ref name | git's own check |
 | Message | | 1 byte to 64 KiB, UTF-8, no NUL | |
 | Name, email | | 1 to 255 bytes, UTF-8, no control character, no `<` or `>`, no space at either end | |
-| Time | | Whole seconds. At most 15 minutes ahead of the server and 24 hours behind it. Zone from `-1200` to `+1400` | |
+| Time | | Whole seconds. At most 15 minutes ahead of the server and 24 hours behind it | |
 | Parents | at most 1,024 | | |
 | Changes | At most 2,000,000 entries, and 256 MiB for the part | Request limits | |
 
@@ -350,7 +339,7 @@ Everything else stays an error, above all: git names, `.gitmodules` contents, du
 3. A new optional part gets the next free number and is added at the end of the record. Changesets without it keep their ids.
 4. A new mode, target kind or part is first *read* by one release and *written* by the next. Then two releases can run side by side.
 5. A change that rules 3 and 4 cannot express gets a new kind byte. New changesets use it, and old ones stay.
-6. SHA-256 repositories of git would need a new mode for 32-byte submodule ids and a second git id column. Nothing is reserved.
+6. SHA-256 repositories of git would need a new mode for 32-byte submodule ids and a second git id column. Nothing is reserved. **New users will meet this limit:** Git 3.0 plans SHA-256 as the default of `git init`, and git then refuses the push with "the receiving end does not support this repository's hash algorithm". So the answer of `repo_create` and the documentation must say `git clone` of the empty repository, which takes the format of the server, or `git init --object-format=sha1`.
 7. Before the freeze a change of the format may come with a migration that refuses to run on a database with changesets. After it, never.
 
 The freeze is one commit: `"frozen": true` in the vector file. From then on a test refuses any change to an existing line; new lines may be added.
@@ -363,7 +352,7 @@ The freeze is one commit: `"frozen": true` in the vector file. From then on a te
 |---|---|
 | `contents` | `bytes` gives `id` and `git_id` |
 | `trees` | `entries` give `bytes`, `id` and `git_id`. With `raw_git_tree`, that is the received tree and `git_id` is its id. Children come before parents. |
-| `changesets` | Parents, `tail`, `git_tree` and `changes` give the salts, `record` and `id`. `root_git_tree_id`, `git_parents` and `tail` give `git_commit_id`. `note` names the odd thing. |
+| `changesets` | Parents, `tail`, `git_tree` and `changes` give the salts, `record` and `id`. `root_git_tree_id`, `git_parents` and `tail` give `git_commit_id`. `note` names the odd thing. A change of mode 4 has `git_commit` in place of `id`. |
 | `tags` | The same. `unsigned_tail` is the tail after rule 7 of Rewriting. |
 | `erased` | Seven of the changesets after one tail, one path and one content were erased. A salt that is `null` is an erased part. `erased` lists the expected result of the verification. |
 | `header_rules` | `Unsigned` and the committer rule of `land` |
@@ -371,14 +360,6 @@ The freeze is one commit: `"frozen": true` in the vector file. From then on a te
 | `paths`, `refs` | The verdict of each door |
 
 The changesets are 19 commits of a repository made for this: two roots, an empty tree, a file that becomes a directory and the reverse, an octopus with a repeated parent, a bad time zone, a negative date, Latin-1 with an `encoding` header, `gpgsig` with `mergetag`, `change-id` and unknown headers, no empty line, NUL in the message, a submodule, old modes, an entry for an empty directory, and a path that is not UTF-8.
-
-## Operations
-
-| Operation | Input | Output | Right | Errors | Step | MCP |
-|---|---|---|---|---|---|---|
-| `changeset_proof` | `repo`, `id` of a changeset or tag that the repository shows | `record`, `tail`, `git_tree`, the bytes of `changes`, the salts that exist, `erased` | `read` | `not_found`, `invalid` | 6, with the checkout client | No: only programs verify |
-
-`changeset_get` returns `erased: ["tail"]` when it applies. `tal verify` (step 1) runs the verification above for every object, applies the changes and compares the root, and computes the git ids again.
 
 ## When things fail
 
@@ -412,6 +393,7 @@ The changesets are 19 commits of a repository made for this: two roots, an empty
 | Tags on files and trees | Rare | A target kind |
 | Unicode normalisation, reserved Windows names, names that differ only in case | Git accepts them. They are rules for new writes, not for the format | A rule in the write path |
 | Empty directories | Git has none. A received one survives in the git bytes | Nothing |
+| `changeset_proof`: an operation that returns record, salts and raw parts | Nothing uses it. The checkout client trusts the server, `tal verify` checks on the server, and a client can compare a git commit id. It would be one more answer that an erasure must get right | A client that must not trust the server. The format allows it already |
 | A text form with a prefix such as `cs_` | The field already says the kind | A field with mixed kinds |
 
 ## Tests that prove it
@@ -425,27 +407,13 @@ The changesets are 19 commits of a repository made for this: two roots, an empty
 6. **Create the erased changeset again:** the same id comes back and the row is unchanged.
 7. **Names like git.** Random names from the dangerous pieces, compared with `git fsck --strict`; ref names with `git check-ref-format`; ident lines with `git fsck`. No difference.
 8. **Fuzz** the decoders and the commit splitter: no panic, and what decodes encodes to the same bytes. A tree of 20 times the same subtree, 8 levels deep, is refused in seconds.
-9. **Damage.** Flip one byte in each stored column. `tal verify` reports `damaged`. Add a row to `erased` with a NULL salt and an unknown `removal_id`: `damaged`.
+9. **Foreign objects.** Push a hand-made pack with only a commit and a tree that names a content of a private fork, then one that names a tree, then a parent. Each is refused with `missing object`, and nothing is stored.
+10. **Damage.** Flip one byte in each stored column. `tal verify` reports `damaged`. Add a row to `erased` with a NULL salt and an unknown `removal_id`: `damaged`.
 
 ## Needs from other parts
 
-- **storage:** `pools.salt_key BYTEA NOT NULL`, 32 bytes, from step 1, copied when a pool is split. The table `erased`, at the latest with removal; it is copied and deleted with the objects it names. `trees.data` may use any inner form, but `tree_id` is the hash of the node above, so each entry needs its git id, and the node its received git id.
-- **removal** (`removal.md` has all of this): the rewriting above, a random token for each item, the block list of old content ids and old git ids, no public list of old ids, and old git ids cleaned out of `events.data` and of messages. Still open there: rule 6, and `removal_id` in the row for `erased`.
-- **access:** the signature is made before the id is computed. After a removal, signatures are gone from later commits, not merely invalid.
-- **import and push:** the list of relaxed messages; the report of skipped refs and tags; `invalid` when a derived commit id differs.
-- **read part:** show `erased`. Bytes that are not UTF-8 need a marked, lossy text form in JSON.
-- **interfaces:** `Content-Length` is required for uploads.
-
-## Conflicts
-
-- `design.md` says that an id is a kind byte followed by a hash. Here the kind byte is inside the hashed input, and the id has 32 bytes, as the shared rules say.
-- `design.md` hashes `Size`. This format does not.
-- `git-compat/review.md` asks for implicit deletes. This format lists each deleted path.
-- `git-compat.md` and the proposal say that a removal publishes the list of old and new git ids. That would let every reader test guesses. The new id should be given only to a caller who sends the old one.
-- `git-compat/design-mirror.md` says that git refuses `badFilemode` on push. Git 2.43 accepted it with a warning.
-- `access.md` says that signatures in later commits no longer verify after a removal. Here they are left out, because an old signature also allows guessing.
-- `gaps.md` suggests the plain SHA-256 of `Tail`. Without a salt, erased names and short secrets can be guessed.
-- The import promises to keep all tags. A tag that names a file or a tree is not kept.
+- **removal:** the header `x-duplicate` of rule 6 in "Rewriting", and `erased.removal_id` in its step `switch`.
+- **git side, import:** the check of parents, trees and contents in step 1 of "Creating a changeset"; the list of relaxed messages; the report of skipped refs and tags; `invalid` when a derived commit id differs.
 
 ## Checked and not checked
 
@@ -456,7 +424,7 @@ The changesets are 19 commits of a repository made for this: two roots, an empty
 | Whole histories. For each commit: derive the changes, apply them to the parent's tree, derive the git tree and commit from the result | All ids equal. git's repository: 86,839 commits, 22,022 merges, 9 roots, 100 commits without changes, 98 with `git_tree`. Also requests (6,741 commits, one bad time zone), resque (2,777, six with `git_tree`), grit (521) and strftime (193) |
 | Sizes in git's repository | 284,833 changed paths, half of them in merges. Largest list 2,374, largest tail 17,545 bytes, longest path 85 bytes. All tree nodes, uncompressed: 4.6 GB, because its root directory is wide. Storage must not keep them whole |
 | Odd commits | The 19 of the vector file, made with `git hash-object --literally`. One tree was also made with `git mktree` and one commit with `git commit-tree`: same ids |
-| Second implementation | 83 lines of Python give the same bytes for all contents, trees, changesets, tags and erased objects. The same author wrote both, so it does not prove that this text is clear |
+| Second implementation | 83 lines of Python give the same bytes for all contents, trees, changesets, tags and erased objects. The same author wrote both. A third program, written by another reader from this text alone, gives the same values and refuses every line of `refused` |
 | Erasure | strftime as told above. In resque: all 2,777 ids verify; `changes` erased in 557, `git_tree` in 6, `signed_tail` in 129, `tail` in 1; all git ids new. Rebuilt, `git fsck --strict` is silent and a clone works |
 | Three commits that differ only in a secret, one mask for all | Three different git ids by rule 6, all native ids verify, `tail` erased in two |
 | Names against `git fsck --strict` | 17,994 random entries, 961 refused by both, no difference |
@@ -465,12 +433,14 @@ The changesets are 19 commits of a repository made for this: two roots, an empty
 | Fuzzing, 40 seconds each | Record 210,000 runs, changes 243,000, tree 275,000, commit splitter 315,000: no fault at the end. An earlier run found one: the new committer line was put between an author line and its continuation. The rule for `land` above has the fix |
 | Hostile tree, 25 billion paths | Stopped at the limit |
 | Relaxed import | A strict `git fetch` refused requests and resque. With the list above it took both, and the odd repository. An unknown message id gave only a warning |
+| `git init` with SHA-256 as the default (`GIT_DEFAULT_HASH=sha256`), git 2.43 on both sides | The push to a SHA-1 repository failed with the text above. A clone of an empty SHA-1 repository was SHA-1, with protocol 2 and 0 |
+| Hand-made pack with a commit and a tree, `receive.fsckObjects=true` | `git receive-pack` took it, although no ref reached the file it named. `git show` then printed the file |
 | Path as an index key | 2,048 and 2,600 bytes fit, 2,700 failed: `index row size 2768 exceeds btree version 4 maximum 2704` |
 
 The run on git's repository used an earlier build of the probe, before `x-duplicate` and the last change of the names check. Both builds give the same native ids for resque.
 
-**Not run:** the rewriting of tags (only the cut of the signature is in the vectors), the block list, the shared lock, the tables, `changeset_proof`, two servers at once, and a history larger than git's.
+**Not run:** the rewriting of tags (only the cut of the signature is in the vectors), the block list, the shared lock, the tables, two servers at once, and a history larger than git's.
 
-**Read** on 2026-12-27: the sources of git 2.43.0 (`fsck.c`, `fsck.h`, `path.c`, `utf8.c`, `refs.c`), [git-fsck](https://git-scm.com/docs/git-fsck) and [fsck-msgids](https://raw.githubusercontent.com/git/git/master/Documentation/fsck-msgids.adoc) on git's main branch.
+**Read** on 2026-12-27: the sources of git 2.43.0 (`fsck.c`, `fsck.h`, `path.c`, `utf8.c`, `refs.c`), [git-fsck](https://git-scm.com/docs/git-fsck) and [fsck-msgids](https://raw.githubusercontent.com/git/git/master/Documentation/fsck-msgids.adoc) on git's main branch, and [BreakingChanges](https://github.com/git/git/blob/master/Documentation/BreakingChanges.adoc) for the plans of Git 3.0.
 
 **Inference, not run:** that git's programs stop on a SHA-1 collision when an object enters the copy; the cost of a rewriting for a large pool; clients other than git 2.43 with the header `x-duplicate`; other releases of git. No legal reading was made of whether a salted hash is enough for an erasure under data protection law.

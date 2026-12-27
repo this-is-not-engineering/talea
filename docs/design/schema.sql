@@ -22,6 +22,8 @@
 --                  a caller puts into a key has at most 255 bytes: request_key, names of checks,
 --                  identities. Then every key fits.
 --   row locks      SQLite has none: a write transaction is BEGIN IMMEDIATE.
+--   statistics     After the migrations the runner turns off the statistics of PostgreSQL for every
+--                  pool_id and repo_id. A new pool would else be read as a whole (storage.md).
 --
 -- Fixed rules for every table:
 --   content ids      32 bytes (SHA-256)     git ids     20 bytes (SHA-1)
@@ -60,7 +62,7 @@ CREATE TABLE repos (
   visibility     TEXT   NOT NULL,        -- 'private', 'public'
   default_branch TEXT   NOT NULL,        -- full name, 'refs/heads/main'; the branch may not exist yet
   forked_from    BYTEA,                  -- repo_id; no foreign key, the source may be gone
-  mode           TEXT   NOT NULL,        -- 'normal', 'following', 'removing', 'deleted'
+  mode           TEXT   NOT NULL,        -- 'normal', 'archived', 'following', 'removing', 'deleted', 'purging'
   move_no        BIGINT NOT NULL,        -- last number used in ref_moves
   event_no       BIGINT NOT NULL,        -- last number used in events
   event_shown    BIGINT NOT NULL,        -- last event that readers may see
@@ -84,7 +86,7 @@ CREATE TABLE changesets (
   git_id       BYTEA  NOT NULL CHECK (length(git_id) = 20),
   tree_id      BYTEA  NOT NULL,          -- native root tree
   generation   BIGINT NOT NULL,          -- 1 + highest generation of the parents; a root has 1
-  chain_id     BIGINT NOT NULL,          -- random; a chain is a run of first parents
+  chain_id     BIGINT NOT NULL,          -- random; a chain is a run of first parents. A move can change it (storage.md)
   depth        BIGINT NOT NULL,          -- 1 + depth of the first parent; a root has 1
   committed_at BIGINT NOT NULL,          -- time of the committer line in tail
   created_at   BIGINT NOT NULL,          -- when this server received it
@@ -140,11 +142,12 @@ CREATE TABLE trees (                     -- derived: one row for each distinct d
   git_id     BYTEA  NOT NULL CHECK (length(git_id) = 20),
   base_id    BYTEA,                      -- NULL: data holds all entries; else only the difference to base_id
   base_depth BIGINT NOT NULL,            -- 0 without a base, else 1 + base_depth of the base; at most 31
-  data       BYTEA  NOT NULL,
+  data       BYTEA  NOT NULL,            -- an empty tree has empty bytes, not NULL (a nil slice of Go becomes NULL)
   PRIMARY KEY (pool_id, tree_id),
   FOREIGN KEY (pool_id, base_id) REFERENCES trees (pool_id, tree_id)
 ) /*sqlite STRICT */;
 CREATE INDEX trees_by_base ON trees (pool_id, base_id) WHERE base_id IS NOT NULL;
+CREATE INDEX trees_by_git_id ON trees (pool_id, git_id);
 
 -- [storage.md, step 1]
 CREATE TABLE changeset_trees (           -- derived: the directories that a changeset rewrote
@@ -271,7 +274,7 @@ CREATE TABLE drafts (
   repo_id      BYTEA  NOT NULL,
   changeset_id BYTEA  NOT NULL,
   pool_id      BYTEA  NOT NULL,
-  principal_id BYTEA  NOT NULL,
+  principal_id BYTEA,                    -- whose open_drafts limit counts it. NULL: nobody's; the account is in origins
   created_at   BIGINT NOT NULL,
   expires_at   BIGINT NOT NULL,
   PRIMARY KEY (repo_id, changeset_id),
@@ -365,6 +368,7 @@ CREATE TABLE tokens (
   token_id     BYTEA  NOT NULL UNIQUE CHECK (length(token_id) = 16),        -- safe to show and to log
   principal_id BYTEA  NOT NULL REFERENCES principals (principal_id),
   parent_id    BYTEA  REFERENCES tokens (token_id),
+  ssh_key_id   BYTEA,                    -- made for this SSH key, for git-lfs; no foreign key, see text
   scope        TEXT   NOT NULL,          -- JSON list of scope items, or 'null' for no narrowing
   label        TEXT   NOT NULL,          -- claim of whoever made it: model, workflow, run
   created_by   BYTEA  NOT NULL,
@@ -493,8 +497,9 @@ CREATE TABLE follows (
   credential   BYTEA,                    -- encrypted {"user","password"}; NULL: none
   hook_hash    BYTEA  UNIQUE,            -- SHA-256 of the hook token; direction 'in' only
   principal_id BYTEA  NOT NULL,          -- who set it up; the author of the moves it makes
-  state        TEXT   NOT NULL,          -- 'running', 'failing', 'stopped'
-  problem      TEXT,                     -- JSON, NULL when running
+  state        TEXT   NOT NULL,          -- 'running', 'failing', 'stopped', 'switching'
+  problem      TEXT,                     -- JSON; NULL: none
+  skipped      TEXT   NOT NULL,          -- JSON list: refs of the source that this server cannot hold; '[]' if none
   failures     BIGINT NOT NULL,          -- in a row
   pushed_move  BIGINT NOT NULL,          -- direction 'out': the forge has every move up to this one
   last_try_at  BIGINT NOT NULL,
@@ -503,9 +508,9 @@ CREATE TABLE follows (
 ) /*sqlite STRICT */;
 
 -- ======================================================================
--- Checks: ../proposal-ci.md. This table is also the queue of the runners; there is no other queue table
+-- Checks: checks.md. This table is also the queue of the runners; there is no other queue table
 
--- [../proposal-ci.md, step 5] named test results of a changeset
+-- [checks.md, step 5] named test results of a changeset
 CREATE TABLE checks (
   repo_id      BYTEA  NOT NULL,          -- the repository whose branch rule asks for it
   changeset_id BYTEA  NOT NULL,
@@ -513,10 +518,10 @@ CREATE TABLE checks (
   pool_id      BYTEA  NOT NULL,
   state        TEXT   NOT NULL,          -- 'requested', 'running', 'pass', 'fail'
   output       TEXT   NOT NULL,          -- end of the log, at most 20 KiB; '' if none
-  requested_by BYTEA,                    -- NULL: reported without a request
+  requested_by BYTEA,                    -- NULL: the server asked by itself, or reported without a request
   requested_at BIGINT NOT NULL,          -- order of the queue; without a request the time of the report
-  claimed_by   BYTEA,                    -- token_id of the runner that has it; only this token may report
-  lease_until  BIGINT NOT NULL,          -- 0: nobody has it
+  claimed_by   BYTEA,                    -- token_id of the last runner that took it; NULL: none did
+  lease_until  BIGINT NOT NULL,          -- until then only claimed_by may report; 0: nobody has it
   attempts     BIGINT NOT NULL,          -- claims since the request; when the second is lost the check fails
   reported_by  BYTEA,                    -- principal that said 'pass' or 'fail'; NULL: open, or the server after two lost claims
   updated_at   BIGINT NOT NULL,
@@ -526,6 +531,7 @@ CREATE TABLE checks (
 ) /*sqlite STRICT */;
 CREATE INDEX checks_by_changeset ON checks (pool_id, changeset_id);
 CREATE INDEX checks_open ON checks (name, requested_at) WHERE state IN ('requested', 'running');
+CREATE INDEX checks_by_age ON checks (updated_at) WHERE output <> '';
 
 -- ======================================================================
 -- Changesets made from others, and names of changes: merging.md
@@ -613,7 +619,7 @@ CREATE TABLE removals (                  -- one row for each request and pool
   pool_id      BYTEA  NOT NULL,          -- no foreign key: the row outlives the pool
   repo_id      BYTEA,                    -- set: a block by a repo_admin, for this repository only
   state        TEXT   NOT NULL,          -- 'blocked', 'running', 'done', 'cancelled'
-  phase        TEXT   NOT NULL,          -- 'scan', 'ready', then 'rewrite', 'copies', 'switch', 'open', 'purge', ''
+  phase        TEXT   NOT NULL,          -- 'scan', 'ready', then 'rewrite', 'copies', 'hold', 'switch', 'open', 'purge', ''
   position     BYTEA,                    -- where the phase goes on after a crash
   whole_repo   BIGINT NOT NULL,          -- 1: every read of the repositories is refused meanwhile
   plan_id      BYTEA,                    -- SHA-256 over the sorted targets and repositories; set with 'ready'
@@ -712,7 +718,6 @@ CREATE TABLE servers (                   -- one row for each running process
   addr        TEXT   NOT NULL,           -- host:port of the internal gRPC listener; '' with SQLite
   cert_sha256 BYTEA  NOT NULL CHECK (length(cert_sha256) = 32),
   release     BIGINT NOT NULL,           -- number of the release, 1, 2, 3, ...
-  draining    BIGINT NOT NULL,           -- 1: takes no home and gives its homes away
   disk_free   BIGINT NOT NULL,           -- bytes, for the choice of a home
   started_at  BIGINT NOT NULL,
   lease_until BIGINT NOT NULL            -- by the clock of the database
@@ -724,13 +729,12 @@ CREATE TABLE homes (
   repo_id     BYTEA  NOT NULL PRIMARY KEY REFERENCES repos (repo_id) ON DELETE CASCADE,
   server_id   BYTEA,                     -- NULL: nobody; no foreign key, the server may be gone
   epoch       BIGINT NOT NULL,           -- goes up by 1 with every change of server_id
-  moving_to   BYTEA,                     -- a planned move: the server that prepares a copy
   read_copies BIGINT NOT NULL            -- how many further servers shall hold a copy; usually 0
 ) /*sqlite STRICT */;
 CREATE INDEX homes_by_server ON homes (server_id);
 
 -- [servers.md, step 6] only with several servers
-CREATE TABLE copies (                    -- git copies outside the home: read copies and planned moves
+CREATE TABLE copies (                    -- read copies: git copies outside the home
   repo_id    BYTEA  NOT NULL REFERENCES repos (repo_id) ON DELETE CASCADE,
   server_id  BYTEA  NOT NULL,
   ready      BIGINT NOT NULL,            -- 1: can serve reads
@@ -743,7 +747,7 @@ CREATE TABLE snapshots (                 -- sets of immutable files of a git dir
   snapshot_id BYTEA  NOT NULL PRIMARY KEY CHECK (length(snapshot_id) = 16),
   repo_id     BYTEA  NOT NULL,           -- for a base: the repository whose home built it
   pool_id     BYTEA  NOT NULL,
-  kind        TEXT   NOT NULL,           -- 'copy', 'base', 'bundle'
+  kind        TEXT   NOT NULL,           -- 'copy', 'base'
   epoch       BIGINT NOT NULL,           -- of the home that wrote it
   event_no    BIGINT NOT NULL,           -- the copy held all events up to this one
   removal_no  BIGINT NOT NULL,           -- repos.removal_no when it was written
@@ -752,3 +756,4 @@ CREATE TABLE snapshots (                 -- sets of immutable files of a git dir
   created_at  BIGINT NOT NULL
 ) /*sqlite STRICT */;
 CREATE INDEX snapshots_by_repo ON snapshots (repo_id, kind, created_at);
+CREATE UNIQUE INDEX snapshots_base ON snapshots (pool_id) WHERE kind = 'base'; -- one for each pool

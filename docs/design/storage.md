@@ -1,8 +1,10 @@
 # Storage: the tables, the content files, and the life of stored data
 
-This part owns the SQL schema and the directory of file contents. It says how a changeset is written, who may read an id, when data is deleted, and how to check, back up and restore a server. The main decision: **each repository keeps a small table, `reached`, that says how far its refs reach on each line of history.** The question "may this repository show this id?" is then two key lookups, with any length of history.
+This part owns the SQL schema and the directory of file contents. It says how the rows of a changeset are written, who may read an id, when data is deleted, and how to check, back up and restore a server. The main decision: **each repository keeps a small table, `reached`, that says how far its refs reach on each line of history.** The question "may this repository show this id?" is then two key lookups, with any length of history.
 
-The complete DDL is in [`schema.sql`](schema.sql). It is the first migration, with all tables from step 1. `[P]` marks something that a probe showed; the last section has the details.
+The complete DDL of all parts is in [`schema.sql`](schema.sql). It is the first migration, with all tables from step 1. `[P]` marks something that a probe showed; the last section has the details.
+
+Only the Go package `store` names the tables `changesets`, `changeset_parents`, `changeset_files`, `changeset_trees`, `contents`, `trees`, `git_trees`, `tags`, `reached` and the view `git_ids`. All other packages call its functions. One test searches the source for these names. So another way of storing (`fallback.md`) replaces one package.
 
 ## Decisions
 
@@ -13,6 +15,7 @@ The complete DDL is in [`schema.sql`](schema.sql). It is the first migration, wi
 | A tree row holds only the difference to the older version of its directory, if that is smaller | Trees of git's own repository: 149 MB, not 4,347 MB `[P]` | Full trees. Splitting wide directories into parts, which is a new hashed format. |
 | Contents are one file each, compressed with gzip from the standard library | No new dependency, and as small as zstd: 70.1 MB against 72.6 MB `[P]` | *zstd:* it reads 3.5 times faster, 425 against 121 MB/s, but a source file of 14 KB needs 0.1 ms either way. *Packs:* much smaller, but they need a repack and locks. *Contents in the database:* backups and the WAL would carry them. |
 | Each written file gets a new random name, stored in the row | A name is never reused, so deleting an old file cannot hit a new upload. The rule is the same on disk and in a bucket. | The hash as the name. An upload and the collector then need a common lock. |
+| On PostgreSQL the moves in one pool run one after the other | Chains belong to the pool, and a move can change them. Without this lock, 1 of 77 runs with three repositories ended with a wrong row in `reached` `[P]`. Creates do not wait. | A lock for each chain. More code, and a new order of locks. |
 | Foreign keys guard the collector | The database sees each race. The loser gets an error and runs again. | A grace time and hope. A stop of all writes. |
 | The collector starts from what expired | Its cost is what it deletes. | Mark and sweep over the pool. |
 | A deleted content row leaves its file for 14 days | A backup, or a restore to a point in time, still finds the file. | Stopping the collector during a backup. That does not help a restore from logs. |
@@ -31,18 +34,46 @@ The complete DDL is in [`schema.sql`](schema.sql). It is the first migration, wi
 | `changeset_files_by_content`, `_by_path` | is a content still used, and by whom; history of a path |
 | `contents (pool_id, git_id)` | git blob id to content |
 | `trees_by_base`, `changeset_trees_by_tree` | is a tree still used |
+| `trees_by_git_id` | may git fetch this directory (`Reachable` in `git-side.md`) |
 | `refs_by_changeset`, `drafts_by_changeset` | is a changeset still named |
+| `refs_by_tag`, `tags_by_target` | is a tag still named; without them the deletion of 200 changesets took 365 ms on SQLite and 906 ms on PostgreSQL, with them 57 and 35 ms `[P]` |
+| `drafts_by_principal` | limit of open drafts (`access.md`) |
 | `drafts_by_expiry`, `uploads_by_expiry` | what has expired |
 | `drafts_by_time` | drafts of a repository, newest first (`reading.md`) |
 | `ref_moves_by_ref`, `ref_moves_by_key` | log of one ref; the same `request_key` again |
 | `landed_by_result`, `landed_by_move` | which source became this commit; foreign key |
 | `jobs_by_time` | next job |
 
-Every foreign key has an index on its own side where the parent row can be deleted. Without it each delete reads the whole child table.
+Every foreign key has an index on its own side if the parent row is deleted in daily work. Without it each delete reads the whole child table.
 
 ### Chains and `reached`
 
-A **chain** is a run of changesets in which each is the first parent of the next. `depth` counts first parents from the root, which has depth 1. A new changeset continues the chain of its first parent if the next place is free. Otherwise it starts a chain with a new random `chain_id`, and its depth goes on counting.
+A **chain** is a run of changesets in which each is the first parent of the next. `depth` counts first parents from the root, which has depth 1. Two rules make a branch stay on one chain:
+
+- **A create** continues the chain of its first parent only if this repository does not reach that parent, and the next place is free. So a stack of drafts is one chain, and so is a line of history during an import. Every other new changeset starts a chain with a new random `chain_id`, and its depth goes on counting.
+- **A move** that puts a new chain directly on the old value of the branch joins it to the chain of the old value.
+
+Without these rules every draft on the tip takes the next place, although another one lands first. `reached` then grows with nearly every land. With them, 1, 2, 8 and 32 agents on one branch left exactly one row after 131 to 331 lands `[P]`. A new row comes only with a side line that is merged or forced in.
+
+```sql
+-- create: the chain to continue; no row: a new one. $1 pool, $2 first parent, $3 repository
+SELECT p.chain_id FROM changesets p WHERE p.pool_id=$1 AND p.changeset_id=$2
+  AND NOT EXISTS (SELECT 1 FROM reached h WHERE h.repo_id=$3 AND h.chain_id=p.chain_id AND h.depth>=p.depth)
+  AND NOT EXISTS (SELECT 1 FROM changesets c WHERE c.pool_id=p.pool_id AND c.chain_id=p.chain_id AND c.depth=p.depth+1);
+
+-- move: join the new chain to the old one. $1 chain of the old value, $2 pool, $3 chain of the new value,
+-- $4 its depth, $5 depth of the old value + 1, $6 old value, $7 repository
+UPDATE changesets SET chain_id=$1 WHERE pool_id=$2 AND chain_id=$3 AND depth<=$4 AND $1<>$3
+  AND EXISTS (SELECT 1 FROM changesets c CROSS JOIN changeset_parents e WHERE c.pool_id=$2 AND c.chain_id=$3 AND c.depth=$5
+    AND e.pool_id=$2 AND e.changeset_id=c.changeset_id AND e.position=0 AND e.parent_id=$6)
+  AND NOT EXISTS (SELECT 1 FROM changesets c WHERE c.pool_id=$2 AND c.chain_id=$1 AND c.depth=$5)
+  AND NOT EXISTS (SELECT 1 FROM repos p CROSS JOIN reached h
+    WHERE p.pool_id=$2 AND p.repo_id<>$7 AND h.repo_id=p.repo_id AND h.chain_id=$3);
+```
+
+If the join changed rows, the move also deletes the repository's own row in `reached` for the chain `$3`, unless its depth is above `$4`. The last condition of the join protects the rows of other repositories.
+
+`chain_id` can therefore change. Only `reached` refers to it. No cache and no other table may hold it.
 
 If a repository reaches a changeset, it reaches all changesets below it on the same chain. So one number for each chain is enough.
 
@@ -53,9 +84,11 @@ SELECT 1 FROM changesets c WHERE c.pool_id=$1 AND c.changeset_id=$2 AND (
   OR EXISTS (SELECT 1 FROM drafts d WHERE d.repo_id=$3 AND d.changeset_id=c.changeset_id AND d.expires_at>$4))
 ```
 
-An older changeset that only a draft reaches is not readable by its own id. The history of the draft still shows it.
+A changeset that is neither reached nor a draft itself is not readable by its own id, even if a draft stands on it. The history of that draft still shows it.
 
-**Example.** Chain A has c1 to c5. A branch starts at c3: d1 and d2 get chain B, depths 4 and 5. A merge m has the parents c5 and d2. It continues chain A at depth 6.
+The id of an annotated tag is readable if a ref of this repository names it, directly or through a chain of tags. The tag of another fork is `not_found`.
+
+**Example.** `main` has chain A with c1 to c5. Two drafts start at c3: d1 opens chain B at depth 4, and d2 continues it at depth 5. A merge m has the parents c5 and d2. It opens chain C at depth 6. When `main` moves from c5 to m, m joins chain A, and chain C is gone.
 
 | Repository | Ref | Rows in `reached` |
 |---|---|---|
@@ -77,9 +110,11 @@ The fork asks for c3: chain A, depth 3, and 3 ≥ 3. Yes. It asks for c4: 4 > 3.
 3. Is it the same depth? Skip. Otherwise write the lower depth, or delete the row if nothing holds the chain.
 4. Add the parents on other chains of the changesets just released.
 
-After 1,000 steps, `release` stops and calls `rebuild`: it reads ids, chains and parents of the pool, walks from the refs in memory, and writes the rows that differ. This took 0.5 to 1.4 s for 86,839 changesets `[P]`. Without this limit one deletion took 6.6 s `[P]`. An import calls `rebuild` once at its end.
+Both return the ranges that they raised or lowered; `moveRefs` needs them for the drafts.
 
-Write these queries with `CROSS JOIN … WHERE`, not `JOIN … ON`. SQLite then keeps the written order. In a probe it chose to scan the pool instead, and the query did not end in 60 seconds `[P]`. The exact text of the two inner queries:
+After 1,000 steps, `release` stops and calls `rebuild`: it reads ids, chains and parents of the pool, walks from the refs in memory, writes the rows that differ, and returns the same ranges. This took 0.5 to 1.4 s for 86,839 changesets `[P]`. Without this limit one deletion took 6.6 s `[P]`. An import calls `rebuild` once at its end.
+
+On SQLite the order of a join must be fixed. Write these queries with `CROSS JOIN … WHERE`, not `JOIN … ON`. In a probe SQLite chose to scan the pool instead, and the query did not end in 60 seconds `[P]`. PostgreSQL needs the setting under "Database settings". The exact text of the two inner queries:
 
 ```sql
 -- parents on other chains: $1 pool, $2 chain, $3 old depth, $4 new depth
@@ -106,12 +141,15 @@ ORDER BY c.depth DESC LIMIT 1;
 `trees` has one row for each distinct directory. `tree_id` and its bytes are in `format.md`. The column `data` is our own, not hashed, and can change with a migration. It is a list of entries in plain order:
 
 ```
-uvarint name length ‖ name ‖ mode (1 byte) ‖ child id [32] ‖ uvarint size ‖ git id of the child [20]
+uvarint name length ‖ name ‖ mode (1 byte)
+  ‖ child id [32]              not for mode 4 (submodule)
+  ‖ uvarint size               only for modes 1 to 3
+  ‖ git id of the child [20]
 ```
 
-If `base_id` is set, `data` has only the entries that differ from the base. An entry with mode 0 ends after the mode and means "removed".
+If `base_id` is set, `data` has only the entries that differ from the base. An entry with mode 0 ends after the mode and means "removed". An empty tree has empty bytes, not NULL. A nil slice in Go becomes NULL, and the insert fails.
 
-**Writing.** The base is the node at the same path in the first parent. Use it if the full list is above 1,024 bytes, the difference is below half of it, and the base has `base_depth` below 31. Otherwise store the full list with `base_depth = 0`.
+**Writing.** The base is the node at the same path in the first parent. Use it if the full list is above 1,024 bytes, the difference is below half of it, and the base has `base_depth` below 31. Take `base_depth` from the stored row of the base. A node that was computed again may have a base in the database although it had none in memory, and the chain then grows without a limit. Otherwise store the full list with `base_depth = 0`.
 
 **Reading.** One recursive query returns the node and its bases, then the differences are applied from the last base up:
 
@@ -138,7 +176,7 @@ Nodes never change, so a cache in memory (64 MiB, key `(pool_id, tree_id)`) need
 
 **Writing one content.** The bytes come as a stream.
 
-1. Write to `tmp/`, and compute SHA-256 and the git id on the way. Stop with `too_large` at the limit.
+1. Write to `tmp/`, and compute SHA-256 and the git id on the way. Stop with `too_large` at the limit that the caller of the function gives.
 2. If the size is at most 8 MiB, compress with `gzip.DefaultCompression`. Keep the result if it is below 90 % of the size. Else keep the raw bytes.
 3. `fsync` the file. Rename it to its name. `fsync` the directory. A new `<ab>` directory also needs an `fsync` of its parent.
 4. Then insert the row, in the transaction that needs it, with `ON CONFLICT (pool_id, content_id) DO NOTHING`.
@@ -151,17 +189,20 @@ Steps 1 to 3 run also when the pool has the content. The caller then cannot lear
 ```go
 type RowID [16]byte // a repository, a pool, a principal
 
-// Readable answers for each id. All other parts ask here, never the pool.
-func (s *Store) Readable(ctx context.Context, repo RowID, changesets []ID) ([]bool, error)
+// Readable answers for each id of a changeset or tag. All other parts ask here, never the pool.
+func (s *Store) Readable(ctx context.Context, repo RowID, ids []ID) ([]bool, error)
 
 // ReadTrees returns up to 64 directory nodes, from the cache or the database.
 func (s *Store) ReadTrees(ctx context.Context, pool RowID, trees []ID) ([]*Node, error)
 
-// OpenContent returns the raw bytes and their size. A blocked content is the error ErrBlocked (removal part).
-func (s *Store) OpenContent(ctx context.Context, pool RowID, content ID) (io.ReadSeekCloser, int64, error)
+// OpenContent returns the raw bytes and their size. ReadTail and ReadTag return the text of a changeset or tag.
+// All three return ErrBlocked for what a removal blocks in this repository or in its pool.
+func (s *Store) OpenContent(ctx context.Context, repo, pool RowID, content ID) (io.ReadSeekCloser, int64, error)
+func (s *Store) ReadTail(ctx context.Context, repo, pool RowID, changeset ID) ([]byte, error)
+func (s *Store) ReadTag(ctx context.Context, repo, pool RowID, tag ID) ([]byte, error)
 ```
 
-`ReadTrees` and `OpenContent` do not check rights. Their caller got the id from a readable changeset.
+Only `Readable` checks what a repository may see. The callers of the others got the id from a readable changeset. The repository is an input because a `repo_admin` can block something in one repository and not in its forks. `Reachable`, the same question for the git ids that a fetch asks for, is in `git-side.md`; it also belongs to this package.
 
 A raw file is returned as it is and can seek. A gzip file is decoded into memory, at most 8 MiB, and limited to `contents.size`; a longer or shorter result is an error. So `http.ServeContent` answers `Range` for both.
 
@@ -171,50 +212,71 @@ A raw file is returned as it is and can seek. A gzip file is decoded into memory
 
 **PostgreSQL** 16 or newer. The server refuses to start if the encoding is not UTF-8, if the collation is not `C` or `C.UTF-8`, or if `fsync` or `full_page_writes` is off. It sets `synchronous_commit = on` for its own sessions. The isolation level is `READ COMMITTED`.
 
-After an import run `ANALYZE`, and on SQLite `PRAGMA optimize` once a day.
+The time limits of a connection are in `servers.md`.
 
-**One transaction helper** for both. It runs the whole operation again, up to 5 times with a short random pause, if the database reports a lost race: PostgreSQL `40001`, `40P01`, `23503`, `23505`; SQLite 5, 787, 1555, 2067. Then it answers `unavailable`. "Whole" includes the checks before the transaction, because the parent may be gone.
+After an import run `ANALYZE`, and on SQLite `PRAGMA optimize` once a day. **On PostgreSQL the columns `pool_id` and `repo_id` have no statistics.** The migration runner sends this at its end:
+
+```sql
+DO $$ DECLARE r record; BEGIN
+  FOR r IN SELECT a.attrelid::regclass AS t, a.attname AS c
+    FROM pg_attribute a JOIN pg_class k ON k.oid = a.attrelid
+    WHERE k.relkind = 'r' AND k.relnamespace = current_schema()::regnamespace
+      AND a.attname IN ('pool_id', 'repo_id') AND a.attstattarget IS DISTINCT FROM 0
+  LOOP EXECUTE format('ALTER TABLE %s ALTER COLUMN %I SET STATISTICS 0', r.t, r.c); END LOOP;
+END $$;
+```
+
+The reason: a pool that is newer than the last `ANALYZE` is not in the statistics, and PostgreSQL then expects one row for it. Every index that begins with `pool_id` looks equally good, and it reads the whole pool in a loop inside a loop. In a new pool with 200 changesets the query for "parents on other chains" took 1.6 s, and with 1,000 it did not end in 3 s. Without statistics it took 2.5 ms `[P]`.
+
+**One transaction helper** for both. It runs the whole operation again, up to 5 times with a short random pause, if the database reports a lost race: PostgreSQL `40001`, `40P01`, `23503`, `23505`; SQLite 5, 787, 1555, 2067. Then it answers `unavailable`. "Whole" includes the checks before the transaction, because the parent may be gone. A time limit (`55P03`, `57014`, `25P03`) or a lost connection is `unavailable` at once, without another try.
+
+**Order of locks**, for all parts: `pools`, then `repos` in order of `repo_id`, then `homes`, then other rows. A transaction that moves refs or writes an event takes the repository with `FOR NO KEY UPDATE`; `FOR UPDATE` would wait for every open create. Running again after `40P01` stays as the safety net.
 
 ## Operations
 
 | Name | Input | Output | Right | Errors | Step | MCP |
 |---|---|---|---|---|---|---|
-| `PUT /v1/repos/<owner>/<name>/blobs` (`tal upload`) | raw bytes, `Content-Length` | `content_id`, `git_id`, `size` | `write` | `invalid`, `too_large`, `rate_limited`, `unavailable` | 1 | no |
 | `draft_keep` | `repo`, `changeset_id`, `days` (1 to 90) | `expires_at` | `write` | `not_found`, `invalid` | 5 | no |
 | `tal verify [--rebuild]` | | one JSON line for each fault, then counts; exit code 1 if there is a fault | shell on the server | | 1 | no |
 | `tal backup <dir>` | | the new directory | shell on the server | | 1 | no |
 | `tal restore <dir>` | | | shell on the server | | 1 | no |
 
-`draft_keep` is for a product with open reviews. It extends the draft and the drafts below it, and never shortens.
+`draft_keep` is for a product with open reviews. It extends the draft and the drafts below it, and never shortens. It answers `denied` in an archived repository.
 
-Reading files is in `reading.md`, repositories and refs in `events.md`, `land` in `merging.md`.
+Uploads and `changeset_create` are defined in `writing.md`, reading in `reading.md`, repositories and refs in `events.md`, `land` in `merging.md`. This file has their storage part.
 
-### An upload
+### The storage part of an upload
 
-1. Check the right and the limits. Write the content as above.
-2. In one transaction: read the pool row with a shared lock; insert `contents`; insert `uploads` with `expires_at` 24 hours from now, or extend the row.
-
-The answer is the same if the pool had the bytes. `changeset_create` accepts a `content_id` only if `uploads` has a row for this repository and this caller. For a file that is already in the repository, the caller names revision and path.
-
-### `changeset_create`
-
-Before the transaction:
-
-1. Check that each parent is readable. Load its row and the tree nodes on the changed paths.
-2. Sort the changes by path. Drop each change that changes nothing. Otherwise one git commit gets two native ids `[P]`.
-3. Write new contents to files. Compute the new nodes, the git ids and the native id (`format.md`).
+The function `RefuseRemoved` and the write of the content come before the transaction. The limit is 100 MiB. From step 5 on it is 5 GiB, because the bytes may become an LFS object; `changeset_create` then holds ordinary files to 100 MiB.
 
 In one transaction:
 
-4. Read `pools.salt_key` with `FOR KEY SHARE` (SQLite: without this clause). If it or a parent's git id is not the one used in step 3, run again.
-5. Insert `contents`, in order of id, then `trees`, bases first. Both do nothing if the row exists.
-6. Choose the chain: that of the first parent if `depth + 1` is free on it, else a new one.
+1. Read the pool row `FOR KEY SHARE`. Read which removals the pool has. If there is one that `RefuseRemoved` did not see, run again.
+2. Insert `contents`. Insert `uploads` with `expires_at` 24 hours from now, or extend the row.
+
+`changeset_create` accepts a `content_id` only if `uploads` has a row for this repository and this caller. For a file that is already in the repository, the caller names revision and path.
+
+### The storage part of a new changeset
+
+One function serves `changeset_create`, `land`, `changeset_combine`, import and push. Before the transaction:
+
+1. Check that each parent is readable. Load its row and the tree nodes on the changed paths.
+2. Sort the changes by path. Drop each change that changes nothing. Otherwise one git commit gets two native ids `[P]`.
+3. Call `RefuseRemoved` for the contents, names and message. Write new contents to files. Compute the new nodes, the git ids and the native id (`format.md`).
+
+In one transaction:
+
+4. Read `pools.salt_key` with `FOR KEY SHARE` (SQLite: without this clause), and the removals of the pool. If the key, a parent's git id or the list of removals is not the one used in step 3, run again. If a removal is in the phase `hold` and a parent waits for its new value, answer `unavailable` (`removal.md`).
+5. Insert `contents`, in order of id, then `trees`, bases first. Both do nothing if the row exists. A new content that is an LFS pointer also gets a row in `lfs_pointers` (`large-files.md`).
+6. Choose the chain with the query under "Chains". Read the parent's row here again: a move may have changed its chain.
 7. Insert `changesets`, or do nothing if the id exists. **Only if it was inserted**, insert `changeset_parents`, `changeset_files` and `changeset_trees`.
-8. Insert `origins`. Insert `drafts` for 14 days, or raise `expires_at` if the row exists.
+8. Insert `origins`. Insert `drafts` for 14 days with the caller's account, or raise `expires_at` if the row exists.
 9. Go down the first parents while they are drafts of this repository, and raise their expiry too. Stop at the first one that already lives until one day before the new date. A stack of n drafts then costs n updates once a day, not for each new draft.
 10. Commit. After the answer, delete own files that were not needed.
 
-A repeated call gives the same id and a new expiry date, nothing else.
+A repeated call with the same `time` gives the same id and a new expiry date, nothing else.
+
+**An import or a push** stores many changesets before any ref names them. Each transaction of an import inserts a draft for every new changeset without a child. A push makes every new changeset a draft, because the commits of a refused push stay readable. `principal_id` is the caller for the last changeset of each pushed ref, and NULL for all others. A row with NULL counts for nobody's limit, so a long branch does not use it up. After a crash the drafts expire. Without them the rows stay for ever. An import calls `rebuild` and `ANALYZE` at its end, and deletes its drafts that are reached.
 
 **After a unique violation**, roll back and look up the git ids of the changeset and of its new contents. Three cases:
 
@@ -226,22 +288,30 @@ A repeated call gives the same id and a new expiry date, nothing else.
 
 `merging.md` has the steps of `land` around it. All of this is one transaction.
 
-1. `UPDATE repos SET move_no = move_no + 1, event_no = event_no + 1 WHERE repo_id = $1 RETURNING …`. This is the row lock on both databases. Several refs in one call take several numbers.
-2. Epoch, mode, rights, path rules, required checks: other parts.
-3. Check that the new changeset is readable in this repository, or in the source repository that the caller named and may read. Without this check a caller could move a branch to a private changeset of another fork. Then read the ref. Compare with the expected old value, "absent" included. If it differs, roll back and answer `conflict`.
-4. Write or delete the row in `refs`.
-5. `advance` for the new value, then `release` for the old one.
-6. If the old changeset is not reached any more, insert it as a draft of 14 days for the caller. So a wrong force push or deletion can be undone, and the collector needs no other starting point.
-7. Insert `ref_moves`. `forced` is 1 if the old changeset is not an ancestor of the new one.
-8. Upsert `landed`. Append the event. Commit.
+1. Lock the pool: `SELECT 1 FROM pools WHERE pool_id = $1 FOR NO KEY UPDATE`. Then lock the repository and its home with the statement in `servers.md`. If the repository is in another pool by now, run again. Then `UPDATE repos SET move_no = move_no + 1 WHERE repo_id = $1 RETURNING move_no`. On SQLite, `BEGIN IMMEDIATE` is the lock. Several refs in one call take several numbers.
+2. If `request_key` is set and has a row, roll back and return the earlier result.
+3. Epoch, mode, names of refs, rights, path rules, required checks: other parts.
+4. May the ref point to the new value? It must be readable in this repository, or in the source repository that the caller named and may read, or be one of the ids that this import, follow or push has just stored. The caller of `moveRefs` passes that set. Without this check a caller could move a branch to a private changeset of another fork. The value of a branch is a commit, never a tag.
+5. Read the ref. Compare with the expected old value, "absent" included. If it differs, roll back and answer `conflict`.
+6. Write or delete the row in `refs`.
+7. Join the chain of the new value if the condition holds. Then `advance` for the new value and `release` for the old one.
+8. **Drafts.** Delete the drafts of this repository in the ranges that `advance` raised, because they are on a branch now. In the ranges that `release` lowered, insert each changeset as a draft of 14 days with `principal_id` NULL; an existing draft only gets the later date. So everything that a forced push or a deletion drops stays readable by id and can be put back, and the collector needs no other starting point.
+9. Insert `ref_moves`. `forced` is 1 if the old changeset is not an ancestor of the new one.
+10. Write `landed` as `merging.md` says. Call `appendEvent` (`events.md`), which alone raises `event_no`. Commit. Return `move_no` and `event_no` for each ref.
 
-If `request_key` is set, look it up after step 1. If it is there, roll back and return the earlier result.
-
-A create does not wait for this lock: it takes only a `KEY SHARE` lock on `repos` through its foreign keys.
+A create does not wait for these locks: it takes only `KEY SHARE` locks on `pools` and `repos`.
 
 ### `repo_fork`
 
-In one transaction: lock the source row (`FOR SHARE`), so that `refs` and `reached` belong together. Insert `repos`. Copy `refs` and `reached` with `INSERT … SELECT`. Write one row in `ref_moves` for each ref, `via = 'fork'`. Copying refs and `reached` took 65 to 220 ms for 1,024 refs and 13,626 chains `[P]`. Drafts and uploads are not copied.
+In one transaction:
+
+1. Read the pool row `FOR KEY SHARE`. If a removal of the whole pool is open, answer `unavailable`. Read the source row `FOR SHARE`, so that `refs` and `reached` belong together. Then read the row of the new owner in `principals` `FOR KEY SHARE`.
+2. Insert `repos`, `homes` with epoch 1 and this server, and the rule for the default branch (`access.md`).
+3. Copy `refs` and `reached` with `INSERT … SELECT`. Copy the rows of `lfs_objects` that the fork's `reached` needs (`large-files.md`).
+4. Write one row in `ref_moves` for each ref, `via = 'fork'`. Call `appendEvent` for `created` and for each ref.
+5. Add the job for the git copy, and at the first fork of the pool the job `base` (`servers.md`).
+
+Copying refs and `reached` took 65 to 220 ms for 1,024 refs and 13,626 chains `[P]`. Drafts and uploads are not copied.
 
 ## Expiry and deletion
 
@@ -249,41 +319,53 @@ In one transaction: lock the source row (`FOR SHARE`), so that `refs` and `reach
 |---|---|---|
 | Upload | 24 hours | the same upload |
 | Draft | 14 days | the same create, a draft on top of it, `draft_keep` |
-| Old tip after a force push or deletion | 14 days, as a draft | the same |
+| Each changeset that a forced push or a deletion drops | 14 days, as a draft | the same |
 | File of a deleted content row | 14 days | never |
 | File without a row, after a crash | 7 days | never |
 
 **The job `expire`** runs every 10 minutes, and again at once if it found a full batch of 100. For each expired draft, one transaction:
 
-1. `DELETE FROM drafts … AND expires_at <= now RETURNING pool_id`. No row: someone extended it. Stop.
-2. Call `collect` with this changeset.
+1. Lock the pool, as in `collect`.
+2. `DELETE FROM drafts … AND expires_at <= now`. No row: someone extended it. Stop.
+3. Delete the rows in `checks` of this repository for the changeset, if no ref reaches it.
+4. Call `collect` with this changeset.
 
-For an expired upload: delete the row, and call `collect` with its content.
+For an expired upload: lock the pool, delete the row, and call `collect` with its content. The job also calls the functions for old tokens and SSH keys (`access.md`), for the output of old checks (`checks.md`), for changes without versions (`merging.md`) and for rows of `lfs_objects` that no pointer needs (`large-files.md`).
 
 **`collect(tx, pool, changesets, contents)`**
 
-1. Lock the pool: `UPDATE pools SET created_at = created_at WHERE pool_id = $1`. Two collectors that each delete one of two children would otherwise both see the other child, and both leave the parent for ever `[P]`. Creates do not wait for this lock.
-2. Take a changeset from the list. Remember its parents, trees and contents. Delete it if no ref, no draft and no child names it. The tables that hang on it follow by `ON DELETE CASCADE`. If it was deleted, add its parents to the list.
+1. Lock the pool: `SELECT 1 FROM pools WHERE pool_id = $1 FOR NO KEY UPDATE`. Two collectors that each delete one of two children would otherwise both see the other child, and both leave the parent for ever `[P]`. Creates do not wait for this lock.
+2. Take a changeset from the list. Remember its parents, trees and contents. Delete it if no ref, no draft and no child names it. The tables that hang on it, tags included, follow by `ON DELETE CASCADE`. `erased` does not: delete its rows for the changeset and its tags in the same statement group. If the changeset was deleted, add its parents to the list.
 3. After 200 changesets, put the rest of the list into a new job `collect`.
 4. Delete each remembered tree that has no row in `changeset_trees` and is no base. Then try its base.
-5. Delete each content, remembered or given, that has no row in `changeset_files` or `uploads`. A foreign key of another part, such as `lfs_objects`, also keeps it; test it in the same statement.
+5. Delete each content, remembered or given, that has no row in `changeset_files`, `uploads` or `lfs_objects`.
 6. Put the names of the files into a job `unlink`, `run_after` in 14 days, payload `{"pool": "…", "names": […]}`, at most 1,000 names.
 
-The delete of the `collect` job is in the same transaction as its work.
+The delete of the `collect` job is in the same transaction as its work. If the pool has no repository and no other `collect` job then, delete its `git_trees` and `snapshots`, and the pool.
 
 **Why a create is safe against this.** A create inserts a row that points to a content, tree or parent. If the collector deletes it first, the insert finds no target and gets a foreign key error, and the create runs again: it writes the content again, or answers `not_found` for the parent. If the create is first, the delete gets the error and the collector runs again.
 
-**An import or a push** stores many changesets before any ref names them. Each of its transactions must insert a draft for every new changeset without a child. After a crash they expire like others. Without this the rows stay for ever.
+**The job `purge_repo`** runs 30 days after `repo_delete`, on the home of the repository.
 
-**The job `purge_repo`** (30 days after `repo_delete`) first deletes the long tables of the repository in batches of 10,000 rows: events, checks, `landed`, then `ref_moves`. Its last transaction adds one `collect` job with all changesets in `refs` and `drafts` and all contents in `uploads`, and deletes the rest, `repos` last. If no repository is left, the last `collect` of the pool deletes `git_trees` and the pool.
+1. In the first transaction, lock the repository row. If the mode is not `deleted`, or the 30 days are not over, stop. If a removal that names the repository is `blocked` or `running`, come back later. Set the mode to `purging`. From now on every call answers `not_found`, `repo_restore` too, so nobody gets a repository back that is half empty.
+2. Delete in batches of 10,000 rows, in this order: `events`, `checks`, `landed`, `ref_moves`. `events` and `landed` name rows of `ref_moves`.
+3. In the last transaction, lock the pool and the repository. Add one `collect` job with all changesets in `refs` and `drafts` and all contents in `uploads` and `lfs_objects`. Delete `refs`, `reached`, `drafts`, `uploads`, `lfs_objects`, `change_versions`, `changes`, `rewrites`, `follows`, `ref_rules`, `path_rules`, the `snapshots` with kind `copy`, the `grants` with this repository as their scope, and `repos`. `homes` and `copies` follow. Clear `forked_from` in the forks of a public repository (`access.md`).
 
-**Splitting a pool** (`repositories.md`). Job `split_pool`:
+`origins`, `access_changes` and `removal_repos` stay as records. The base of the pool stays while another repository is in it (`servers.md`).
 
-1. Insert the new pool with the old `salt_key` and `split_from`. `expire` leaves this repository alone while the job exists.
-2. Copy what the repository reaches or has as a draft, in order of `generation`, 500 changesets in each transaction. With each changeset go its parents, files, contents, `changeset_trees`, `trees` with all their bases, `git_trees`, `tags`, `origins`, and the rows of other parts for these objects. Insert only what is missing. Hard-link the content files, or copy them in a bucket. Files come before rows.
-3. In one last transaction: lock the repository row with `FOR UPDATE`. Copy what is new since. `UPDATE repos SET pool_id = <new>`. The composite foreign keys carry the new value to `refs`, `drafts` and `uploads` `[P]`. Add a `collect` job for the old pool with all tips and drafts.
+**Splitting a pool.** The job `split_pool` moves one repository to a pool of its own, when its visibility changes (`events.md`). It is a long job, and every step can run again.
 
-A create that still names the old pool then fails on its foreign key and runs again `[P]`.
+1. Lock the old pool. If a removal of the pool or a block of this repository is open, come back later. Insert the new pool with the old `salt_key` and `split_from`. Keep its id in the payload of the job. `expire` leaves this repository alone while the job exists.
+2. Copy what the repository reaches or has as a draft, in order of `generation`, 500 changesets in each transaction. With each changeset go its parents, files, contents, `changeset_trees`, `trees` with all their bases, `git_trees`, `tags`, `origins`, `erased` and `lfs_pointers`. Then the contents that `uploads` and `lfs_objects` of the repository name. Insert only what is missing. **Files come before rows:** set the time of the file to now, then hard-link it. A link has the time of the old file, and `objects_sweep` deletes an old file without a row. In a bucket, copy.
+3. Each of these transactions locks the old pool first and looks for a removal. If there is a new one, delete the rows and the directory of the new pool, and begin again when the removal has ended. So a removal waits for one batch and this deletion, not for the split, and no copy of a secret is left behind.
+4. In one last transaction: lock the old pool `FOR NO KEY UPDATE`, then the repository `FOR UPDATE`.
+   - Copy what is new since step 2. Give each copied changeset the `chain_id` that it has in the old pool now; a move may have changed it.
+   - Copy the block list of the old pool: all rows of `removal_targets`, `retired_git_ids` and `removal_prints`, the last with new `print_id`. Without it a removed secret could come back through the new pool.
+   - Delete the repository's rows in `rewrites`, `change_versions` and `checks` whose changeset is not in the new pool. It expired here and lives on only in a fork. Such a row would stop the next statement `[P]`.
+   - `UPDATE repos SET pool_id = <new>`. The composite foreign keys carry the new value to every table that has the pair `[P]`.
+   - Add a `collect` job for the old pool with all tips, drafts, uploads and LFS objects, and the job `unborrow` (`servers.md`).
+
+A create that still names the old pool then fails on its foreign key and runs again `[P]`. `FOR UPDATE` waits for every open create in the repository. If it reaches the time limit, the job tries again.
 
 ## Jobs
 
@@ -295,13 +377,14 @@ WHERE lease_until <= $2 AND job_key = (
 RETURNING job_key, kind, repo_id, payload, attempts;      -- $1 now + 5 minutes, $2 now
 ```
 
-- The text is the same on both databases. The repeated `lease_until <= $2` matters: on PostgreSQL the second of two servers waits for the row and then tests it again. 16 workers took 2,000 jobs, none twice `[P]`. Kinds that need the git copy use the query in `servers.md`.
-- Four goroutines run jobs. Each looks every second, and at once after a job was added in this process. One of them does only short kinds, so that a long import does not stop expiry.
-- The lease is renewed every minute. If the renewal finds another `attempts`, the job stops: someone else has it.
+- `now` is the clock of the database on PostgreSQL (`servers.md`). The text is the same on both databases. The repeated `lease_until <= $2` matters: on PostgreSQL the second of two servers waits for the row and then tests it again. 16 workers took 2,000 jobs, none twice `[P]`. Kinds that need the git copy use the query in `servers.md`.
+- Five goroutines run jobs. Each looks every second, and at once after a job was added in this process. One does only short kinds, so that a long import does not stop expiry. One does only `removal_*`, so that nothing can hold up a removal.
+- **The lease is the proof.** The worker keeps the `lease_until` that it wrote. It renews every minute. Each renewal and each end has `WHERE job_key = :key AND lease_until = :mine`. No row: someone else has the job, so stop and write nothing more. `attempts` is no proof, because a repeating job sets it back to 0.
 - **A job must be safe to run twice.** A lease can end while the first worker still runs.
-- Done, single job: delete the row, `WHERE job_key = … AND attempts = <mine>`.
+- Done, single job: delete the row.
 - Done, repeating job: `lease_until = 0`, `attempts = 0`, and the newer of the next time and a `run_after` that someone set meanwhile (`events.md` has the statement).
-- Failed: `lease_until = 0`, `last_error`, `run_after = now + min(1 hour, 1 minute · 2^attempts)`. A job is never dropped. The metric `tal_jobs_oldest_seconds` by kind shows one that is stuck.
+- Failed: `lease_until = 0`, `last_error`, `run_after = now + min(1 hour, 1 minute · 2^attempts)`. A job is never dropped. The metric `tal_job_late_seconds` by kind shows one that is stuck.
+- The job `verify_rows` runs the row rules of `quality.md` once a day.
 
 ## Schema upgrades
 
@@ -310,7 +393,8 @@ RETURNING job_key, kind, repo_id, payload, attempts;      -- $1 now + 5 minutes,
 1. Take the lock. PostgreSQL: `pg_advisory_lock` on one connection. SQLite: the lock file of `data_dir`.
 2. Read `max(version)`. If it is newer than this program allows, stop with a clear message and change nothing.
 3. For each missing file: begin, run the text, insert into `schema_migrations`, commit. Both databases undo DDL in a rollback, so a crash leaves the old or the new schema.
-4. A PostgreSQL index on a large table needs `CREATE INDEX CONCURRENTLY`, which cannot run in a transaction. Such a file holds this one statement and starts with `-- no transaction`. Before a retry, drop an index of that name if it is invalid.
+4. A PostgreSQL index on a large table needs `CREATE INDEX CONCURRENTLY`, which cannot run in a transaction. Such a file holds this one statement and starts with `-- no transaction`. Before a retry, drop an index of that name if it is invalid. This statement and the wait for the lock of step 1 run without time limits (`servers.md`).
+5. On PostgreSQL, run the block under "Database settings".
 
 If the text must differ, there are two files, `<version>.sqlite.sql` and `<version>.postgres.sql`. The main case: SQLite cannot add a foreign key, a `UNIQUE` or a `CHECK` to a table. It needs a new table, a copy and a rename. For this the runner sets `foreign_keys = OFF` before `BEGIN` and runs `PRAGMA foreign_key_check` before `COMMIT`. This is why the schema has no `CHECK` on lists of words.
 
@@ -318,15 +402,11 @@ There are no steps back. To go back on SQLite, restore the backup. A test loads 
 
 ## `tal verify`
 
-It can run beside the server. It reads in pages by primary key, so no transaction stays open. A row that disappears meanwhile is not a fault.
+`quality.md` has the rules, for rows, for bytes and for the git copy. This file has only the way they run.
 
-1. **Contents.** Each file exists, decodes, has `size` bytes, and gives `content_id` and `git_id`.
-2. **Trees.** Rebuild each node from its bases. Compute both ids. Each child exists.
-3. **Changesets**, in order of `generation`. Apply the changes to the tree of the first parent and compare `tree_id`. Compute the native id and the git id, `generation`, `depth`, `committed_at`, and that the chain is that of the first parent or new.
-4. **Repositories.** Under a shared lock on the repository row, compute `reached` in memory and compare. With `--rebuild`, write it.
-5. **Tags** and `git_trees`: compute the ids.
+The command can run beside the server. It reads in pages by primary key, so no transaction stays open. A row that disappears meanwhile is not a fault. Changesets come in order of `generation`. `reached` is computed in memory under a shared lock on the repository row; with `--rebuild` the command writes it. Objects with a row in `erased` or a removal follow the rules of those parts.
 
-Objects with a row in `erased` or a removal follow the rules of those parts. For 5,687 changesets, steps 2 to 4 took 0.9 s `[P]`. Step 1 is bounded by decoding and hashing, about 100 MB/s for each core.
+For 5,687 changesets, all trees, changesets and `reached` took 0.9 s `[P]`. The time for contents is that of decoding and hashing, about 100 MB/s for each core.
 
 ## Backup and restore
 
@@ -335,9 +415,9 @@ Objects with a row in `erased` or a removal follow the rules of those parts. For
 `tal backup <dir>`:
 
 1. Make `<dir>/<UTC time>.partial/`.
-2. SQLite: `VACUUM INTO '…/tal.db'` on an own connection. PostgreSQL: `pg_dump -Fc`. Both give one consistent state while others write.
-3. Read the names of the content files from that same state: on SQLite from the copy, on PostgreSQL in a transaction whose snapshot `pg_dump --snapshot` also used. For each `file_name`: hard-link it from the newest finished backup in `<dir>` if it is there. Otherwise copy it. If a file is missing, a removal ran meanwhile: start again. If it is missing again, stop with an error.
-4. Copy `removals/`. `fsync` everything.
+2. SQLite: `VACUUM INTO '…/tal.db'` on an own connection. PostgreSQL: `pg_dump -Fc`. Both give one consistent state while others write, and the collector goes on.
+3. Read the names of the content files from that same state: on SQLite from the copy, on PostgreSQL in a transaction whose snapshot `pg_dump --snapshot` also used. This connection sets `idle_in_transaction_session_timeout` and `statement_timeout` to 0. For each `file_name`: hard-link it from the newest finished backup in `<dir>` if it is there. Otherwise copy it. If a file is missing, a removal ran meanwhile: start again. If it is missing again, stop with an error.
+4. Copy `removals/`. `fsync` everything. `keys/` is **not** copied, and the command says so at its end: keep a copy of it in another place.
 5. Write `manifest.json` (release, schema version, database kind, counts, time). Rename the directory without `.partial`.
 
 To drop an old backup, delete its directory. A backup must end within 14 days, or step 5 refuses. The database copy holds `salt_key`, token hashes and all messages, so protect it like the server. With PostgreSQL and archived logs, copy the contents **after** the time you want to return to. In a bucket, versions do this part (`servers.md`).
@@ -388,26 +468,30 @@ The disk of the test machine does not wait for its own cache (`nobarrier`). On a
 | It dies inside a transaction | Nothing of it exists. |
 | It dies after the commit and before the answer | The caller repeats. The same create gives the same id; `request_key` gives the same move. |
 | Two creates of the same changeset | One inserts, the other finds the row. Same id. |
-| Two creates on one parent | One continues the chain. The other hits `UNIQUE (pool, chain, depth)`, runs again and starts a chain. |
+| Two creates on one draft | One continues the chain. The other hits `UNIQUE (pool, chain, depth)`, runs again and starts a chain. |
 | Create against collector | One gets a foreign key error and runs again. |
-| Two moves of one ref | The second waits for the row lock, then gets `conflict`. |
+| Two moves of one ref | The second waits for the lock, then gets `conflict`. |
+| A worker loses its lease and goes on | Its next renewal or end changes no row. It stops. |
+| A removal begins during a split | The split deletes its half-made pool and starts again later. |
+| A row lock is not free within the limit | `unavailable` for a call. A job tries again. |
 | `unlink` stops halfway | It runs again. A missing file is no error. |
 | The disk is full | Writes answer `unavailable`. Reads go on. No row names a half-written file. |
 | A content file is damaged | `unavailable` and an error in the log. `tal verify` finds it. Restore this one file from a backup: its name is the same. |
 | SQLite is locked longer than 10 s | `unavailable`. |
-| A very large ref deletion | It holds the repository row for up to a second or more. On SQLite all writers wait. |
+| A very large ref deletion | It holds the pool for a second or more. Moves in the forks wait. On SQLite all writers wait. |
 
 ## Security
 
 - **The pool is not a right.** Every read by id goes through `readable`. All ids that a caller names are checked, parents too. `not_found` has the same text for "unknown" and "not yours".
 - **Knowing a hash gives nothing.** A `content_id` is accepted only from its own uploader. An upload does the same work and gives the same answer if the pool has the bytes.
 - **Forks delete nothing of each other.** A changeset goes only when no ref, draft or child in the whole pool names it.
-- **A forced push does not hide.** The dropped commits are a draft for 14 days, so readers of the repository can still read them by id. To hide something at once, use a removal.
+- **A forced push does not hide.** All dropped commits are drafts for 14 days, so readers of the repository can still read them by id. To hide something at once, use a removal.
 - **Decompression.** Only files that we wrote are decoded, and at most `size` bytes.
 - **Names of files** are made from hex digits of ours, never from input. Paths of a repository exist only in rows.
+- **What was removed does not come back.** `RefuseRemoved` runs in every create and upload, and once more under the lock of the pool if a removal began meanwhile. A split takes the block list along.
 - **SHA-1 collisions.** The unique git ids keep the first file. The second gets `invalid`.
 - **Limits** on uploads and drafts belong to the access part. Without them one account can fill the disk for 14 days.
-- **The file of a deleted content stays on disk for 14 days.** Nobody can read it through the server, because it has no row. A removal of a secret must not wait: it deletes the files at once, and also runs the waiting `unlink` jobs of the pool.
+- **The file of a deleted content stays on disk for 14 days.** Nobody can read it through the server, because it has no row. A removal of a secret must not wait: it deletes the files at once, and runs the waiting `unlink` jobs of the pool.
 
 ## Left out
 
@@ -419,6 +503,7 @@ The disk of the test machine does not wait for its own cache (`nobarrier`). On a
 | Partitions, replicas for reading | Nothing measured needs them | More than one database server is busy |
 | Group commit in our code for SQLite | 230 creates a second with one writer | A server on SQLite that is too slow, and cannot move to PostgreSQL |
 | `git_trees` and tag rows that no ref needs, while the pool lives | A few kilobytes | A repository with very many moved tags |
+| A stop of the collector during a backup | The 14 days before `unlink` do the same | A backup that needs longer |
 | Repair in `tal verify` except `reached` | A wrong derived row means a bug. It should be seen. | A real case |
 | Encryption on disk | The disk or the bucket does it | |
 
@@ -428,61 +513,60 @@ Each runs on both databases.
 
 1. **Same schema.** Load `schema.sql`. On SQLite, a text in a `BYTEA` column fails.
 2. **Real history.** Import three public repositories. All git ids equal the originals. `tal verify` is silent.
-3. **`reached`.** Fork, then delete all refs in random order. Compare with a full walk after each of 20 of them. No row is left at the end.
-4. **Isolation.** In a pool with two repositories, ask each for every changeset. The answers equal `git rev-list` from its refs, plus its drafts.
-5. **Races.** Eight creators, three collectors, forced moves, two repositories, ten distinct contents, 60 seconds. Every created file is readable at once. At the end `verify` is silent. After all drafts expired, nothing is left that no ref reaches. Then purge one repository; the same holds.
-6. **Kill.** `SIGKILL` during test 5, start again. `verify` is silent. There are only files without rows, and the sweep removes them.
-7. **Backup.** `tal backup` during test 5, restore elsewhere, `verify`, one clone. Repeat with a collector that deletes contents during the copy.
-8. **Restore refuses** a target with a `tal.db-wal`.
-9. **Split.** Split a pool while creates run. Both pools pass `verify`. The old one loses what only the moved repository had.
-10. **Jobs.** 16 workers, 2,000 jobs, each runs once. Kill a worker: its job runs again after the lease.
-11. **Damage.** Change one byte in a content file, a tree and a `tail`. `verify` names each.
-12. **Upgrade.** Kill the server in a migration. The next start finishes it. An older program refuses the new schema.
-13. **Stack.** 2,000 drafts on each other: creating the last one costs the same as the tenth.
-14. **Power loss**, on a machine whose power can be cut: every acknowledged land is there.
+3. **`reached`.** Fork, then delete all refs in random order. Compare with a full walk after each of 20 of them. No row is left at the end. Then random stacks, merges, lands, forced moves and deletions in three repositories of one pool, one after the other and at once. Every changeset that leaves the refs is a draft, and no draft is on a branch.
+4. **One chain.** 1, 2, 8 and 32 agents draft on the tip and land. The number of rows in `reached` does not grow.
+5. **New pool.** After `ANALYZE`, make a pool with 1,000 changesets. The queries of `advance` and `release` stay below 200 ms.
+6. **Isolation.** In a pool with two repositories, ask each for every changeset. The answers equal `git rev-list` from its refs, plus its drafts.
+7. **Races.** Eight creators, three collectors, forced moves, two repositories, ten distinct contents, 60 seconds. Every created file is readable at once. At the end `verify` is silent. After all drafts expired, nothing is left that no ref reaches. Then purge one repository; the same holds.
+8. **Kill.** `SIGKILL` during test 7, start again. `verify` is silent. There are only files without rows, and the sweep removes them.
+9. **Backup.** `tal backup` during test 7, restore elsewhere, `verify`, one clone. Repeat with a collector that deletes contents during the copy.
+10. **Restore refuses** a target with a `tal.db-wal`.
+11. **Split.** Split a pool while creates and moves run. Kill it between two batches. Both pools pass `verify`. The old one loses what only the moved repository had. After an earlier removal, the secret is refused in the new pool. A removal that begins in the middle ends, and leaves no copy.
+12. **Jobs.** 16 workers, 2,000 jobs, each runs once. Kill a worker: its job runs again after the lease. Pause one longer than its lease: it writes nothing more.
+13. **Damage.** Change one byte in a content file, a tree and a `tail`. `verify` names each.
+14. **Upgrade.** Kill the server in a migration. The next start finishes it. An older program refuses the new schema.
+15. **Stack.** 2,000 drafts on each other: creating the last one costs the same as the tenth.
+16. **Power loss**, on a machine whose power can be cut: every acknowledged land is there.
 
 ## Needs from other parts
 
-- **Import, follow, push:** in each transaction a draft for every new changeset without a child. `rebuild` at the end of an import. Contents through the function here.
-- **servers:** `objects_sweep` must also skip every name in the payload of an `unlink` job. Such a file is old and has no row. The sweep must read `contents` first and `jobs` second. The sweep runs with local disks too.
-- **removal:** run the `unlink` jobs of the pool at once, and empty the tree cache on every server. Take `pools … FOR UPDATE` before exchanging parents.
-- **Every part with a table that names a changeset:** a foreign key to `changesets` with `ON DELETE CASCADE`, or none and a note that the row may outlive it. A table that must **keep** a content alive: a foreign key to `contents`, and one line in step 5 of `collect`.
-- **access:** limits on drafts of one account and on bytes in uploads. `expire` calls its function for old tokens and keys.
-- **merging:** `expire` calls its function for changes without versions.
-- **large files:** `expire` calls its function for `lfs_objects`. The function that inserts contents calls `ParsePointer`.
+- **`import.md`, `git-side.md`, events:** give `moveRefs` the set of ids that they have just stored, and write contents, changesets and drafts through the functions here.
+- **servers:** every transaction that moves refs locks the pool before the repository.
+- **removal:** `removal_create` and the step `switch` take the pool row `FOR UPDATE`. With many creates at work this can wait for seconds, so they need a longer time limit and another try. A removal runs the `unlink` jobs of the pool at once, and waits until the half-made pool of a split is deleted. It empties the tree cache on every server.
+- **quality:** the rules must allow what is on its way: mode `purging`, and a new pool while a `split_pool` job exists.
+- **Every part with a table that names a changeset:** a foreign key to `changesets` with `ON DELETE CASCADE`, or none and a note that the row may outlive it. A table with `repo_id` needs its place in the purge, and one with `pool_id` its place in the split. A table that must **keep** a content alive: a foreign key to `contents`, and one line in step 5 of `collect`.
 
 ## Conflicts
 
-1. **`gaps.md`: contents before the database** in a backup. It is the wrong way round. See the measurement above. `servers.md` agrees with this file.
+1. **`research/gaps.md`: contents before the database** in a backup. It is the wrong way round. See the measurement above.
 2. **`proposal.md`, `research/storage.md`:** a move is an insert of `(name, sequence + 1)`. Here a counter of the repository gives the number, and the compare is on the row in `refs`, under the row lock. Two orders would exist otherwise.
-3. **`repositories.md`:** a fork is "one row and one row per branch and tag". It also needs its rows in `reached`: 484 for caddy, 13,626 for git's repository.
-4. **`repositories.md`:** a draft "or an ancestor of one of its tips" is readable. An ancestor that only a draft reaches is not readable by id here. The text allows both readings.
-5. **`git_ids`** is a view, not a table. The ids stand in the rows of the objects. A table would store each native id again.
-6. **The brief: ids of 32 bytes.** Ids of rows, such as `repo_id`, are 16 random bytes. Ids of objects are 32.
-7. **`design.md`:** zstd and a skip-tree graph in later steps. Neither is needed.
-8. **`merging.md`, step 2 of `land`:** it returns the old result if `landed` has a row. It must also check that this result is still on the branch. After a force push that dropped it, the caller would hear "landed" about a change that is gone.
-9. **`servers.md`:** the collector stops during a backup. With the 14 days before `unlink` it need not.
-10. **`events.md`:** commits that a forced push drops are "readable to nobody". Here they are a draft for 14 days, also in a repository that follows a forge. The gain is that a mistake can be undone.
-11. **`reading.md`** names `pools.removal_no`. The column is `repos.removal_no`, as in `servers.md` and `removal.md`.
+3. **`research/repositories.md`:** a fork is "one row and one row per branch and tag". It also needs its rows in `reached`: 484 for caddy, 13,626 for git's repository.
+4. **`research/design.md`:** zstd and a skip-tree graph in later steps. Neither is needed.
 
 ## Checked and not checked
 
 All on 2026-12-27. Go 1.27.5, git 2.43.0, PostgreSQL 16.16, `modernc.org/sqlite` 1.64.0, `pgx` 5.14.0, `klauspost/compress` 1.21.0, 4 cores, ext4 with `nobarrier`. Other programs used the machine too, so times are rough.
 
-**Ran, with a Go program of about 2,800 lines that has the schema, trees, `reached`, create, move, collect, jobs and verify:**
+**Ran, with a Go program of about 3,000 lines that has the schema, trees, `reached`, create, move, collect, jobs and verify:**
 
 | What | Result |
 |---|---|
-| `schema.sql` on both databases | Loads unchanged |
 | Load of caddy (both databases) and cli (SQLite) | Git trees of all commits equal the originals |
-| Trees of git's repository, computed but not stored | 171,005 nodes, 149 MB. 98 of 86,839 roots need a received tree, the same number as in `format.md` |
+| Trees of git's repository, computed but not stored | 171,005 nodes, 149 MB, without the limit of 31 bases for a node that is computed again. 98 of 86,839 roots need a received tree, the same number as in `format.md` |
+| The limit of 31 bases with the depth from the stored row, two smaller repositories | Longest chain 31. The trees grow by 2 to 3 %: 7.7 to 7.9 MB, 4.0 to 4.1 MB |
+| The rules for chains: 1, 2, 8 and 32 agents draft on the tip and land by rebase, 4 s each, both databases; 8 agents with a branch of their own | 131 to 331 lands, one row in `reached` each time. A move took 1.7 to 5.6 ms on average, on a busy machine |
+| The same with two repositories of one pool that sometimes take each other's `main` by force | SQLite 934 lands, 37 and 38 rows; PostgreSQL 546 lands, 29 and 29 rows |
+| Random stacks, merges, lands, forced moves and deletions in three repositories of one pool | One after the other: 8 runs of 120 moves on each database. After every move `reached` equals a full walk, each dropped changeset is readable, and no draft is on a branch. Nine at once, `reached` compared at the end: 8 runs on SQLite, more than 80 on PostgreSQL, all equal |
+| The last one without the lock on the pool, PostgreSQL | 1 of 77 runs ended with a wrong row |
 | `reached`, caddy and git's repository, both databases | All refs of a fork deleted in random order. 9 comparisons with a full walk in each run, all equal, with and without the limit of 1,000 steps |
-| Races: 8 creators, 3 collectors, 10 to 15 s, several runs | PostgreSQL 1,765 creates, 263 repeated transactions; SQLite 1,641. Nothing unreadable, nothing left over, also after the purge of a repository |
-| Without the pool lock | Changesets were left over in one of two runs. Two `psql` sessions in a fixed order showed the reason |
+| Races: 8 creators, 3 collectors, forced moves, 15 s, with the rules for chains and drafts | PostgreSQL 1,570 creates, 192 moves; SQLite 2,455 and 337. Nothing unreadable, `verify` silent, nothing left over, also after the purge of a repository |
+| The collector without the pool lock | Changesets were left over in one of two runs. Two `psql` sessions in a fixed order showed the reason |
 | `SIGKILL` in the race: 3 rounds on PostgreSQL with the last state checked, 2 on SQLite, then one more on each with full expiry | `verify` silent; 5 to 11 files without a row |
 | `SIGKILL` of SQLite during writes, 3 times | `integrity_check` says `ok` |
 | Backup in both orders, with restore and `verify` | As told above. The probe did not run a collector meanwhile |
 | Split of caddy in one transaction | All 205 refs got the new pool, `verify` silent. 2.3 s on PostgreSQL, 27 s on SQLite. This is why the text above says batches |
+
+**Ran, with the tests of `schema.sql`:** the file loads unchanged on both databases and gives the same tables, keys and indexes. A life of two forks with a removal, the end of a split and a purge, in the order given above: a stale `chain_id`, the block list with its new prints, drafts without an account, a stop at a row in `rewrites`. 500 rows of `checks` given out once each. The plans of 41 queries of all parts with 20,000 changesets, on PostgreSQL without statistics for `pool_id`. The new pool with and without these statistics.
 
 The format in the probe was simpler than `format.md`: no salts, no parts, no mode 6. Sizes of trees are nearly the same. Hashing will cost a little more.
 
@@ -498,9 +582,12 @@ From memory, not read again: `CREATE INDEX CONCURRENTLY`, `syncfs`, advisory loc
 **Not checked:**
 
 - The commands `tal backup`, `tal restore` and `tal verify` as programs, the hard links, and names read inside an exported snapshot.
-- The split in batches, a split beside writers, and the migration runner. `CONCURRENTLY` was not run.
+- The split in batches, a split beside writers or a removal, `RefuseRemoved` under the lock, and the migration runner. `CONCURRENTLY` was not run here.
+- A forced push that drops very many commits. It writes one draft for each.
+- The speed of "create and move" with the join of chains and the drafts of step 8. The table has it without them.
+- The other parts' share of `moveRefs`, `repo_fork`, `expire` and `purge_repo`.
 - A real power loss. A bucket. Several servers.
 - `forced`, the walk over chains for protected branches, `draft_keep`, the daily limit in step 9 of create, the renewal of leases.
 - The delay before `unlink`. The probe deleted at once, which is harder for the races.
 - The answers for SHA-1 collisions. They follow from the unique indexes.
-- More than 86,839 changesets. `rebuild` grows with the pool: a million changesets may need 10 seconds or more, with the repository locked.
+- More than 86,839 changesets. `rebuild` grows with the pool: a million changesets may need 10 seconds or more, with the pool locked.
