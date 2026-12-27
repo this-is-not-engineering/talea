@@ -70,7 +70,8 @@ One server binary, plus an installed git (2.43 or newer) for the git interface, 
 It is not a forge. Review, issues, CI and a web interface are products to build on it. From step 5 the server holds the results that tests report, and a branch rule can require them before a land.
 
 ```
- people, editors, CI                    agents, forge products
+ people, editors, CI                    agents, forge products,
+                                        people with tal (optional)
         │ git over HTTPS and SSH                │ MCP and HTTP
         ▼                                       ▼
  ┌────────────────────────┐              ┌────────────┐
