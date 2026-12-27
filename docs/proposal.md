@@ -23,6 +23,19 @@ Go and an MCP-first API are requirements set by the project owner. The six decis
 
 Terms: a *changeset* is one commit, stored as the files it changed. To *land* is to have the server put a change on a branch. A *path rule* says who may change which paths. A *protected branch* follows the stricter push rule listed under the limits of the git interface; how a branch is marked protected is not designed yet. A *draft* is a changeset on no branch.
 
+## Two common questions
+
+**Is `tal` for people too?** Yes, as an extra. Git stays the default. `tal` covers what git cannot do:
+
+- `tal log`, `tal cat`, `tal diff` and `tal land` without a clone;
+- `tal import`;
+- `tal login`, one login that also covers git;
+- later, `tal checkout` for repositories too large to clone.
+
+It does not copy git's own commands.
+
+**Keep git compatibility, or go all in on Talea?** Keep it. Without it, every person, editor and CI system needs a new client, and that stops adoption. We would not build our own git engine yet: Mononoke's is about 17,000 lines of Rust, while Gitea and GitLab run the git binary. If the git copy becomes the bottleneck, our own engine can replace it without changing any commit id or URL.
+
 ## Why
 
 > **Missing:** our own numbers: repositories and their sizes, agent sessions and clones a day, CI checkout time, forge API limits we hit. Without them the case rests on the goal, not on a load problem of ours.
