@@ -206,10 +206,10 @@ The final list. A right on a repository always includes `read` of it.
 | `write` | | Create drafts, upload contents | `changeset_create`, the upload handler, git `pre-receive` |
 | `land` | ref | Create or move a matching branch, create a matching tag, delete a matching unprotected branch | `moveRefs` |
 | `push_others` | | Push new commits whose committer is someone else | git `pre-receive` |
-| `check_request` | | Ask for a check, which runs code on a runner | `check_set` |
+| `check_request` | | Ask for a check, which runs code on a runner. A refused `land` or push asks for the missing ones without this right (`checks.md`). | `check_set` |
 | `check_report` | check name | Report `pass` or `fail`; claim that check | `check_set`, `claim` |
 | `import` | | Import and follow | The import and follow operations, `moveRefs` |
-| `repo_admin` | | `read`, `write`, `land` on all refs, `push_others`, `check_request`, `import`; grants, rules, visibility, archive, rename, delete. On an owner name: also the teams, services and members of that owner. | Each administration operation |
+| `repo_admin` | | `read`, `write`, `land` on all refs, `push_others`, `check_request`, `import`; grants, rules, visibility, archive, rename, delete, and the block of a secret (`removal.md`). On an owner name: also the teams, services and members of that owner. | Each administration operation |
 | `repo_create` | | Create, fork or move a repository under an owner name | `repo_create`, `repo_fork`, `repo_rename` |
 | `principal_admin` | | Create and disable people, groups and services; change members; register emails; set limits. For a forge product. | The operations below |
 | `server_admin` | | Everything above except `check_report`; removal of secrets; server settings | Everywhere |
@@ -275,7 +275,7 @@ Every token expires, and none outlives its parent unless the parent has `credent
 | `/mcp` | The same, or an access token of the identity provider for this server (below) |
 | git over HTTPS | Basic, with a `tal_…` token as the password. The user name is ignored. |
 | git over SSH | A registered key. The user name is `git`. |
-| `tal mcp` (stdio) | The `tal_…` token in `TAL_TOKEN`, sent on to `/mcp` of the server in `TAL_SERVER` and to no other host |
+| `tal mcp` (stdio) | The `tal_…` token in `TAL_TOKEN`, sent on to `/mcp` of the server in `TAL_SERVER` and to no other host. These two are its only settings; it never reads the keychain. |
 
 A token in a URL is refused. A request with no credential gets 401 for everything that is not a read of a public repository with `anonymous_read` on. That covers a **push to a public repository**, its first request `info/refs?service=git-receive-pack` included, and names that do not exist. Git asks for a password and calls its credential helper only after a 401; after a 403 it stops. For git the answer has `WWW-Authenticate: Basic realm="Talea"`, for `/v1` it has `Bearer`. A bad credential is also 401. The error code in both is `denied`.
 
@@ -385,7 +385,7 @@ It has no passwords, login page, sessions, consent page, second factor, password
 
 ## Emails and SSH keys
 
-**Emails** matter for two things: the committer line that the server writes, and the check on pushed commits. An address enters in two ways: the identity provider says it is verified, or a holder of `principal_admin` registers it. The server sends no mail. An address belongs to one account. Every account also has a built-in one, `<name>@users.<host of public_url>`, which needs no row.
+**Emails** matter for two things: the committer line that the server writes, and the check on pushed commits. An address enters in two ways: the identity provider says it is verified, or a holder of `principal_admin` registers it. The server sends no mail. An address belongs to one account. Every account also has a built-in one, `<name>@users.<host>`, which needs no row. `<host>` is the host of `public_url` in lower case and without the port, so `https://Tal.example:8443` gives `ana@users.tal.example`.
 
 - *Written commits and tags.* The committer line, and the tagger line of a tag that the server makes, hold the display name and the primary address. If `display` is empty, the name is the account name, such as `ana.claude`. Without a primary address, and always for an agent, the address is the built-in one. So every account has both.
 - *Pushed commits.* The committer address of each commit that this repository does not have yet must belong to the account that pushes. For an agent, its owner's addresses count as well. Two exceptions: the right `push_others`, and, in a fork, commits that the source already shows to this caller. The second one makes "update my fork" work without a special right.
@@ -396,17 +396,86 @@ It has no passwords, login page, sessions, consent page, second factor, password
 
 ```go
 type Caller struct {
-	Principal   RowID         // who: recorded in every row
-	For         RowID         // whose grants count: the owner of an agent, else the same
+	Principal   RowID // who: recorded in every row
+	For         RowID // whose grants count: the owner of an agent, else the same
 	Anonymous   bool
 	Layers      [][]ScopeItem // one for each token and key in the chain that has a scope
 	Credentials bool          // every token of the chain allows `credentials` now
 	TokenID     RowID         // the token that was sent; rows of other tables record it as token_id
 	KeyID       RowID         // or the SSH key that was used; recorded in the same columns
 	Label       string
+	Via         string // the door: "mcp", "http", "git_https" or "git_ssh"; empty in a job
 }
-type Ask struct { Right, Arg string; Path *[]byte } // Arg: ref or check name
+
+type Ask struct {
+	Right, Arg string // Arg: ref or check name
+	Path       *[]byte
+}
+
+// Repo is what May must know about a repository, read in the same transaction.
+type Repo struct {
+	ID, Owner  RowID  // Owner: the account whose name is in repos.owner
+	Visibility string // "private" or "public"
+	ForkedFrom *RowID // nil: not a fork. May reads the source itself
+}
+
+type Answer int
+
+const (
+	NoGrant Answer = iota // the zero value refuses
+	NoScope
+	Yes
+)
+
+// Credential is what a request brought. Exactly one of the first six fields is set.
+type Credential struct {
+	Token       string      // the text `tal_…`
+	Fingerprint []byte      // the SSH key that signed the connection
+	TokenID     RowID       // on the home and in the job of an import: a token by its row
+	KeyID       RowID       // the same for an SSH key
+	OAuth       *OAuthToken // an access token of the identity provider, already verified
+	Anonymous   bool
+	NoExpiry    bool // only in the job of an import: do not test expires_at
+}
+type OAuthToken struct {
+	Principal RowID
+	Scopes    []string
+	Client    string
+}
+
+// Resolve makes the caller. Its only error for the client is ErrToken, "token is not valid".
+func Resolve(ctx context.Context, tx *sql.Tx, cr Credential, via string) (*Caller, error)
+
+// May answers one question. An error means that the database failed; the answer is then NoGrant.
+func May(ctx context.Context, tx *sql.Tx, c *Caller, a Ask, r *Repo) (Answer, error)
+
+// Step is one changeset on the first-parent chain, with the paths of its rows in changeset_files.
+type Step struct {
+	Changeset ID
+	Paths     [][]byte
+}
+
+// Refusal names the first refused path, its changeset, and the groups that may write there.
+// Groups is empty if a scope of the token refused.
+type Refusal struct {
+	Changeset ID
+	Path      []byte
+	Groups    []string
+}
+
+// PathsAllowed is step 8 of "The check in moveRefs", for a protected ref. Nil, nil: allowed.
+// created is true when the ref does not exist yet.
+func PathsAllowed(ctx context.Context, tx *sql.Tx, c *Caller, r *Repo, ref string, created bool,
+	steps []Step) (*Refusal, error)
+
+// Sign returns the armored signature over the git bytes of a commit that has no gpgsig header yet.
+// It ends with a line end. The caller inserts it as the header gpgsig (format.md).
+func Sign(key ed25519.PrivateKey, commit []byte) ([]byte, error)
 ```
+
+`RowID` and `ID` are types of `internal/format`. A `RowID` of 16 zero bytes means "none". `origins.via` stores both git doors as `git`. A follow and a mirror have no credential: their job reads the account itself and makes a `Caller` with `Principal`, `For` and no layers, if the account and its owner are not disabled.
+
+`access` never reads the tables of the native store. In `moveRefs` the package `store` finds the steps and their paths in the rows, and gives them to `PathsAllowed`.
 
 **From token to caller**, on every request, with no cache:
 
@@ -415,9 +484,11 @@ type Ask struct { Right, Arg string; Path *[]byte } // Arg: ref or check name
 3. Load the account and, for an agent, its owner. Refuse if either is disabled.
 4. Every refusal here is 401 with one text, "token is not valid". The log has the reason.
 
-**On another server.** A write that is forwarded to the home carries the ids of the account and of its token or key, and no rights. The home runs steps 2 and 3 again and then `May`. Only an access token of the identity provider has no row. For it the first server sends its scopes and its client name, and the home builds the one layer from them. The home refuses a caller that has neither a token, a key nor scopes.
+**On another server.** A write that is forwarded to the home carries the ids of the account and of its token or key, and no rights. The home runs steps 2 and 3 again and then `May`. Only an access token of the identity provider has no row. For it the first server sends its scopes and its client name, and the home builds the one layer from them. The home refuses a caller that has neither a token, a key nor scopes and is not marked as anonymous.
 
-**`May(caller, ask, repo)`** answers yes, `no_scope` or `no_grant`:
+**In a job.** An import may run longer than its token lives. Its job runs steps 2 and 3 with the ids in the row of `imports`, at the start of each run and again before refs move, and leaves out the test of the expiry. So a revoked token or a disabled account ends the import, and an expired token does not. A follow and a mirror have no token: only the grants of the account in `follows.principal_id` count.
+
+**`May`** answers yes, `no_scope` or `no_grant`:
 
 ```
 if caller is nil:                          no_grant
@@ -499,6 +570,7 @@ input: caller, repo, ref, old, new
 1. A follow job while the mode is `following`, or an import job while
    ref_moves has no row of this repository with
    via NOT IN ('import', 'follow', 'fork'): May(import), then done.
+   The rules about names, and that a branch is a commit (events.md), still hold.
 2. ref starts with refs/heads/ or refs/tags/, else invalid.
 3. May(land, ref) is yes, else denied.
 4. Tag: old must be empty. A delete needs repo_admin and no matching rule.
@@ -516,7 +588,7 @@ input: caller, repo, ref, old, new
 
 `changeset_files` already is the difference to the first parent, for merges too, so step 8 reads rows and compares no trees. The answer names the first refused path, the changeset and the groups that may write there.
 
-**Import and rules.** A repeated import may move refs freely as long as nobody has landed, pushed or set a ref here. From then on it is a move like any other: a move that a rule forbids is refused, and the import reports it (`import.md`). Otherwise an administrator could put any commit on a protected branch with an import from a server of their own, and nobody would see a change of a rule.
+**Import and rules.** An import may move refs freely as long as nobody has landed, pushed or set a ref here. A fresh fork and a repository that only followed another forge are in this state too. From the first other move on it is a move like any other: a move that a rule forbids is refused, and the import reports it (`import.md`). Otherwise an administrator could put any commit on a protected branch with an import from a server of their own, and nobody would see a change of a rule.
 
 **Why this is safe.** The old tip is on the chain. If a path differs between the old and the new tip, at least one step on the chain changed it, and that step was checked. No parent, however it was chosen, can bring a change in unseen.
 
@@ -587,13 +659,13 @@ They belong to an account. A call of an agent counts for the agent and for its o
 | `git_at_once` | 10 | 4 | 2 | The git handler, before it starts git |
 | `upload_bytes_per_day` | 10 GiB | 2 GiB | 0 | The upload handler, `changeset_create` for text in the call, the pack reader, and each download of an import or a follow |
 | `unknown_ids_per_day` | 1,000 | 1,000 | 1,000 | `git_id_lookup`, a git id in `rev`, an unknown `want` of git; `removal.md` says why |
-| `open_drafts` | 2,000 | 500 | 0 | The transaction of `changeset_create`, `changeset_combine` and `land`. Drafts that a push or an import leaves count for nobody. |
-| `open_checks` | 100 | 20 | 0 | `check_set` |
+| `open_drafts` | 2,000 | 500 | 0 | The transaction of `changeset_create`, `changeset_combine` and `land`. It counts the rows of `drafts` with this account. A push leaves one such row for each ref that did not move, an import none; neither is refused by this limit. |
+| `open_checks` | 100 | 20 | 0 | `check_set`; the refused `land`, push or `ref_set` that asks for its missing checks |
 | `owned_repos` | 100 for a person; none for an organisation | | 0 | `repo_create`, `repo_fork` |
 
-- The `PUT` of a content does not count as a call. Its bytes count, and each content, sent alone or as text in `changeset_create`, and each new object of a push counts as at least 4 KiB. So one account cannot fill the disk with millions of tiny files.
+- The `PUT` of a content does not count for `calls_per_minute`, only for `calls_at_once`. Its bytes count, and each content, sent alone or as text in `changeset_create`, and each new object of a push counts as at least 4 KiB. So one account cannot fill the disk with millions of tiny files.
 - The bytes that an import, a follow or the LFS part of an import fetches count for the account that started it (`follows.principal_id`). A first import above 10 GiB needs `limit_set` first.
-- Over a limit: `rate_limited`, HTTP 429, with `Retry-After` for the first five. For the counted ones the text says what to remove.
+- Over a limit: `rate_limited`, HTTP 429, with `Retry-After` for the first five. For the counted ones the text says what to remove. A refused move is different: it stays `checks_missing`, and `details.not_requested` names the checks that were not asked for.
 - The first five live in memory (`golang.org/x/time/rate`), in each server. Two servers therefore allow up to twice the number. A restart forgets them. That is enough to stop a loop, which is their purpose. The map holds at most 100,000 entries and drops the oldest.
 - The last three are a `SELECT count(*)` in the same transaction. A draft that exists already does not count again. Two calls at the same moment can pass the limit by one or two.
 - A call with a bad token, and `token_exchange`, count as calls without a token, for their address. Calls with a good token from the same address go on. An IPv6 address counts by its /64.
@@ -657,7 +729,7 @@ All are `/v1` calls and `tal` subcommands. **None is an MCP tool**: an agent alm
 
 Plain `GET`, without a token: `/v1/sign_in` (step 5), `/v1/signing_keys` (step 1), the metadata document (step 5).
 
-The code is one Go package, `access`, with the functions `Resolve`, `May`, `MayReport` (one check name in many repositories, grants loaded once, for `claim`), `PathsAllowed`, `Exchange`, `KeyToken` (for git-lfs), `FoldPath` (case folding and NFC, also for `large-files.md`) and `Sign`. New dependencies: `go-oidc` with `go-jose`, `golang.org/x/oauth2` in the client, `x/time`. `x/text` and `x/crypto` are already there through pgx and the SSH server.
+The code is one Go package, `access`, with the functions `Resolve`, `May`, `PathsAllowed` and `Sign` (above), `MayReport` (one check name in many repositories, grants loaded once, for `claim`), `Exchange`, `KeyToken` (for git-lfs) and `FoldPath` (case folding and NFC, also for `large-files.md`). New dependencies: `go-oidc` with `go-jose`, `golang.org/x/oauth2` in the client, `x/time`. `x/text` and `x/crypto` are already there through pgx and the SSH server.
 
 **Before the format freezes** only two things are needed: the signature in `Tail`, and the built-in email form, because both end up in hashed bytes.
 
@@ -672,6 +744,7 @@ The code is one Go package, `access`, with the functions `Resolve`, `May`, `MayR
 | A right is taken away while a land runs | Rights are read inside the transaction. For a grant or a rule of the repository, the row lock puts one first. For a group or a grant on the owner or the server, a land that read it just before still finishes. |
 | A rule changes while a land runs | Both lock the repository row, so one is first. |
 | A token expires during a long clone or push | A clone goes on: it was checked at the start. A push is checked again in `moveRefs` and refused. The client gets the text with "token is not valid". |
+| A token expires during an import | The import goes on. It ends when the token is revoked or the account is disabled. |
 | A token is revoked while its write travels to another server | The home loads the token again and refuses. |
 | A new repository and a rename of its owner at once | One waits for the other. The repository has a name that exists. |
 | The signing key file is missing, and `signing_keys` has a row | The server does not start, and `tal admin init` makes no new key either. A silently new key would break verification for everyone. `tal admin key-new` makes one on purpose. |
@@ -726,7 +799,7 @@ Each runs on SQLite and PostgreSQL unless it needs no database.
 11. Path rules: the table of attacks with a stock git client pushing over HTTPS. Then a fuzz test: random histories and merges; if a push by the `docs` writer is accepted, `git diff --name-only old new` lists only `docs`. `changeset_combine` with `src/x` in `resolve` and a token for `docs` is refused.
 12. A property test: adding any row to `ref_rules`, or a row with a new pattern to `path_rules`, never turns a refusal into an acceptance.
 13. A rule change and a land at the same moment, 1,000 times: each landed move obeys the rules that were in force at its `move_no`.
-14. An import into a new repository and a second import pass without rules. After one `land`, an import that rewinds `main` is refused.
+14. An import into a new repository and a second import pass without rules. So do an import into a fresh fork, and one after `follow_stop`. After one `land`, an import that rewinds `main` is refused. An import whose token has expired finishes; one whose token was revoked does not.
 15. `principal_admin` cannot change a group that has a grant on `server`. `grant_set` refuses a grant on `server` for `acme.core`. `member_set` with `remove` returns the token that this person made for a service.
 16. PostgreSQL: renames, new repositories and `rule_set` at once for 10 seconds. Every repository has an owner that exists. After an erasure, the old name is refused for a new account.
 17. `git verify-commit` on a commit from `changeset_create`, from a rebasing `land`, and after a key change. The same call twice gives the same id. An account with an empty `display` can create and land.
@@ -734,52 +807,14 @@ Each runs on SQLite and PostgreSQL unless it needs no database.
 19. Limits: call 601 in a minute gives 429 with `Retry-After`; 1,000 `PUT`s of a content do not. Two agents together cannot pass the owner's limit. 100 calls with bad tokens from one address do not stop a good token from there.
 20. The log of a full test run contains no text that matches `tal_[a-z2-7]{58}`.
 
-**Rules for `tal verify`.** The package adds these to the list in `quality.md`. Each must return no row. The statement beside each name is the damage that its test makes.
-
-```sql
--- account_name        UPDATE principals SET name = 'anna' WHERE name = 'ana'
-SELECT p.principal_id, p.name FROM principals p LEFT JOIN principals o ON o.principal_id = p.owner_id
-  WHERE p.kind <> 'retired' AND ((p.owner_id IS NOT NULL) <> (p.name LIKE '%.%')
-    OR (p.owner_id IS NOT NULL AND p.name NOT LIKE o.name || '.%') OR (p.kind = 'agent' AND p.owner_id IS NULL));
--- repo_owner          UPDATE repos SET owner = 'nobody'
-SELECT r.repo_id, r.owner FROM repos r WHERE NOT EXISTS (SELECT 1 FROM principals p
-  WHERE p.name = r.owner AND p.kind IN ('person', 'group') AND p.owner_id IS NULL);
--- grant_holder        UPDATE grants SET right_name = 'server_admin' WHERE right_name = 'repo_admin'
-SELECT g.principal_id, g.right_name FROM grants g JOIN principals p ON p.principal_id = g.principal_id
-  WHERE p.kind NOT IN ('person', 'service', 'group') OR (g.scope = 'server' AND p.owner_id IS NOT NULL)
-    OR (g.scope <> 'server' AND g.right_name IN ('server_admin', 'principal_admin'));
--- member_kind         UPDATE principals SET kind = 'agent' WHERE name = 'bob'
-SELECT m.group_id, m.principal_id FROM group_members m JOIN principals g ON g.principal_id = m.group_id
-  JOIN principals p ON p.principal_id = m.principal_id WHERE g.kind <> 'group' OR p.kind NOT IN ('person', 'service');
--- token_chain         UPDATE tokens SET principal_id = <bob> WHERE parent_id IS NOT NULL
-SELECT t.token_id, p.token_id FROM tokens t JOIN tokens p ON p.token_id = t.parent_id
-  JOIN principals a ON a.principal_id = t.principal_id
-  WHERE (t.principal_id <> p.principal_id AND a.owner_id IS DISTINCT FROM p.principal_id) OR t.ssh_key_id IS NOT NULL;
--- one_primary         UPDATE emails SET is_primary = 1
-SELECT principal_id, count(*) FROM emails WHERE is_primary = 1 GROUP BY principal_id HAVING count(*) > 1;
--- rule_value          UPDATE ref_rules SET on_result = 1 WHERE check_name = ''
-SELECT repo_id, pattern FROM ref_rules WHERE on_result NOT IN (0, 1) OR (on_result = 1 AND check_name = '');
--- one_signing_key     UPDATE signing_keys SET valid_until = NULL
-SELECT max(public_key), count(*) FROM signing_keys WHERE valid_until IS NULL HAVING count(*) > 1;
-```
-
-## Needs from other parts
-
-| Part | Needed |
-|---|---|
-| storage | `purge_repo` also deletes the rows of `grants` with the scope of this repository. |
-| quality | The eight rules above in the list of `tal verify`, with their damages. |
-
-## Conflicts
-
-`../proposal.md` still has the state before this design in three places. Its risk row "Path rules and git merges" is open; here it is closed, without an exception. Step 5 plans callbacks for sign-in and admission; there are none, and the demonstration "an outside program refuses a push" works with a required check. It says that nobody has decided how email addresses are registered; see "Emails and SSH keys".
+The eight rules of this part for `tal verify`, from `account_name` to `one_signing_key`, stand in `quality.md`, each with the damage that its test makes.
 
 ## Checked and not checked
 
 **Run on 2026-12-27**, with Go 1.27.5, git 2.43.0, PostgreSQL 16.16, `modernc.org/sqlite` v1.64.0, `pgx` v5.14.0, `go-oidc` v3.22.0, `oauth2` v0.38.0, MCP Go SDK v1.9.1, OpenSSH 9.6p1. The programs were throwaway probes, not product code.
 
 - The complete `schema.sql` on both databases. On it, on both: 22 cases of `May` and 10 of the token chain; forks whose source is private, public or purged, also at the second level; a git-lfs token made from an SSH key, with the key's paths, after the revocation of the key and of the token that registered it; the 10 minutes of `credentials`.
-- The eight rules for `tal verify`: silent on good rows, and each one reports its damage, on both databases.
+- The eight rules of this part for `tal verify` (`quality.md`): silent on good rows, and each one reports its damage, on both databases.
 - PostgreSQL, 8 seconds each: six connections that create repositories, four that set path rules, one that renames the owner. Without `FOR KEY SHARE` 305 of 2,816 new repositories kept an old name. With it, and with the order "repositories, then account": 2,908 creations, 268 renames, no lost name, no deadlock. With the account first: 9 deadlocks and one rename.
 - A stock git client against `git http-backend` behind a small server. With 403 for a push without a credential, git stopped and did not call the credential helper. With 401 it called the helper and pushed.
 - Lookup among 100,000 tokens plus the account: 0.15 ms on SQLite and 0.4 ms on PostgreSQL over local TCP; `May`: 0.12 and 0.23 ms. The machine was busy with other work.

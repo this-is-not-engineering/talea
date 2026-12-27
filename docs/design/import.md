@@ -26,7 +26,7 @@ Each is a `/v1` call and part of `tal import`. None is an MCP tool: an agent tha
 | `import_get` | `repo` | `url`, `state`, `progress`, `report`, `started_at`, `finished_at` | `import` | `not_found`, `denied` | 3 |
 | `import_stop` | `repo` | the row | `import` | `not_found`, `denied` | 3 |
 
-- The repository must exist and have the mode `normal`. Mode `following` or `archived` gives `denied` with `details.reason`.
+- The repository must exist and have the mode `normal`. Mode `following` or `archived` gives `denied` with `details.reason`, mode `removing` gives `unavailable`.
 - If an import of the same address waits or runs, `import_start` returns it. If the address differs, the answer is `conflict`.
 - `url` is `https://host[:port]/path`. A user, password, query or fragment inside it is `invalid`. So is every other scheme and a path on the server's disk.
 - `import_start` opens no connection. The home of the repository runs the job ([servers.md](servers.md)), and the caller asks `import_get`.
@@ -70,15 +70,15 @@ CREATE TABLE imports (
 
 **The credential** is encrypted like that of a follow, with the same key file and with `repo_id` and `url` as additional data ([events.md](events.md)). It is stored because the job must go on after a crash, perhaps on another server. The transaction that ends the import sets it to NULL. No call returns it. Git gets it in its environment as `http.<url>.extraHeader`, so it is in no process list.
 
-**Whose rights.** The job acts with the account and the scope of the token that started it. It checks the right `import` at the start of each run and again before refs move. A revoked token or a disabled account ends it. An expired token does not, because an import can outlive a short token.
+**Whose rights.** The job acts with the account and the scope of the token that started it. It checks the right `import` at the start of each run and again before refs move. A revoked token or a disabled account ends it. An expired token does not, because an import can outlive a short token. These calls take only `tal_…` tokens, so the row names one. In a row that a follow wrote, `token_id` is NULL.
 
 ## One run
 
-The staging repository is `git/<repo>/<epoch>/import.git`, beside the git copy, so both are on one file system. An uploaded bundle lies there as `import.bundle`.
+The staging repository is `git/<repo>/<epoch>/import.git`, beside the git copy `r.git`, so both are on one file system. An uploaded bundle lies there as `import.bundle`.
 
 1. **Read the row.** End if the state is not `waiting` or `running`. Check mode and right. Set `running`.
-2. **Ask the source:** `git ls-remote --symref <url>`. The list may have at most 64 MiB. Leave out all refs but `refs/heads/*` and `refs/tags/*`, and count the others by their first two parts. No branch and no tag: the import fails with `empty`. An id with 64 digits: `sha256`. If a redirect (301 or 302) comes back and the address does not end in `.git`, try once with `.git` on the same host, and store the address that worked. If every id in the list is readable here, skip steps 3 to 5 and 7; the list then stands for the refs in staging.
-3. **Fetch.** Make the staging repository if it is not there: `git init --bare --template=`, with the objects of the git copy in `objects/info/alternates`. If a crash left it, keep it, and delete only lock files and `tmp_*`. Then:
+2. **Ask the source:** `git ls-remote --symref <url>`. The list may have at most 64 MiB. Leave out all refs but `refs/heads/*` and `refs/tags/*`, and count the others by their first two parts. No branch and no tag: the import fails with `empty`. An id with 64 digits: `sha256`. If a redirect (301 or 302) comes back and the address does not end in `.git`, try once with `.git` on the same host, and use the address that worked for this run. The row keeps the old one, because the credential is bound to it. Then bring the git copy up to date with `syncCopy`. If the refs of this repository already reach every id in the list, skip steps 3 to 5 and 7; the list then stands for the refs in staging. An id that is only a draft here does not count: the git copy may lack its objects.
+3. **Fetch.** Make the staging repository if it is not there: `git init --bare --template=`, with the line `../../r.git/objects` in `objects/info/alternates`. The path is relative, because a restart renames the directory `<epoch>` ([servers.md](servers.md)); staging still worked after such a rename, also for a fork with a base `[P]`. If a crash left it, keep it, and delete only lock files and `tmp_*`. Then:
 
    ```
    git -c fetch.unpackLimit=1 fetch --prune --no-tags --no-write-fetch-head --no-auto-gc \
@@ -86,17 +86,19 @@ The staging repository is `git/<repo>/<epoch>/import.git`, beside the git copy, 
    ```
 
    Compare the refs in staging with the source. **Git can end with 0 and bring nothing:** a shallow source does that `[P]`. If refs are missing, ask the source once more. If they are still there, the import fails with `shallow`. From here on the refs in staging count, not the list of step 2.
+
+   Git does not load an object that it can borrow. So a source can have a branch that lies in the base of the pool and is not readable here, and then nothing comes `[P]`. If a ref in staging has a value that is not readable here and did not come in this transfer, run the fetch once more with `--refetch`. The source then sends everything `[P]`, and the origin rule below can decide.
 4. **Check** every pack in staging, see "The check". Staging must have no loose object.
 5. **Convert** the commits that no ref of this repository reaches, then the tags. See "Conversion". Leave out refs that cannot exist here, and list them.
 6. **LFS objects** (step 5 of the plan): [large-files.md](large-files.md) has the algorithm. Before that, the report only counts the pointers.
-7. **Give the packs to the git copy.** Make hard links of the staging packs in `objects/pack`: `.pack`, then `.rev`, then `.idx`, and sync the directory. Git sees a pack when its `.idx` is there. Links and not renames, so a run that is repeated from here still finds its packs in staging.
-8. **Move the refs** with `moveRefs` and `via = 'import'`, at most 1,000 in one transaction. It also gets the set of commits from step 5, because the tip of an old branch is often an inner commit of another branch and so not readable by its id yet. See "Which refs move".
+7. **Give the packs to the git copy.** Take the maintenance lock of the repository ([servers.md](servers.md)) and hold it until `syncCopy` in step 10 has ended, or until the run ends earlier. Set the time of the staging packs to now. Both are needed because no ref reaches the new objects yet: a link keeps the time of its file, and the weekly repack deletes such objects when their pack is older than one day `[P]`. Then make hard links of the staging packs in `objects/pack`: `.pack`, then `.rev`, then `.idx`, and sync the directory. Git sees a pack when its `.idx` is there. Links and not renames, so a run that is repeated from here still finds its packs in staging.
+8. **Move the refs** with `moveRefs` and `via = 'import'`, at most 1,000 in one transaction. It also gets the set of ids from step 5, because the tip of an old branch is often an inner commit of another branch and so not readable by its id yet. See "Which refs move".
 9. **Default branch.** Only if the repository had no branch before: take the source's, if it came. Else keep ours if it exists, else `master`, else the first branch by name. The protecting rule moves with it, as after a first push ([events.md](events.md)).
 10. **Finish.** `syncCopy`. In one transaction write the report, set `state = 'done'`, `credential = NULL`, and delete the job. Then delete staging and bundle, run `ANALYZE`, and add the jobs `repack` (it makes the bitmap) and `snapshot` ([servers.md](servers.md)).
 
-**Several servers.** Only the home runs the job. Every transaction checks the epoch, the mode, and that the job still has its `attempts` number, so a worker that lost its lease can write nothing. If the home moves, the new one has no staging and fetches again. The rows are there already. An uploaded bundle is lost with its home: the import then fails and asks for the file again.
+**Several servers.** Only the home runs the job. Every transaction checks the epoch, the mode, and that `jobs.lease_until` is still the value that this worker wrote last ([storage.md](storage.md), "Jobs"), so a worker that lost its lease can write nothing. If the home moves, the new one has no staging and fetches again. The rows are there already. An uploaded bundle is lost with its home: the import then fails and asks for the file again.
 
-**Stop.** `import_stop` sets `stopped` and `credential = NULL`. The job sees it at the next batch, or within two seconds while git runs, and kills the process group of git. Converted rows stay as drafts and expire after 14 days. A new import within that time finds them.
+**Stop.** `import_stop` sets `stopped` and `credential = NULL`. The job sees it at the next batch, or within two seconds while git runs, and kills the process group of git. Converted rows stay as drafts and expire after 14 days. A new import within that time loads the packs again and finds the rows. An import that has stopped or failed for good also deletes staging and bundle.
 
 **Limits.**
 
@@ -104,12 +106,12 @@ The staging repository is `git/<repo>/<epoch>/import.git`, beside the git copy, 
 |---|---|---|
 | Bytes from the source | `upload_bytes_per_day` of the account ([access.md](access.md)), counted by the proxy or the upload | `failed`, `limit` |
 | `git ls-remote` | 60 s | try again later |
-| One other git program | 6 hours | try again later |
+| One other git program | 6 hours, also in the first run of a follow | try again later |
 | Silence | `http.lowSpeedLimit=1000`, `http.lowSpeedTime=600`, as for a follow | try again later |
-| Memory of git | `RLIMIT_DATA`, half of the machine for all imports together | `failed`, `memory` |
+| Memory of git | `RLIMIT_DATA`: a quarter of the machine for each run, because two can run at once | `failed`, `memory` |
 | Free disk | At least 10 % must stay free; asked every two seconds during the fetch and at each batch | `failed`, `disk` |
 
-**Memory.** Git needs up to 0.7 KB for each object while it checks a pack: 427,041 objects passed with 300 MB and failed with 200 MB `[P]`. Ten million objects therefore need up to 7 GB (calculation).
+**Memory.** Git needs up to 0.7 KB for each object while it checks a pack: 427,041 objects passed with 300 MB and failed with 200 MB `[P]`. Ten million objects therefore need up to 7 GB, so a machine with 32 GB (calculation).
 
 **Other settings of git** are those of [servers.md](servers.md), and for the network: `http.proxy`, `http.proxyAuthMethod=basic` and the credential through `GIT_CONFIG_COUNT`, `http.followRedirects=false`, `GIT_TERMINAL_PROMPT=0`, `GIT_ALLOW_PROTOCOL=https`, or `file` for an uploaded bundle.
 
@@ -141,7 +143,7 @@ git --git-dir=<staging> index-pack --verify --strict=badDate=warn,badTimezone=wa
 
 ## Conversion
 
-`Convert(ctx, repo, source, brought, tips) (ids, report, error)` in `internal/gitcopy`. `source` is a git directory: the quarantine of a push, or staging. `brought` is the list of the origin rule. `ids` are all commits that it stored or found, for `moveRefs`.
+`Convert(ctx, repo, source, brought, tips) (ids, report, error)` in `internal/gitcopy`. `source` is a git directory: the quarantine of a push, or staging. `brought` is the list of the origin rule. `ids` are all commits and tags that it stored or found, for `moveRefs`.
 
 1. `git rev-list --topo-order --reverse --stdin` lists the commits that `tips` reach and the refs of this repository do not. Parents come before children.
 2. Take the next 1,000 commits. End the batch earlier at 20,000 changed paths. One commit with more is a batch of its own.
@@ -285,8 +287,9 @@ A project with larger directories or more files in each commit costs more. The i
 | Event | Result |
 |---|---|
 | The server dies during the fetch | The job starts again after its lease ends. Git starts the transfer from the beginning: it cannot continue half a pack. If it always breaks, use `git clone --mirror` elsewhere and `tal import <directory>`. |
+| It dies between the first fetch and `--refetch`, and the source moves the branch before the next run | The import can fail for good with `missing_object`. Staging is then deleted, so a new import works. |
 | It dies during the conversion | The commits of finished batches are found. At most one batch is done twice. |
-| It dies between the conversion and the refs (`import.before_refs`) | Everything is there as drafts. The next run needs seconds and moves the refs. |
+| It dies between the conversion and the refs (`import.before_refs`) | The rows are there as drafts, and the packs in staging. The next run loads nothing, checks the packs again and moves the refs. |
 | It dies between two transactions of refs | Some refs are here, others not. The next run moves the rest. |
 | The source changes during the import | The refs in staging are one consistent state. The next import brings the rest. |
 | Somebody pushes here during the import | `moveRefs` compares the old value. That ref goes to `kept`. |
@@ -297,7 +300,7 @@ A project with larger directories or more files in each commit costs more. The i
 ## Security
 
 - **Requests into the internal network.** The proxy is the only way out for git: other protocols and redirects are off. Both the proxy and the LFS client check the address that they really connect to.
-- **Reading a private fork.** The origin rule. The caller learns only "missing object".
+- **Reading a private fork.** The origin rule. The caller learns only "missing object". A hostile source can also see that git does not ask for an id. So it learns that the pool has an object whose id it knew already, and never a byte.
 - **A hostile pack.** 16 KB can make git take 2 GB of memory. `RLIMIT_DATA`, the disk check, the limit on bytes and the time limit hold it. Git runs as its own process group with an empty environment and no hooks.
 - **The credential** is encrypted at rest, deleted at the end, sent to one host only, and taken out of messages.
 - **Protected branches.** After the first work here an import has no more power than its caller.
@@ -316,31 +319,16 @@ A project with larger directories or more files in each commit costs more. The i
 
 1. **Same ids.** Import the repositories of `tools/repos.txt`. All refs and all commit, tree and tag ids equal the source. Delete the copy, build it from the rows, compare again.
 2. **Same rows.** Import with 1 and with 4 workers, with batches of 200, 700 and 1,000, into pools with one salt key. The tables without `chain_id`, times and file names are equal.
-3. **Kill.** `SIGKILL` at `import.batch`, at `import.before_refs`, and at ten random moments. The next run ends with the rows of test 2. `tal verify` is silent.
+3. **Kill.** `SIGKILL` at `import.batch`, at `import.before_refs`, and at ten random moments. The next run ends with the rows of test 2. `tal verify` is silent. Then `import_stop` after step 5, a new import, and a clone: it is complete.
 4. **Again.** A second import adds no row and starts no fetch. Then one commit in the source: only its objects travel.
 5. **Bad objects.** A tree with `.git`, a bad `.gitmodules`, and a tree with two equal names. Each comes over HTTP and in a bundle. All six are refused, and no ref exists. Each message of the relaxed list passes and is in the report.
-6. **Origin rule.** A private fork has commit X. A bundle and a hostile server name X as a parent, its tree, one of its files, and X as the value of a branch, and send a difference against that file. All are refused with the same text as an unknown id.
+6. **Origin rule.** A private fork has commit X. A bundle and a hostile server name X as a parent, its tree, one of its files, and X as the value of a branch, and send a difference against that file. All are refused with the same text as an unknown id. Then a source sends a branch that lies in the base and is not readable here: the import works, with one `--refetch`.
 7. **Refs.** `refs/heads/HEAD`, `refs/heads/-x`, a name of 40 hex digits, a tag on a file, `refs/pull/1/head`, a note, a replace ref. The report names each as above.
 8. **Rules.** Import twice into a new repository, with a rewind of `main` in between: it moves. Land once on `main`. Rewind `main` in the source: `kept`. Rewind another protected branch: `refused`. Delete a branch here: the next import keeps it deleted.
 9. **Proxy.** Table test of addresses. Then real git against a local HTTPS server: refused without `outgoing_hosts`, works with it. `localhost`, `2130706433`, `0x7f.1`, `[::ffff:127.0.0.1]`, `169.254.169.254` and a name that resolves to a private address are refused. A wrong password gets 407. A silent server ends by the speed limit. `ps` and `/proc/*/cmdline` never show password or credential.
-10. **Odd sources.** Shallow, SHA-256, empty, a redirect to `.git`, a redirect to another host, a server with plain files, a server that breaks in the middle of the pack.
+10. **Odd sources.** Shallow, SHA-256, empty, a redirect to `.git` with a credential and a crash after step 2, a redirect to another host, a server with plain files, a server that breaks in the middle of the pack.
 11. **Two at once** into forks of one pool with the same source: both end, each commit has one row.
 12. **Large.** `torvalds/linux` once at the end of step 3: time and memory go into the table of [quality.md](quality.md).
-
-## Needs from other parts
-
-- **[schema.sql](schema.sql):** the table `imports`.
-- **[servers.md](servers.md):** `outgoing_hosts` in the configuration file. `import.git/` and `import.bundle` in the layout of `data_dir`. Two import or follow runs at once in the limits.
-- **[storage.md](storage.md):** `purge_repo` deletes the row in `imports` before `repos`. An import uses `advance` in each move and needs no `rebuild` at its end.
-- **[access.md](access.md):** the condition for "nobody works here yet" is `via NOT IN ('import', 'follow', 'fork')`.
-- **[events.md](events.md):** a follow uses "The check", because the checks of `git fetch` are not enough. It writes its report into `imports`.
-- **[format.md](format.md):** the relaxed list is given to `index-pack --strict=`, where an unknown id is fatal.
-- **[removal.md](removal.md):** `imports.report` and `imports.progress` are exchanged, `imports.url` is reported.
-
-## Conflicts
-
-1. [interfaces.md](../research/interfaces.md) says that a credential is "used once and not stored". Then an import could not go on after a crash. Here it is stored encrypted until the import ends.
-2. [interfaces.md](../research/interfaces.md) and [format.md](format.md) allow an import to name other refs, such as `refs/notes/*`. Here there is no such input.
 
 ## Checked and not checked
 
@@ -353,7 +341,9 @@ Run on 2026-12-27 with git 2.43.0, Go 1.27.5, PostgreSQL 16 and modernc.org/sqli
 | Speed | The table above. The fetch was from a local path. |
 | Checks of `git fetch` are not enough | Plain files over HTTP and a bundle with `fetch.fsckObjects=true`: a tree with `.git` was accepted. Over the normal protocol it was refused. `index-pack --verify --strict` refused it each time. |
 | A commit of a fork's base as parent | Fetch and `index-pack --strict` accepted it. |
-| Staging, links, repeated fetch | Fetch with borrowed objects, link of the packs, delete staging: the copy has all refs, and `git fsck` finds only the known faults. |
+| Staging, links, repeated fetch | Fetch with borrowed objects, link of the packs, delete staging: the copy has all refs, and `git fsck` finds only the known faults. Rename of the directory above both, with a relative path to the copy and a base behind the copy: `git fsck` and `rev-list --objects` pass. |
+| Objects that git borrows and does not load | A base with `main` and `dev`, a fork with `main` only. The fetch ended with 0 and made no pack. With `--refetch` it brought a pack with `pack_header=2,12`. For a new commit on top of such a branch, git loaded the borrowed commits too. |
+| Time of the linked packs | A pack of 25 hours ago, linked, then the weekly repack of `servers.md`: the new commit was gone and `git update-ref` failed. With the time set to now it stayed. |
 | Proxy | About 170 lines of Go, real git against a local HTTPS server: all cases of test 9 but the name that resolves to a private address by DNS (only `localhost`) and the look into `ps`. |
 | The sent objects of a pack | A fetch with a difference against an object of the copy: `--pack_header` said 3 objects, the pack in staging had 4, and the fourth by offset was the borrowed one. For a bundle only the number in its header was read. |
 

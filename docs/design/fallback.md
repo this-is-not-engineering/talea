@@ -65,12 +65,12 @@ All on one machine with 4 cores and a load of 4 to 12 from other work, on git's 
 |---|---|
 | [access.md](access.md) | Stays. A path rule compares trees instead of reading `changeset_files`. |
 | [events.md](events.md) | Stays, with the living beside another forge. |
-| [import.md](import.md) | An import is a fetch and a check, without conversion. |
+| [import.md](import.md) | An import is a fetch and a check, without conversion. The table `imports` and the rule that every named object was sent or is readable stay. |
 | [git-side.md](git-side.md) | Clone, fetch and the two hooks stay. A push is not converted. The object writer becomes `Write`. |
 | [merging.md](merging.md) | Stays. Its reader of trees and its writer of objects change. |
 | [reading.md](reading.md) | Paths, limits, cursors, tools, search and diff stay. The graph is filled from git. History of a path and blame use git. |
-| [writing.md](writing.md) | The rules for the input, the edits and the uploads stay. Its last steps write git objects in place of rows. |
-| [checks.md](checks.md), [../proposal-ci.md](../proposal-ci.md) | Stay. The tar comes from `git archive`. |
+| [writing.md](writing.md) | The rules for the input, the edits and the uploads stay. A full id has 40 digits, not 64; only the store checks that. Its last steps write git objects in place of rows. |
+| [checks.md](checks.md) | Stays. The tar for a runner is written from the trees and the files that `Objects` reads. `git archive` would leave out paths with `export-ignore` and change line ends. |
 | [quality.md](quality.md) | Stays. The rules about native rows go. `git fsck` takes their place. |
 | [servers.md](servers.md) | Stays for one server. With several servers see "Several servers". |
 | [large-files.md](large-files.md) | Stays. `contents`, `uploads` and `lfs_objects` stay, for uploads and LFS objects only. |
@@ -167,7 +167,7 @@ The steps of `merging.md` stay. Step 7 there becomes `Write`. `moveRefs` and `sy
 
 A push keeps the two hooks of `git-side.md`. The server reads the new commits for rights, path rules, authors and sizes. It converts nothing.
 
-An import fetches into staging, runs the checks of `import.md`, moves the directory into place, and writes `refs` and `ref_moves`. All ids are the ids of the source by construction.
+An import fetches into staging, runs the checks of `import.md`, links the packs into the git directory, and writes `refs` and `ref_moves`. All ids are the ids of the source by construction.
 
 ### Repack without losing drafts
 
@@ -251,7 +251,7 @@ Row 9 is the most important. If all other rows pass and both answers are no, the
 **Three rules of the design keep the switch cheap.** They cost little today and much later.
 
 1. **Ids are opaque in the protocol.** A client compares an id only for equality and does not test its length (`reading.md`). So it survives the switch.
-2. **Only the package `store` names the tables** `changesets`, `changeset_parents`, `changeset_files`, `contents`, `trees`, `changeset_trees`, `git_trees`, `tags`, `git_ids` and `reached`. Other packages call its functions. One test searches the source for the names. No interface is needed: the fallback replaces the package.
+2. **Only the package `store` names the tables** `changesets`, `changeset_parents`, `changeset_files`, `contents`, `trees`, `changeset_trees`, `git_trees`, `tags`, `git_ids` and `reached`. Other packages call its functions. One test searches the source for the names (`quality.md`). No interface is needed: the fallback replaces the package.
 3. **The tests of the tools speak only `/v1` and MCP.** They then judge both stores.
 
 **At the switch:**
@@ -314,15 +314,6 @@ If the group moves the decision after step 4, people have pushed by then. The sa
 5. The graph's answers are equal to `git merge-base` and `git rev-list` for 1,000 random pairs.
 6. Shape C: delete the git directory after 1,000 writes. The new home has the same refs and the same drafts, and `git fsck` is silent.
 7. The measures 7 and 8 under "When to switch", through `/v1`.
-
-## Needs from other parts
-
-- **quality:** the test that searches the source for the table names.
-
-## Conflicts
-
-1. `proposal.md` says that **only** the native store gives a disposable git copy, a backup of database and bucket alone, and branch moves and verified identity as rows. That is too strong. With `git_packs` the fallback has all of these. What only the native store gives: any server answers any read and creates drafts, ids stay after a removal, and history and blame are fast.
-2. `proposal.md` says that Gitaly and git-ai were not evaluated, and plans some days for it in step 0. This file did it, so step 0 does not need them.
 
 ## Checked and not checked
 

@@ -52,13 +52,14 @@ CREATE INDEX checks_by_age ON checks (updated_at) WHERE output <> '';
 
 | Call | No row | `requested` | `running` | `pass` | `fail` |
 |---|---|---|---|---|---|
-| Ask (`requested`) | `requested` | no change | no change | no change | `requested`; log and attempts are cleared |
+| Ask (`requested`) | `requested` | no change, except as below | no change | no change | `requested`; log and attempts are cleared |
 | `claim` | | `running` | only after the lease, and only once more | | |
 | Report `pass` or `fail` | written | written | the holder: written. Others: `conflict`, until the lease ends | replaced | replaced |
 | Lease ended, `attempts` = 1 | | | waits in the queue again | | |
 | Lease ended, `attempts` = 2 | | | `fail`: "Two runners were lost." | | |
 
 - **Only `check_set` with `requested` and a refused move ask again after a `fail`.** That is how an unstable test gets a second run.
+- **Asking for what the server asked for.** The server asks by itself for a test of a new tip, with `requested_by` NULL, and takes that request back when the tip is old. If a caller asks for the same check meanwhile, the request becomes the caller's and stays. Its place in the queue is the same, and there is no event.
 - **A report needs no request.** A product reports an approval, and a CI reports after a push, without asking first. A product can also take a `pass` back with `fail`.
 - **Asking or reporting twice is safe.** A report with the state that the row already has replaces the output and writes no event. So a runner may repeat a report when it got no answer.
 - **A late report** counts if nobody else has taken the job. If another token has it, the answer is `conflict` with `details.reason = "claimed"`.
@@ -77,6 +78,10 @@ ON CONFLICT (repo_id, changeset_id, name) DO UPDATE SET
   reported_by = NULL, updated_at = excluded.updated_at
 WHERE checks.state = 'fail'
 RETURNING state;
+
+-- no row, and $5 is not NULL: a request of the server becomes the caller's. No event
+UPDATE checks SET requested_by = $5
+WHERE repo_id = $1 AND changeset_id = $2 AND name = $3 AND state = 'requested' AND requested_by IS NULL;
 
 -- report: no row means that another runner has the job. $7 now, $8 principal, $9 token
 INSERT INTO checks (repo_id, changeset_id, name, pool_id, state, output, requested_by, requested_at,
@@ -98,7 +103,7 @@ Both databases take the same text `[P]`.
 | `check_set` | `repo`, `changeset_id`, `name`, `state` (`requested`, `pass`, `fail`), `output?`, `source_repo?` | `changeset_id`, `name`, `state` | `check_request` for `requested`; `check_report` on the name for the others | `invalid`, `not_found`, `denied`, `conflict`, `rate_limited`, `unavailable` | 5 | yes |
 | `check_list` | `repo`, `rev`, `ref?`, `wait_s?` (0 to 25, default 0) | `changeset_id`, `git_id`, `checks[]`, `missing[]` with `ref` | `read` | `invalid`, `not_found`, `unavailable` | 5 | yes |
 | `claim` | `name`, `minutes` (1 to 360), `wait_s?` (0 to 25) | `job`, or `job: null` | `check_report` on the name | `invalid`, `denied`, `unavailable` | 5 | no |
-| `GET /v1/repos/<owner>/<name>/archive/<id>.tar?lfs=true` | | the files as a tar | `read` | `not_found`, `unavailable` | 2 | no |
+| `GET /v1/repos/<owner>/<name>/archive/<id>.tar?lfs=true` | | the files as a tar | `read` | `not_found`, `unavailable` | 2; `lfs` 5 | no |
 
 The statuses and the error object are those of [reading.md](reading.md). Every server can run these calls. `tal runner` is a command and not an operation.
 
@@ -111,7 +116,7 @@ The statuses and the error object are those of [reading.md](reading.md). Every s
 {"changeset_id": "3f2a…", "name": "test", "state": "requested"}
 ```
 
-**`check_list`.** `missing` holds the names that `ref` requires and that have no `pass` on **this** changeset. It is a help for the caller. The move decides.
+**`check_list`.** `missing` holds the names that `ref` requires and that have no `pass` on **this** changeset. It is a help for the caller. The move decides. A `ref` without `refs/` means `refs/heads/`, as in `ref_set`.
 
 ```json
 {"repo": "acme/shop", "rev": "3f2a…", "ref": "refs/heads/main", "wait_s": 25}
@@ -141,7 +146,7 @@ Whoever may land on a branch with a required test can therefore run code on its 
 
 `open_checks` in [access.md](access.md) limits the open rows of an account, its agents included. `check_set` over the limit answers `rate_limited`. A refused move still answers `checks_missing`; the names that were not asked for stand in `details.not_requested`.
 
-**Changesets of a fork.** `source_repo` names the fork, for `requested` only. It must be in the same pool, else `invalid`. The caller needs `read` there, and `write` and `check_request` in `repo`. In one transaction the server makes the changeset a draft of `repo` for 14 days and asks. After that the runner of `repo` can read it with its normal token. A refused `land` with `source_repo` does the same. The readers of `repo` can then read the changeset too.
+**Changesets of a fork.** `source_repo` names the fork, for `requested` only. It must be in the same pool, else `invalid`. The caller needs `read` there, and `write` and `check_request` in `repo`. In one transaction the server makes the changeset a draft of `repo` for 14 days, copies the rows of `lfs_objects` for it and for those below it that are new here ([large-files.md](large-files.md)), and asks. After that the runner of `repo` can read it with its normal token. A refused `land` with `source_repo` does the same. The readers of `repo` can then read the changeset too.
 
 **Outside contributors.** They have no right in the target, so they cannot start code there. A maintainer reads the change first and then asks. A job gets no secret in any case, so the code of a stranger can steal none from it. It can still use the processor, and it can attack the container (see "Isolation").
 
@@ -161,10 +166,10 @@ input: repo, ref, new, source (only for land), pairs (new changeset, its source)
    A deleted path must be absent there.
 5. A name in need is fulfilled if it passed on new,
    or if it passed on source, and same is true, and on_result is 0.
-6. All fulfilled: go on. Else roll back and answer checks_missing.
+6. All fulfilled: go on. Else refuse this ref with checks_missing.
 ```
 
-Changesets never change, so `moveRefs` computes step 4 before it takes the lock. It compares ids and reads no file. It does not trust `merged_files` of [merging.md](merging.md); the two must agree, and a test compares them. The source of a rebased changeset is the one that it was made from. For `squash` and `merge` it is the `source` of the call.
+Changesets never change, so `moveRefs` computes step 4 before it takes the lock. It compares ids and reads no file. It does not look at `merged_files` of [merging.md](merging.md), because that number says something else: a merge can give exactly the file of the source, and a file can take its mode from the branch without a merge. The source of a rebased changeset is the one that it was made from. For `squash` and `merge` it is the `source` of the call.
 
 - **A push or `ref_set`** has no source. The exact id that goes on the branch needs the `pass`.
 - **A stack** needs the `pass` only on its top. The changesets below may be untested.
@@ -174,7 +179,7 @@ Changesets never change, so `moveRefs` computes step 4 before it takes the lock.
 
 ### A refused move
 
-`moveRefs` rolls back. A second transaction locks the repository row and asks for each missing name:
+`moveRefs` rolls back. If the push has other refs and is not atomic, only this ref is left out, and the others move. After that transaction, a second one locks the repository row and asks for each missing name:
 
 - on `source`, if `same` is true and `on_result` is 0;
 - on the new changeset otherwise. For a land this is the *candidate* of [merging.md](merging.md), which is already a draft.
@@ -224,7 +229,7 @@ WHERE c.name = $1 AND c.state IN ('requested', 'running') AND c.lease_until <= $
 GROUP BY c.repo_id, r.owner, r.name ORDER BY MIN(c.requested_at);
 ```
 
-4. Keep those in which the caller has `check_report` on this name. The grants and the token chain are loaded once for a try and tested in memory.
+4. Keep those in which the caller has `check_report` on this name. `MayReport` of [access.md](access.md) loads the grants and the token chain once for a try and tests them in memory.
 5. For the first one that is left, take its oldest job:
 
 ```sql
@@ -306,7 +311,7 @@ wait $!
 - **`trap '' PIPE`**: if the runner dies, the shell's next message would end the shell before it can kill the container `[P]`.
 - **`--log-driver none`**: otherwise a loud job fills the disk of the machine.
 - **`no-new-privileges`**: without it a setuid program in the image becomes root in the container (`../research/proposal-ci-review.md`).
-- The work directory is in memory. Its size counts in `--memory`, and it is the disk limit.
+- The work directory is in memory. Its size counts in `--memory`, and it is the disk limit. It also means that nothing of a job stays on the machine. A command that writes elsewhere must delete its files after each job, or a removed secret lives on there ([removal.md](removal.md)).
 
 The image needs `sh` and `tar`. If the whole machine stops, containers may be left. Kill all containers named `job-*` before the runner starts, on a machine that runs nothing else.
 
@@ -339,7 +344,7 @@ A queue is a product. [merging.md](merging.md) has its loop. It uses from this f
 
 ## Metrics
 
-Added to the table in [events.md](events.md). No label holds a name of a check or a repository.
+They are in the table of [events.md](events.md) too. No label holds a name of a check or a repository.
 
 | Metric | Labels | Why |
 |---|---|---|
@@ -395,9 +400,9 @@ All run on SQLite and PostgreSQL.
 
 1. **States.** Every cell of the table under "States", with the list of events at the end.
 2. **Claim.** 8 runners, 3 repositories, 600 jobs; four runners have no right on one repository. Each job once, none to the wrong runner.
-3. **Gate.** Clean rebase, partly landed change, squash, stack: allowed. Merged content, other mode, extra path, a path that is not deleted, a merged file below a clean top: refused. `on_result = 1`: refused until the exact id has passed. For 1,000 random lands `same` equals `merged_files = 0 AND resolved_files = 0`.
+3. **Gate.** Clean rebase, partly landed change, squash, stack: allowed. Merged content, other mode, extra path, a path that is not deleted, a merged file below a clean top: refused. `on_result = 1`: refused until the exact id has passed. For 1,000 random lands `same` agrees with a comparison of the two commits by git.
 4. **Race.** `pass` to `fail` against a move, 200 times. A move never follows the `fail` in the log.
-5. **Tip.** Three lands faster than the runner: one job for the tip waits, not three. No approval is asked for again.
+5. **Tip.** Three lands faster than the runner: one job for the tip waits, not three. No approval is asked for again. If a person has asked for the test of an old tip, that job stays too.
 6. **Every door.** `land`, `refs/for`, a push, `ref_set` and a new branch, each without a pass: refused. The second push with a pass lands with stock git 2.43 and without `tal`.
 7. **Fork.** A `pass` in the fork does not open the source. A changeset of another pool is `invalid`. An outsider gets `denied`. After `check_set` with `source_repo` the runner of the target reads the tar.
 8. **End to end.** An agent lands over MCP, is refused, reads the failing line, corrects it and lands. The runner stands behind NAT.
@@ -406,30 +411,12 @@ All run on SQLite and PostgreSQL.
 11. **Terminal.** A log with escape sequences reaches a push only without them.
 12. **Speed.** The gate adds at most 5 ms to a move with 20 rules ([quality.md](quality.md)).
 
-## Needs from other parts
-
-| Part | Needed |
-|---|---|
-| storage | `expire` deletes the rows of `checks` with the draft, and empties old `output`. The split of a pool deletes rows whose changeset is not copied. `moveRefs` calls the gate after the path rules, with `source` and the pairs. |
-| access | `rule_set` tests the name of a check as above. A function that answers "may this caller report this name in this repository" for many repositories after one load. |
-| merging | `land` passes `source`, the pairs and `source_repo`. `details` has `on_source`. The caller repeats with the **same source**. |
-| git side | The lines for a refused push, with the state before the request. |
-| events | `check` events as they are. `tal_checks_total` and `tal_check_wait_seconds`. |
-| reading | The archive route serves a draft by id and breaks the connection on any error. |
-| large files | `lfs=true` in the archive route. |
-
-## Conflicts
-
-1. `merging.md` asks for every missing check on the candidate. That is right with merged files and with `on_result = 1`. In all other cases it makes a new test for each move of the branch: push, refused, test passes, somebody else lands, push again, refused again. This file asks on the source there. The gate is the same in both files.
-2. `../proposal-ci.md` puts a time limit inside the container as well. A probe showed that it can do nothing. The limit is now in the script outside.
-3. `../proposal-ci.md` names a call `tree`, a token good for one claim, and a limit of requests in an hour. The archive route is the first. "Left out" says what does the work of the others.
-4. `events.md` has `TAL_URL` in its example. `access.md` and `checkout.md` have `TAL_SERVER`, and so has this file.
-
 ## Checked and not checked
 
 **Run on 2026-12-27** with Go 1.27.5, modernc.org/sqlite 1.64.0, pgx 5.14.0, PostgreSQL 16, git 2.43.0, Docker 29.10.2, and `schema.sql` as it stands:
 
-- Tests 1 to 5, except the comparison with `merged_files`; test 5 with two lands. The gate read tree entries by replaying `changeset_files`, not from stored tree nodes. A broken comparison made the test fail, as it should. Tests 1 to 4 also under the race detector.
+- Tests 1 to 5, except the comparison with git in test 3; test 5 with two lands. The gate read tree entries by replaying `changeset_files`, not from stored tree nodes. A broken comparison made the test fail, as it should. Tests 1 to 4 also under the race detector.
+- A request of the server that a caller then asks for, on both databases: it stays when the tip moves, keeps its place in the queue, and a request of the server alone goes.
 - The refusal of another pool, by the foreign key. The two statements for emptying old output, with `checks_by_age`.
 - **End to end**, on both databases: a small server, the runner as its own process, a hardened container from a BusyBox image. A change was refused, failed with its message in `output`, was corrected, passed and landed. Then: a broken tar, 30 MB of random output, a token without the right, a runner killed with `kill -9` and a second runner with attempt 2, the time limit, two losses. From the refused land to the result: about 1 second.
 - The hostile job of test 10, without the 1 GB and the metadata address. Both ends of the container, with a living and a dead runner. A user id of 1000 for a setuid program, a read-only root, no network, a full work directory at its limit.

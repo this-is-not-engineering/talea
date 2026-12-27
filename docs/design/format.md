@@ -50,6 +50,9 @@ A symbolic link is a content that holds the target. A submodule entry has no con
 ## Changeset
 
 ```go
+type ID [32]byte    // of a changeset, tree node, content or tag
+type GitID [20]byte // git's id of the same thing
+
 type Changeset struct {
 	Parents []ID     // as written, first parent first; repeats are allowed
 	Tail    []byte   // the git commit from "author " to the last byte
@@ -63,6 +66,8 @@ type Change struct {
 	Link GitID // mode 4
 }
 ```
+
+`ID`, `GitID` and `RowID` (`storage.md`) have `MarshalText` and `UnmarshalText`. In JSON, each is a string of lower-case hex digits: 64, 40 or 32. `UnmarshalText` refuses upper case and every other length. `jsonschema-go` does not look at these methods and describes an `ID` as a list of 32 numbers `[P]`. So `internal/api` gives it `{"type": "string"}` for the three types, in `ForOptions.TypeSchemas`.
 
 | Mode | Meaning | Git mode | Followed by |
 |---|---|---|---|
@@ -164,6 +169,29 @@ id   = SHA-256( node )
 - An empty directory has no entry. The root of an empty repository is the node `0300000000`, id `a665e6b1…c68f`.
 - The last 20 bytes exist only if the git tree of this directory came in another form than the standard one. The bytes received are then kept in `git_trees` under this id.
 
+```go
+type Mode uint8
+
+type Entry struct {
+	Name []byte
+	Mode Mode   // 1 to 6
+	ID   ID     // content or child node; zero for mode 4
+	Git  GitID  // git id of the child; for mode 4 the commit of the other repository
+	Size uint64 // modes 1 to 3, else 0
+}
+type Node struct {
+	Entries  []Entry // ascending by Name, plain order
+	Received *GitID  // only if the received git tree was not in standard form
+}
+
+func EncodeNode(n *Node) []byte
+func DecodeNode(b []byte) (*Node, error)
+func (n *Node) ID() ID       // SHA-256 of EncodeNode
+func (n *Node) GitID() GitID // the git tree id, see below
+```
+
+These types stand in `internal/format`. The client has an `Entry` of its own (`checkout.md`).
+
 Each entry carries the git id of its child. So the git tree of a directory follows from its node alone, for drafts as well, and no second set of trees is needed.
 
 **Standard git tree of a node.** For each entry: git mode (`40000` for modes 5 and 6), a space, the name, `00`, the git id. Git sorts as if a directory name ended in `/`. So `a-b`, `a.c`, directory `a`, `a0` is git's order, and `a`, `a-b`, `a.c`, `a0` is ours.
@@ -172,7 +200,21 @@ Each entry carries the git id of its child. So the git tree of a directory follo
 
 ### Applying changes
 
-`apply(node, changes)` gives the new root and is also the check that `Changes` is an exact difference. For each name in the directory, take the change at that name and the changes below it:
+```go
+type Blob struct { // what an entry needs and a Change does not have
+	Git  GitID
+	Size uint64
+}
+
+// Apply gives the new root. written holds each new node, children before parents, the root last.
+// With no changes it returns root and writes nothing. load returns a stored node, blob the facts of a content.
+func Apply(root *Node, changes []Change, load func(ID) (*Node, error), blob func(ID) (Blob, error)) (newRoot *Node, written []*Node, err error)
+
+// Diff is the reverse: the exact list of changes from old to new, ascending by path.
+func Diff(old, new *Node, load func(ID) (*Node, error)) ([]Change, error)
+```
+
+The empty tree is `&Node{}`, not nil. `Apply` is also the check that `Changes` is an exact difference. For each name in the directory, take the change at that name and the changes below it:
 
 1. A deletion needs a file, link or submodule there. A directory, or nothing, is `invalid`.
 2. Changes below a name need a directory there, or nothing, after step 1. Apply them to the child. If the child has no entries left, remove its entry.
@@ -180,6 +222,8 @@ Each entry carries the git id of its child. So the git tree of a directory follo
 4. The rewritten directory has the standard form: it loses its received git id. Untouched directories keep theirs.
 
 The cost is the width of the directories on the changed paths.
+
+`Diff` walks both directories by name and skips entries that are equal. It sorts its list at the end, because a walk comes to `a/b` before `a-b`, and plain order wants `a-b` first.
 
 ### When `GitTree` is set
 
@@ -201,12 +245,12 @@ As long as nothing was erased, a changeset has one git id and a git commit has o
 One function does this for the tool API, a land, a push and an import. The inserts are one transaction (`storage.md`). Contents are hashed and stored before it.
 
 1. A push or an import first looks up the git id in the pool. Found: done, that is the changeset. An id that an erasure replaced is refused.
-   **This lookup is no proof of access.** The pool also holds private forks, deleted branches and expired drafts. So every parent, tree and content that a pushed commit names must come in the same push, or be readable in **this** repository: `reached`, or one of its drafts. Otherwise the push is refused with `missing object <id>`, the same text as for an id that does not exist. Git does not check this: it accepted a hand-made commit that named a file which no ref reached, and then showed the file. `git-side.md` says where the check runs.
+   **This lookup is no proof of access.** The pool also holds private forks, deleted branches and expired drafts. So every parent, tree and content that a new commit or tag names must be **sent** in this push or fetch, or be readable in **this** repository: `reached`, or one of its drafts. Otherwise the answer is `missing object <id>`, the same text as for an id that does not exist. "Sent" is less than "in the pack": git completes a pack that holds only differences with objects from its own store. Only the first objects of the pack count, as many as the sender announced in its header. Git checks nothing of this: it accepted a hand-made commit that named a file which no ref reached, and then showed the file. `import.md` ("The check") and `git-side.md` ("Push") say where the check runs.
 2. Check the input for its door (see Validation).
-3. A git commit: read its trees into nodes, and take `diff(first parent root, root)` as `Changes`. The tool API: `apply` gives the root.
+3. A git commit: read its trees into nodes, and take `Diff(first parent root, root)` as `Changes`. The tool API: `Apply` gives the root.
 4. Set `GitTree` by its rule.
 5. For a commit that we write: build the tail without a signature, sign the git commit bytes, and insert the `gpgsig` header (`access.md`).
-6. Read `pools.salt_key` with a shared lock on the row (PostgreSQL: `FOR KEY SHARE`), so that a removal cannot exchange the parents meanwhile. Compute salts, record and id. If the row exists, use it as it is, even if parts of it are erased, and never fill an erased part again. The answer says that the row was there only if this repository could read it before (`existed` in `writing.md`): it may be a draft of another fork.
+6. Compute salts, record and id with `pools.salt_key`. The transaction of step 8 locks the row of the pool with `LockPool` (`storage.md`) and reads the key again, so that a removal cannot exchange the parents meanwhile. If the key or a parent has changed, begin again (`storage.md`). If the row exists, use it as it is, even if parts of it are erased, and never fill an erased part again. The answer says that the row was there only if this repository could read it before (`existed` in `writing.md`): it may be a draft of another fork.
 7. Compute the git commit id. For a git commit it must equal the received one, else `invalid`. If another changeset has this git id and its git commit bytes are equal, return that changeset. If the bytes differ, answer `invalid`.
 8. Insert the changeset, its files and its tree nodes, and the rows that show it in this repository (`storage.md`).
 
@@ -246,18 +290,18 @@ The old content id is erased with the list. It would be an unsalted hash of a po
 
 ### Rewriting
 
-The removal part runs this for every affected changeset of the pool, in the order of `generation`, then `changeset_id`. The new values are prepared beside the old ones and exchanged in one transaction (`removal.md`).
+The removal part runs this for every affected changeset of the pool, parents first. The order is `generation`, then `changeset_id`; but before a changeset come also the affected ones whose old git id its message names, because the new message holds their new ids (`removal.md`). The new values are prepared beside the old ones and exchanged in one transaction (`removal.md`).
 
 1. Rewrite the root tree: rename the erased components and exchange the erased contents. Remember the result for each node and path, so that shared directories are done once. A directory that changes gets the standard form.
 2. `Changes` becomes the difference between the new root of the first parent and the new root. If it differs from the old list, the part `changes` is erased.
 3. If the root git tree id changed and the record has `git_tree`, that part is erased. Its new value follows from the rule above and can be NULL.
-4. If the tail is to be replaced, the part `tail` is erased.
+4. If the tail is to be replaced, or its message names an old git id, the part `tail` is erased.
 5. If the tree, a parent's git id or the tail changed, the tail becomes `Unsigned(Tail)`, and `signed_tail` is erased if the record has it. The old signature covered bytes that no longer exist.
 6. Compute the new git id. If another changeset of the pool has it, or it is an old id that was replaced, add the header `x-duplicate 1` as the last header of the tail, or the next free number, and erase `tail`. This happens when two changesets differed only in their signature or in masked text.
-7. A tag gets the replacement for its text, if there is one. A tag whose target got a new git id keeps its message, but loses its signature: cut the tail at the last line that begins with `-----BEGIN PGP SIGNATURE-----`, `-----BEGIN PGP MESSAGE-----`, `-----BEGIN SSH SIGNATURE-----` or `-----BEGIN SIGNED MESSAGE-----`. If this cuts something, its part `tail` is erased.
+7. A tag gets the replacement for its text, if there is one, and new ids for the old ones in its message; both erase its part `tail`. A tag whose target got a new git id also loses its signature: cut the tail at the last line that begins with `-----BEGIN PGP SIGNATURE-----`, `-----BEGIN PGP MESSAGE-----`, `-----BEGIN SSH SIGNATURE-----` or `-----BEGIN SIGNED MESSAGE-----`. If this cuts something, its part `tail` is erased.
 8. Delete the old tree nodes, received git trees and contents that nothing uses.
 
-In a probe, one tail, one path and one content were erased in a history of 193 changesets. All 193 native ids still verified. The `changes` part was erased in 36, `tail` in 1 and `signed_tail` in 101. 129 git ids were new. `git fsck --strict` passed on the rebuilt repository.
+In a probe, one tail, one path and one content were erased in a history of 193 changesets. All 193 native ids still verified. The `changes` part was erased in 36, `tail` in 1 and `signed_tail` in 101. 129 git ids were new. `git fsck --strict` passed on the rebuilt repository. The probe did not exchange ids in messages; that of `removal.md` did.
 
 ### Verification
 
@@ -275,7 +319,7 @@ The result is `ok`, `ok, erased: [parts]` or `damaged`. The server also requires
 ### What erasure cannot do
 
 - Old clones, forks elsewhere, logs and caches keep the data. **A leaked secret must still be changed.**
-- An old git id is itself a hash of the erased bytes. Who has one, and has all the rest, can test guesses. So the server must not publish old ids. It answers "replaced by …" only to a caller who sends an old id. A message such as `This reverts commit <old id>` holds one too; the removal should exchange such ids, which erases the `tail` of those commits.
+- An old git id is itself a hash of the erased bytes. Who has one, and has all the rest, can test guesses. So the server must not publish old ids. It answers "replaced by …" only to a caller who sends an old id. A message such as `This reverts commit <old id>` holds one too. The removal exchanges such ids in every rewritten commit and tag, which erases their `tail`.
 - A caller with `write` can create the original again. The answer is then the existing id, which confirms the guess. This is one logged and limited call for each guess, with all the rest of the changeset right. A refused upload tells more. The server looks for the removed text inside each new file, so one file with millions of candidates tests them all at once. This cannot be avoided: a server that keeps a secret out must recognise it. So only a long random text stays unknown after a removal. A word or a short password can be found (`removal.md`).
 
 ## Why not the root tree
@@ -315,11 +359,11 @@ The path limit is 2,048 bytes because PostgreSQL cannot index a longer key: an i
 - Any spelling of `.gitmodules`, if the entry is not a regular or executable file. Any spelling of `.gitattributes`, if it is a directory or a submodule.
 - Tool API only: a spelling of `.gitmodules` other than exactly that. The content of a changed `.gitmodules` is checked by git (`large-files.md`).
 
-**Ref names.** `git check-ref-format`, and: begins with `refs/heads/` or `refs/tags/`; at most 512 bytes; components at most 250 bytes, so that `<name>.lock` is a legal file name; valid UTF-8, because the column is `TEXT`; the part after the prefix does not begin with `-`, is not `HEAD`, and is not 40 or 64 hex digits, which would look like an id. An import skips refs that fail and lists them. An import that names other refs, such as `refs/notes/*`, needs `git check-ref-format`, the two lengths and UTF-8, but not the prefix or the last rule.
+**Ref names.** `git check-ref-format`, and: begins with `refs/heads/` or `refs/tags/`; at most 512 bytes; components at most 250 bytes, so that `<name>.lock` is a legal file name; valid UTF-8, because the column is `TEXT`; the part after the prefix does not begin with `-`, is not `HEAD`, and is not 40 or 64 hex digits, which would look like an id. An import skips refs that fail and lists them.
 
 ### What an import may relax
 
-A push runs git's strict check as it is. An import runs the same check with exactly these messages lowered to warnings, by `-c fetch.fsck.<id>=warn`, and reports each one:
+A push runs git's strict check as it is. An import and a follow run the same check with exactly these messages lowered to warnings, and report each one. The list goes to `git index-pack --verify --strict=<id>=warn,…` (`import.md`):
 
 | Fault in | Message ids |
 |---|---|
@@ -330,7 +374,7 @@ A push runs git's strict check as it is. An import runs the same check with exac
 
 Everything else stays an error, above all: git names, `.gitmodules` contents, duplicate or unsorted entries, a missing author or committer, null ids. We keep the faulty bytes as they are, because they are in `Tail`, `GitTree` and `git_trees`.
 
-`badFilemode` is only a notice in git. Stock `git push` with `receive.fsckObjects=true` accepted a tree with mode `100664` in a probe. So `GitTree` can also come from a push. An older git skips an unknown message id with a warning, so the list can be the same for all versions.
+`badFilemode` is only a notice in git. Stock `git push` with `receive.fsckObjects=true` accepted a tree with mode `100664` in a probe. So `GitTree` can also come from a push. For this option an unknown message id is fatal. Git 2.43 does not know `badGpgsig` and `badHeaderContinuation`, and does not complain about these faults either. So the server asks git at its start which ids it knows, and leaves out the others.
 
 ## Versions of the format
 
@@ -357,7 +401,8 @@ The freeze is one commit: `"frozen": true` in the vector file. From then on a te
 | `erased` | Seven of the changesets after one tail, one path and one content were erased. A salt that is `null` is an erased part. `erased` lists the expected result of the verification. |
 | `header_rules` | `Unsigned` and the committer rule of `land` |
 | `refused` | Bytes that the decoder for `kind` must refuse, and why |
-| `paths`, `refs` | The verdict of each door |
+| `paths` | `native` is the verdict for the tool API, `git` that for a push and an import. `mode` is the mode of the entry. |
+| `refs` | `valid` is the verdict of the rule under "Ref names", for every door |
 
 The changesets are 19 commits of a repository made for this: two roots, an empty tree, a file that becomes a directory and the reverse, an octopus with a repeated parent, a bad time zone, a negative date, Latin-1 with an `encoding` header, `gpgsig` with `mergetag`, `change-id` and unknown headers, no empty line, NUL in the message, a submodule, old modes, an entry for an empty directory, and a path that is not UTF-8.
 
@@ -410,14 +455,9 @@ The changesets are 19 commits of a repository made for this: two roots, an empty
 9. **Foreign objects.** Push a hand-made pack with only a commit and a tree that names a content of a private fork, then one that names a tree, then a parent. Each is refused with `missing object`, and nothing is stored.
 10. **Damage.** Flip one byte in each stored column. `tal verify` reports `damaged`. Add a row to `erased` with a NULL salt and an unknown `removal_id`: `damaged`.
 
-## Needs from other parts
-
-- **removal:** the header `x-duplicate` of rule 6 in "Rewriting", and `erased.removal_id` in its step `switch`.
-- **git side, import:** the check of parents, trees and contents in step 1 of "Creating a changeset"; the list of relaxed messages; the report of skipped refs and tags; `invalid` when a derived commit id differs.
-
 ## Checked and not checked
 
-**Run** on 2026-12-27 with Go 1.27.5, git 2.43.0 and PostgreSQL 16.16, by a probe of about 2,400 lines of Go, tests included. It has the encoder, decoder, `apply`, `diff`, the git derivation, the rewriting and the names check. It keeps its data in memory and in a file, not in SQL.
+**Run** on 2026-12-27 with Go 1.27.5, git 2.43.0 and PostgreSQL 16.16, by a probe of about 2,400 lines of Go, tests included. It has the encoder, decoder, `Apply`, `Diff`, the git derivation, the rewriting and the names check. It keeps its data in memory and in a file, not in SQL.
 
 | Probe | Result |
 |---|---|
@@ -425,6 +465,8 @@ The changesets are 19 commits of a repository made for this: two roots, an empty
 | Sizes in git's repository | 284,833 changed paths, half of them in merges. Largest list 2,374, largest tail 17,545 bytes, longest path 85 bytes. All tree nodes, uncompressed: 4.6 GB, because its root directory is wide. Storage must not keep them whole |
 | Odd commits | The 19 of the vector file, made with `git hash-object --literally`. One tree was also made with `git mktree` and one commit with `git commit-tree`: same ids |
 | Second implementation | 83 lines of Python give the same bytes for all contents, trees, changesets, tags and erased objects. The same author wrote both. A third program, written by another reader from this text alone, gives the same values and refuses every line of `refused` |
+| `Apply` and `Diff` with the signatures above, in a separate small program | The changes of all changesets in the vector file, and 100,000 random pairs of trees with files that become directories and the reverse: `Diff` gives a list that the decoder accepts, and `Apply` gives the other root |
+| An `ID` with the two text methods, in a struct | `encoding/json` writes hex digits, reads them back and refuses capitals. `jsonschema-go` v0.4.3 described it as 32 numbers, and as a string with `TypeSchemas`, also behind a pointer |
 | Erasure | strftime as told above. In resque: all 2,777 ids verify; `changes` erased in 557, `git_tree` in 6, `signed_tail` in 129, `tail` in 1; all git ids new. Rebuilt, `git fsck --strict` is silent and a clone works |
 | Three commits that differ only in a secret, one mask for all | Three different git ids by rule 6, all native ids verify, `tail` erased in two |
 | Names against `git fsck --strict` | 17,994 random entries, 961 refused by both, no difference |
@@ -432,7 +474,7 @@ The changesets are 19 commits of a repository made for this: two roots, an empty
 | Ident lines against `git fsck` | 6,000 random lines, no difference |
 | Fuzzing, 40 seconds each | Record 210,000 runs, changes 243,000, tree 275,000, commit splitter 315,000: no fault at the end. An earlier run found one: the new committer line was put between an author line and its continuation. The rule for `land` above has the fix |
 | Hostile tree, 25 billion paths | Stopped at the limit |
-| Relaxed import | A strict `git fetch` refused requests and resque. With the list above it took both, and the odd repository. An unknown message id gave only a warning |
+| Relaxed import | A strict `git fetch` refused requests and resque. With the list above, given as `fetch.fsck.<id>`, it took both, and the odd repository. `index-pack --strict=<id>=warn` knows 13 of the 15 ids and stops at the other two with `Unhandled message id` |
 | `git init` with SHA-256 as the default (`GIT_DEFAULT_HASH=sha256`), git 2.43 on both sides | The push to a SHA-1 repository failed with the text above. A clone of an empty SHA-1 repository was SHA-1, with protocol 2 and 0 |
 | Hand-made pack with a commit and a tree, `receive.fsckObjects=true` | `git receive-pack` took it, although no ref reached the file it named. `git show` then printed the file |
 | Path as an index key | 2,048 and 2,600 bytes fit, 2,700 failed: `index row size 2768 exceeds btree version 4 maximum 2704` |

@@ -10,7 +10,8 @@ It was gathered on 2026-12-26, and the files from `improvements-check.md` down o
 |---|---|
 | `../proposal.md` | The short proposal for discussion. Start here. |
 | `../proposal-ci.md` | A separate proposal: tests before a land, with a very small runner. |
-| `design.md` | The chosen design of the native core. |
+| `../design/` | The detailed design, one file per part. It wins over every file here. |
+| `design.md` | The first design of the native core. |
 | `status.md` | Where Scion stands: not open source, public reimplementations, reactions, criticisms, name collisions. |
 | `naming.md` | Name candidates with collision checks. Recommendation: `talea`, binary `tal`. |
 | `prior-art.md` | How Mononoke, EdenFS, Piper and Jujutsu work, read from their sources. |
@@ -51,7 +52,7 @@ Direction chosen by the project owner on 2026-12-26: the native Scion-style mode
 
 ## How to read this
 
-- Most files are reports of a research or review agent, lightly cleaned. They are sources, not decisions, and they disagree with each other in places. `design.md`, `git-compat.md`, `storage.md`, `repositories.md` and `interfaces.md` record what was decided; the newer of them wins where they differ.
+- Most files are reports of a research or review agent, lightly cleaned. They are sources, not decisions, and they disagree with each other in places. `design.md`, `git-compat.md`, `storage.md`, `repositories.md` and `interfaces.md` record what was decided at first; `../design/` is the current state and wins where they differ.
 - "Confirmed" in a report means the agent opened the page or ran the test. Two claims in `status.md` were opened a second time and held: the interview details (Rust server and client, no open-source release) and the `GoogleCloudPlatform/scion` collision.
 - Nothing was built. The only code kept is the CI prototype in `ci-prototype/` and the one-tool MCP skeleton in `mcp-surface.md`, on Go 1.27.5 against `github.com/modelcontextprotocol/go-sdk` v1.9.1.
 - Paths that start with `scratch/` point at temporary files of the research session. They were not kept.

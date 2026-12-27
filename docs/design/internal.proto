@@ -9,7 +9,7 @@
 //
 // Ids are raw bytes: 16 for a row id, 32 for a changeset, tag or content id, 20
 // for a git id. Paths are bytes, because git allows paths that are not valid
-// UTF-8. Ref names are valid UTF-8 (storage.md), except in a PushCommand, which
+// UTF-8. Ref names are valid UTF-8 (format.md), except in a PushCommand, which
 // carries what the client sent.
 //
 // A refusal, such as a conflict, is a normal answer with an ErrorDetail. A gRPC
@@ -19,7 +19,7 @@ syntax = "proto3";
 
 package talea.internal.v1;
 
-option go_package = "tal/internal/internalpb;internalpb";
+option go_package = "github.com/this-is-not-engineering/talea/internal/internalpb;internalpb";
 
 // ---------------------------------------------------------------- write path
 
@@ -140,8 +140,8 @@ message MovedRef {
 // ------------------------------------------------------------------ git hooks
 
 // Served on the unix socket only. `run_id` is the secret that names one running
-// `git receive-pack` or `git upload-pack`: 64 hex digits, random. The server keeps the caller and the
-// repository of a run itself; a hook cannot choose them.
+// `git receive-pack` or `git upload-pack`: 64 hex digits, random. The server keeps
+// the caller and the repository of a run itself; a hook cannot choose them.
 service GitHookService {
   // Git's pre-receive: the new objects are in quarantine. Refusal drops them.
   rpc PreReceive(PreReceiveRequest) returns (PreReceiveResponse);
@@ -173,6 +173,7 @@ message PreReceiveResponse {
 message ProcReceiveRequest {
   string run_id = 1;
   repeated PushCommand commands = 2;
+  bool atomic = 3; // the client sent `atomic`: all refs move, or none
 }
 
 message ProcReceiveResponse {
@@ -183,6 +184,12 @@ message ProcReceiveResponse {
 message ProcResult {
   bytes ref = 1; // as pushed
   string refusal = 2; // empty means ok; else the reason after `ng <ref>`
+  // For refs/for/<branch> only, and only when the branch moved and the pushed
+  // commits kept their ids. The hook sends them to git as the options refname,
+  // old-oid and new-oid. Else all three are empty.
+  bytes moved_ref = 3; // refs/heads/<branch>
+  bytes old_git_id = 4; // 20 zero bytes: the branch was created
+  bytes new_git_id = 5;
 }
 
 message PackObjectsRequest {

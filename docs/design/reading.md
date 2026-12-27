@@ -15,7 +15,7 @@ Words: a *revision* (`rev`) names one changeset. A *page* is one answer of a lon
 | Renames are found by comparing contents. Nothing is stored. | The format has no rename field. Our rule found the same source as git in 1,893 of 1,899 cases. | Exact renames only: these were 1,417 of the 1,899. |
 | Over MCP every result is **one text block**, with no `structuredContent` and no `outputSchema`. | Some clients show the model only `structuredContent` if both are there. Text also costs fewer tokens than JSON. | Both forms. The model could lose the file text. |
 | A path that is not clean UTF-8 is written `/caf%E9.txt`. | No valid path begins with `/`, so the form cannot be confused with a name. | A second field for bytes: every tool would need it twice. |
-| The server has 15 MCP tools. | About 2,500 tokens in all, instructions included. | A tool for each of the more than 60 operations. |
+| The server has 15 MCP tools. | 2,494 tokens in all, instructions included. | A tool for each of the more than 60 operations. |
 
 ## Revisions
 
@@ -29,6 +29,8 @@ Words: a *revision* (`rev`) names one changeset. A *page* is one answer of a lon
 **For a client an id is opaque text.** It compares ids only for equality and does not test their length. The numbers of digits above are a rule of the server, and `fallback.md` would change them. The description of `/v1` says so.
 
 Upper case hex is `invalid`. There is no `HEAD~3`; `history` gives the ids. The short form exists because 64 hex digits cost about 37 tokens and 16 cost about 9, so lists over MCP print 16. **Only reads accept the short form.** A write that gets one answers `invalid` and names the full id, if exactly one readable changeset fits. Then a model that copied it from a list needs one more call, and nothing is written by a guess.
+
+**An old git id.** After a removal a commit has a new git id. A `rev` that is the old one gives `not_found`, and the text names the new id. A `rev` of 40 hex digits that is neither a present nor an old id counts for the limit `unknown_ids_per_day` (`removal.md` says why).
 
 A ref is read once at the start of a call. Every answer names the full `changeset_id` that was read, and `ref` if a name was given. After that the call works with the id only. So a branch that moves in the middle changes nothing. An agent that sends this id in its next call sees the same state again.
 
@@ -142,7 +144,7 @@ Every operation takes `repo` and needs `read`. All can answer `not_found`, `inva
 | `file_read` | `rev?`, `files[{path, start_line?, max_lines?}]`, `lfs?`, `max_bytes?` | `changeset_id`, `files[]` | | 1 | yes |
 | `dir_list` | `rev?`, `path?`, `glob?`, `limit?`, `cursor?` | `changeset_id`, `entries[]`, `cursor` | | 1 | yes |
 | `changeset_get` | `rev` | one changeset, below | | 1 | yes |
-| `draft_list` | `by?`, `limit?`, `cursor?` | `items[]`: as in `history`, plus `by`, `expires_at`; newest first | | 1 | no |
+| `draft_list` | `by?`, `limit?`, `cursor?` | `items[]`: as in `history`, plus `by`, `expires_at`; newest first. `by` comes from `origins`, because `drafts.principal_id` can be NULL | | 1 | no |
 | `search` | `rev?`, `pattern`, `literal?`, `ignore_case?`, `glob?`, `context?`, `files_only?`, `cursor?` | `changeset_id`, `files[]`, `scanned_files`, `skipped[]`, `cursor` | | 2 | yes |
 | `history` | `rev?`, `path?`, `base?`, `first_parent?`, `limit?`, `cursor?` | `changeset_id`, `items[]`, `renamed_from?`, `cursor` | `too_large` | 2 | yes |
 | `diff` | `rev`, `base?`, `merge_base?`, `glob?`, `stat?`, `context?`, `cursor?`, `max_bytes?` | `base_id`, `changeset_id`, `files_changed`, `files[]`, `cursor` | `too_large` | 2 | yes |
@@ -247,7 +249,7 @@ A path that is renamed ends its history. If the oldest item added the file and w
 
 - `origin`: `by`, `acting_for`, `via`, `at`. Only the row of **this** repository. If another fork has the changeset too, its row must not show.
 - `landed[]`: `ref`, `move_no`, `landed_id`, from `landed`, for this repository.
-- `draft`: `by`, `expires_at`, if it is one.
+- `draft`: `expires_at`, if it is one. Its account is `by` in `origin`.
 
 Over MCP the first lines are `== by ana.claude, verified` and `== author Ana Diaz, as the commit claims`. The message is cut at 8 KiB there. The files are not in it; `diff` gives them.
 
@@ -336,8 +338,8 @@ type Graph struct {
 **Load**, on the first question, in one read transaction with one snapshot:
 
 ```sql
-SELECT changeset_id, committed_at FROM changesets WHERE pool_id = ? ORDER BY generation;
-SELECT changeset_id, position, parent_id FROM changeset_parents WHERE pool_id = ?;
+SELECT changeset_id, committed_at FROM changesets WHERE pool_id = $1 ORDER BY generation;
+SELECT changeset_id, position, parent_id FROM changeset_parents WHERE pool_id = $1;
 ```
 
 **An id that is missing** was added later, perhaps by another server. Read it and its unknown ancestors in groups of 500 ids until all parents are known. Sort them by `generation` and append them. No event and no message between servers is needed.
@@ -365,7 +367,7 @@ func (g *Graph) contains(b, a int32) bool { // is a an ancestor of b, or b itsel
 	in[b-a] = true
 	for n := b; n > a; n-- {
 		if in[n-a] {
-			for _, p := range g.parents(n) {
+			for _, p := range g.parents(n) { // p1[n] if it is not -1, then more[n]
 				if p >= a {
 					in[p-a] = true
 				}
@@ -384,12 +386,12 @@ Against git, on 150 random pairs and 1,030 refs, all answers were equal. Times: 
 
 ### History of a path
 
-`changeset_files` holds the exact difference to the first parent. So a changeset without a row for the path has the same entry as its first parent. That is the whole trick.
+`changeset_files` holds the exact difference to the first parent. So a changeset without a row for the path has the same entry as its first parent.
 
 ```sql
 SELECT changeset_id, path, mode, content_id, submodule_id FROM changeset_files
-WHERE pool_id = ? AND (path = ? OR (path >= ? AND path < ?));
--- 'src/api', 'src/api/', 'src/api0': the byte after '/' is '0'
+WHERE pool_id = $1 AND (path = $2 OR (path >= $3 AND path < $4));
+-- $2 to $4: 'src/api', 'src/api/', 'src/api0': the byte after '/' is '0'
 ```
 
 1. Make sure that `rev` is in the graph; then all its ancestors are. Put the rows in a map from graph index to entry. Skip a row whose changeset is not in the graph: it cannot be an ancestor. If only rows with exactly this path came, it is a file.
@@ -426,7 +428,7 @@ On 37 files with 34,634 lines, 98.7% of the lines had the same changeset as in `
 | `changeset_parents` (primary key) | with the row | | 10 MiB; 26 MiB with the table in PostgreSQL |
 | Graph | in memory | dropped and loaded | 6 MiB |
 
-There is no derived data that lags, so no read ever answers "not ready yet". Step 6 of the plan has "indexes for blame and history"; with these results it has nothing to build.
+There is no derived data that lags, so no read ever answers "not ready yet".
 
 ## HTTP reads
 
@@ -438,12 +440,12 @@ There is no derived data that lags, so no read ever answers "not ready yet". Ste
 - A symbolic link returns its target text with `Talea-Mode: link`.
 - `HEAD` and one `Range` work, through `http.ServeContent`. A compressed content is read and thrown away up to the start of the range. So a `Range` header with a comma is removed first: hundreds of small ranges in one request would read the file hundreds of times. The caller then gets the whole file.
 
-**`GET /v1/repos/<owner>/<name>/archive/<rev>.tar`** streams a tar of all files, in path order, without a directory in front. Modes are `0644`, `0755`, links as links, and an empty directory for a submodule. Times are `committed_at`. With `lfs=true`, objects take the place of pointers. CI uses it too (`proposal-ci.md`).
+**`GET /v1/repos/<owner>/<name>/archive/<rev>.tar`** streams a tar of all files, in path order, without a directory in front. Modes are `0644`, `0755`, links as links, and an empty directory for a submodule. Times are `committed_at`. With `lfs=true`, LFS objects take the place of their pointers (`large-files.md`). `<rev>` may be the id of a draft. A runner takes the files of a job from here, always with `lfs=true` (`checks.md`).
 
 - The bytes are those of the store. `git archive` differs for files with an `eol` attribute and leaves out `export-ignore` paths. In the probe all files but three `.bat` files were equal.
 - The connection ends if the client takes no byte for 60 s. Otherwise a slow client would hold its place for ever.
-- If a content cannot be read, the server breaks the connection (`http.ErrAbortHandler`). It must not end the tar normally.
-- `ETag: "tar1-<changeset id>-<repos.removal_no>"`. The number is needed because a removal changes bytes under the same id.
+- If a content cannot be read, or a removal blocks it, the server breaks the connection (`http.ErrAbortHandler`). It must not end the tar normally: a test on half of the files means nothing.
+- `ETag: "tar1-<changeset id>-<repos.removal_no>"`. The number is needed because a removal changes bytes under the same id. With `lfs=true` there is no `ETag`, because an object that was missing can arrive later.
 - 4,882 files with 53 MiB took 0.8 s.
 
 **Caching.** One rule for all: a cache may keep the bytes and must ask again each time. The server then checks the token, the repository and an open removal, and only after that compares the `ETag` and answers 304. A public repository gets the same header. A product that wants a shared cache in front puts its own.
@@ -467,10 +469,10 @@ Results of `/v1` have no `ETag`. All of them depend only on the changeset id and
 | `changeset_combine` | `merging.md` | `rebase` 2, the others 5 | 1,608 | 390 |
 | `ref_list` | `events.md` | 2 | 344 | 76 |
 | `ref_set` | `events.md` | 4 | 635 | 150 |
-| `check_set` | `checks.md` | 5 | 478 | 112 |
-| `check_list` | `checks.md` | 5 | 419 | 95 |
+| `check_set` | `checks.md` | 5 | 532 | 125 |
+| `check_list` | `checks.md` | 5 | 404 | 93 |
 | Server instructions | here | 1 | 572 | 134 |
-| **Total** | | | **10,588** | **2,483** |
+| **Total** | | | **10,627** | **2,494** |
 
 This was counted from the `tools/list` answer of MCP Go SDK v1.9.1, for name, description and input schema. The tokenizer is OpenAI's `o200k_base`, because Claude's is not public. Expect another number, of the same size.
 
@@ -640,19 +642,19 @@ type Tag struct {
 }
 
 type CheckSet struct {
-	Repo       string `json:"repo"`
-	Changeset  string `json:"changeset"`
-	Name       string `json:"name"`
-	State      string `json:"state" jsonschema:"requested, pass or fail"`
-	Output     string `json:"output,omitempty"`
-	SourceRepo string `json:"source_repo,omitempty" jsonschema:"the fork that holds changeset"`
+	Repo        string `json:"repo"`
+	ChangesetID string `json:"changeset_id" jsonschema:"full changeset id or git id"`
+	Name        string `json:"name"`
+	State       string `json:"state" jsonschema:"requested, pass or fail"`
+	Output      string `json:"output,omitempty"`
+	SourceRepo  string `json:"source_repo,omitempty" jsonschema:"the fork that holds the changeset"`
 }
 
 type CheckList struct {
-	Repo      string `json:"repo"`
-	Changeset string `json:"changeset"`
-	Branch    string `json:"branch,omitempty" jsonschema:"also say what this branch still needs"`
-	WaitS     int    `json:"wait_s,omitempty" jsonschema:"seconds, up to 25"`
+	Repo  string `json:"repo"`
+	Rev   string `json:"rev"`
+	Ref   string `json:"ref,omitempty" jsonschema:"also say what this branch still needs"`
+	WaitS int    `json:"wait_s,omitempty" jsonschema:"seconds, up to 25"`
 }
 ```
 
@@ -660,7 +662,7 @@ type CheckList struct {
 
 ### Registration and errors
 
-One table entry has the input struct, the handler, and a function `Text(out) string`. MCP gets `CallToolResult{Content: [text]}` and the output type `any`, so the SDK adds neither JSON nor a schema. `/v1` gets the output struct. Unknown fields are refused on both. From step 6, `land` and `changeset_combine` also set `_meta["talea/mapping"]` for the checkout client (`checkout.md`). It is not shown to the model.
+One table entry has the input struct, the handler, and a function `Text(out) string`. MCP gets `CallToolResult{Content: [text]}` and the output type `any`, so the SDK adds neither JSON nor a schema. `/v1` gets the output struct. Unknown fields are refused on both. In front of `/v1` and `/mcp` stands one middleware that checks the raw body with `jsontext.Value.IsValid`, because Go's decoder and the SDK would turn a bad byte into U+FFFD and report no error (`writing.md`). From step 6, `land` and `changeset_combine` also set `_meta["talea/mapping"]` for the checkout client (`checkout.md`). It is not shown to the model.
 
 **The error object** is the same for every operation of `/v1`:
 
@@ -741,17 +743,8 @@ They run on SQLite and PostgreSQL. The *big* repository is a public one with at 
 10. **A line of a file that says `== end of results`** comes out with its line number in front.
 11. **HTTP.** `raw` with `%2F` in the branch name; 206 for a range; 200 for two ranges; 304 with the right token and 404 without; an HTML file has the type `text/plain`; a broken content breaks the tar. Each error code has its status and the error object.
 12. **Plans.** On an empty and on a full database, `EXPLAIN` shows `changeset_files_by_path` for the path query. In one probe SQLite chose the primary key and read the whole pool, 70 ms in place of 0.5 ms, because the table was `WITHOUT ROWID` and had no statistics.
-13. **Tool list.** A test counts the bytes of `tools/list`, 10,983 now, and fails above 12,000. The name of every field and the text of every tool are compared with a saved copy.
+13. **Tool list.** A test counts the bytes of `tools/list`, 11,022 now, and fails above 12,000. The name of every field and the text of every tool are compared with a saved copy.
 14. **An agent with no clone** finds where an error text is written in the big repository, reads the code around it, and says which changeset added it. At most 6 calls.
-
-## Needs from other parts
-
-- **checks:** `check_set` and `check_list` have the inputs above. If `checks.md` changes one, count again.
-- **quality:** one saved request and answer for each operation, on `/v1` and over MCP.
-
-## Conflicts
-
-`proposal.md` plans "indexes for blame and history" in step 6. They are not needed: both work without one, in step 2.
 
 ## Checked and not checked
 

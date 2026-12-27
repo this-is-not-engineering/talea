@@ -56,7 +56,7 @@ The second way pays once: 128 MB for git and 55 MB for consul. A second director
 
 ### What this means
 
-**Git is enough** for a person who keeps a clone for weeks: use `--filter=blob:none`, with `--sparse` or Scalar if there are many files. It is also enough for many directories on one machine (`git worktree add`), for drafts (`git fetch origin refs/changes/…` from step 5, see `merging.md`), and for CI, which uses the tar stream of `proposal-ci.md`.
+**Git is enough** for a person who keeps a clone for weeks: use `--filter=blob:none`, with `--sparse` or Scalar if there are many files. It is also enough for many directories on one machine (`git worktree add`), for drafts (`git fetch origin refs/changes/…` from step 5, see `merging.md`), and for CI, which uses the archive route (`checks.md`).
 
 **The client is better** in these cases only:
 
@@ -144,7 +144,7 @@ CREATE TABLE pending (                    -- what the present move still writes
 ) STRICT, WITHOUT ROWID;
 ```
 
-A file is **clean** if `disk_id` equals `lfs_oid`, or `content_id` when there is no `lfs_oid`, and the executable bit agrees with `mode`. "Store form" means after `toStored` of `large-files.md`; it matters only when `conv` is not 0. With 100,000 files the database had 19.5 MB `[P]`.
+A file is **clean** if `disk_id` equals `lfs_oid`, or `content_id` when there is no `lfs_oid`, and the executable bit agrees with `mode`. "Store form" means after `ToStored` of `large-files.md`, which is in `internal/format`; it matters only when `conv` is not 0. The client gives it `text` = `set` for 1 and `text` = `auto` for 2, and for 2 also the base content, from the cache. With 100,000 files the database had 19.5 MB `[P]`.
 
 ### Go types
 
@@ -219,7 +219,7 @@ Errors of the client use the fixed codes: `conflict`; `denied`; `invalid` for a 
 
 1. `dir` may stand up to 100 times. The answer has all files below each `dir`, and the files directly in the root and in each parent of a `dir`. These are the rules of git's cone mode. Without `dir` it has all files. A `dir` that does not exist is `not_found`.
 2. With a `base` that the caller can read, `delta` is true and the answer has only the differences, with `m: 0` for a deleted path. If a `.gitattributes` differs, files whose `v` changed are in it too. If `base` is unreadable or gone, `delta` is false and the answer is complete. This is not an error.
-3. `v` is `conv` of the table, from `git check-attr` on the server, because the client may have no git. `git_commit` is the commit object in base64.
+3. `v` is `conv` of the table. The server computes it with `Attributes` of `large-files.md` for `text`, `crlf`, `eol` and `filter`, because the client may have no git. 6,000 paths took 35 ms `[P]`. No process runs if the revision has no `.gitattributes`. `git_commit` is the commit object in base64.
 4. A stream without the last line, or with a wrong `count`, is broken. The client uses nothing of it and asks again.
 
 A complete list of 4,882 files had 0.33 MB with zstd `[P]`.
@@ -308,7 +308,7 @@ Rule 3 is git's rule for files changed in the same tick, without a fixed number 
 | row outside of the new directories, D clean / not clean | delete / blocked, kind `outside` |
 
    A parent of N that is now a file or a link on the disk is `untracked` too. If anything is blocked, stop with `conflict` and the paths. Nothing was written.
-6. **Both changed.** Check these files for secrets as in a commit. Upload them and call `changeset_create(parent_id=base, changes=<only these>)`, then `changeset_combine(how=rebase, source=<that draft>, since=base, onto=<target>)`. On success read these paths at `head`: that text and mode go to the disk, and the row gets N. The file stays "changed", with only the user's edit in it. On a conflict stop: nothing was written, and the answer has the hunks and the way out below. The helper draft expires like every draft. Without the right `write` the answer is `denied`: "Commit needs write. Copy your changes away, or restore the files."
+6. **Both changed.** Check these files for secrets as in a commit. Upload them and call `changeset_create(parent_id=base, changes=<only these>, message, time)`, then `changeset_combine(how=rebase, source=<that draft>, since=base, onto=<target>)`. On success read these paths at `head`: that text and mode go to the disk, and the row gets N. The file stays "changed", with only the user's edit in it. On a conflict stop: nothing was written, and the answer has the hunks and the way out below. The helper draft expires like every draft. Without the right `write` the answer is `denied`: "Commit needs write. Copy your changes away, or restore the files."
 7. Fetch all contents. Write merged texts into `.git/objects`. On Linux call `syncfs` for the working copy; elsewhere `fsync` these files. Then one transaction: rows of `pending`, `moving_to`, `moving_rev`, `dirs`. The cache needs no `fsync`: what is lost or damaged there is fetched again.
 8. **Apply** `pending`, deletions first, links last. For each path open the directory and read what is there now:
    - It is the wanted state: nothing to do.
@@ -349,7 +349,7 @@ If step 9 fails, the commit still succeeded. The answer has `changeset_id` and `
 3. An agent sends `resolve` with text for each hunk. A person runs `tal changeset combine --how rebase --source D --onto main --edit`. It opens `$EDITOR` with each hunk: the lines before, the branch side, the own side, the lines after. The saved text goes out as `hunks[]`. A hunk that is marked `cut` cannot be edited there; the command names the file and stops.
 4. `tal checkout <head>`. The files are clean, so they are written.
 
-The person must **not** send the own whole file as the resolution. It lacks the other changes that `main` made in this file, and the result would take them back without a word. Only hunks are safe.
+The person must **not** send the own whole file as the resolution. It lacks the other changes that `main` made in this file, and the result would undo them without a warning. Only hunks are safe.
 
 ### Land
 
@@ -359,7 +359,7 @@ The person must **not** send the own whole file as the resolution. It lacks the 
 
 It is output. `tal` never reads it to find out what the user wants, except to see if somebody moved `HEAD`. `tal` never runs git here. The probe needed 200 lines for all of it, with the writer for index version 2.
 
-1. The commit object is `git_commit`, and its SHA-1 must be `git_id`. Tree objects are computed from the rows. In a complete checkout the root is normally `git_tree_id`. It is not if an old import has an unusual tree (`storage.md`).
+1. The commit object is `git_commit`, and its SHA-1 must be `git_id`. Tree objects are computed from the rows. In a complete checkout the root is normally `git_tree_id`. It is not if an old import has an unusual tree (`format.md`, "When `GitTree` is set").
 2. If the two ids differ, always so with chosen directories, `refs/replace/<git_tree_id>` points to the computed root tree. Git then sees no deleted files, and needs neither the network nor a token.
 3. `shallow` names the commit, so git does not ask for parents. `config` has the URL without a secret, `gc.auto=0`, `maintenance.auto=false` and `core.hooksPath=.git/hooks`. It is written once, at the first checkout. The last setting is needed: with a `core.hooksPath` in the user's global file, `git commit` worked without our hook `[P]`.
 4. The hook `reference-transaction` ends with 1 in the state `prepared`:
@@ -495,18 +495,6 @@ The repository cannot change this list, because its files come from others. A pe
 12. **`tal mcp`.** A server with an unknown new tool: it is listed and works. A redirect: the other host gets no request. `dir` = `../x`, an absolute path outside, and a link to outside: refused. After a `land`, the working copy stands on the landed id.
 13. **Line ends and LFS.** On Windows and Linux: `eol=crlf`, `text`, `text=auto` and an LFS file. A commit without an edit says "nothing".
 14. **The gate.** One script runs the table of this file against any repository. It is written first, before the client.
-
-## Needs from other parts
-
-| Part | What |
-|---|---|
-| reading | The functions of `dir_list`, `diff`, `archive` and `ancestry`, for `tree_list` and `file_batch`; `resolve` as the only door. |
-| large files | `check-attr` for all files of a list: `text`, `eol`, `filter`. 6,000 paths took 35 ms there. No process if the revision has no `.gitattributes`. `toStored` in a package that the client can import. |
-| access | `tal mcp` takes `TAL_SERVER` and `TAL_TOKEN`, and never the keychain. |
-
-## Conflicts
-
-`README.md` here, the README of the project and `proposal.md` say that `tal checkout` is for repositories too large to clone. With `--depth 1 --filter=blob:none --sparse` git handles 100,000 files in 0.8 s `[P]`. The sentence should say "later, if measurements ask for it".
 
 ## Checked and not checked
 

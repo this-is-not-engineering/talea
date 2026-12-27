@@ -422,7 +422,7 @@ CREATE TABLE grants (
 ) /*sqlite WITHOUT ROWID, STRICT */;
 CREATE INDEX grants_by_scope ON grants (scope);
 
--- [access.md, step 2] merging.md explains on_result
+-- [access.md, step 1] repo_create writes one row; moves read it from step 2 on; merging.md explains on_result
 CREATE TABLE ref_rules (                 -- a row makes every matching ref protected
   repo_id      BYTEA  NOT NULL REFERENCES repos (repo_id),
   pattern      TEXT   NOT NULL,          -- 'refs/heads/main', 'refs/heads/release/*'
@@ -473,7 +473,7 @@ CREATE INDEX access_changes_by_time ON access_changes (created_at);
 CREATE INDEX access_changes_by_repo ON access_changes (repo_id, created_at);
 
 -- ======================================================================
--- Events and other forges: events.md
+-- Events, other forges and imports: events.md, import.md
 
 -- [events.md, step 2] what happened, for programs
 CREATE TABLE events (
@@ -505,6 +505,20 @@ CREATE TABLE follows (
   last_try_at  BIGINT NOT NULL,
   last_ok_at   BIGINT,                   -- NULL: the first run is not done
   created_at   BIGINT NOT NULL
+) /*sqlite STRICT */;
+
+-- [import.md, step 3] the last import of a repository; a follow writes its last report here too
+CREATE TABLE imports (
+  repo_id      BYTEA  NOT NULL PRIMARY KEY REFERENCES repos (repo_id),
+  url          TEXT   NOT NULL,          -- https only, no user or password inside; '' for an uploaded bundle
+  credential   BYTEA,                    -- encrypted {"user","password"}; NULL: none, or the import has ended
+  principal_id BYTEA  NOT NULL,          -- who started it; the author of the moves it makes
+  token_id     BYTEA,
+  state        TEXT   NOT NULL,          -- 'waiting', 'running', 'done', 'failed', 'stopped'
+  progress     TEXT,                     -- JSON {"phase","done","total"}; NULL when it has ended
+  report       TEXT,                     -- JSON, NULL until it has ended
+  started_at   BIGINT NOT NULL,
+  finished_at  BIGINT                    -- NULL: it waits or runs
 ) /*sqlite STRICT */;
 
 -- ======================================================================
@@ -742,7 +756,7 @@ CREATE TABLE copies (                    -- read copies: git copies outside the 
   PRIMARY KEY (repo_id, server_id)
 ) /*sqlite STRICT */;
 
--- [servers.md, step 1]
+-- [servers.md, step 5]
 CREATE TABLE snapshots (                 -- sets of immutable files of a git directory
   snapshot_id BYTEA  NOT NULL PRIMARY KEY CHECK (length(snapshot_id) = 16),
   repo_id     BYTEA  NOT NULL,           -- for a base: the repository whose home built it

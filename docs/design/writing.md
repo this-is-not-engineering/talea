@@ -17,7 +17,11 @@ This part describes how content enters the store without git: one operation, `ch
 
 ## `changeset_create`
 
-`POST /v1/changeset_create`, MCP tool `changeset_create`, `tal changeset create`. Right: `write`. Built in step 1; `replaces` in step 5.
+`POST /v1/changeset_create`, MCP tool `changeset_create`, `tal changeset create`.
+
+| Operation | Input | Output | Right | Errors | Step | MCP |
+|---|---|---|---|---|---|---|
+| `changeset_create` | see "Input" | see "Output" | `write` | `not_found`, `denied`, `conflict`, `invalid`, `too_large`, `rate_limited`, `unavailable` | 1; `replaces` 5 | yes |
 
 ### Input
 
@@ -67,8 +71,21 @@ A change that would store what is already there is dropped. If nothing remains, 
 
 ```go
 // ApplyEdits finds every old text in b, the parent's file, never in the result of another edit.
+// It leaves Path of a fault empty. The caller fills it in.
 func ApplyEdits(b []byte, edits []Edit) (out []byte, faults []Fault)
+
+// Fault is one entry of details.paths. "Errors" has the reasons.
+type Fault struct {
+	Path   string `json:"path"` // as the caller sent it
+	Reason string `json:"reason"`
+	Edit   int    `json:"edit,omitempty"`  // number of the edit, from 1
+	Lines  []int  `json:"lines,omitempty"` // for old_not_unique
+	Other  string `json:"other,omitempty"` // for case_clash
+	Text   string `json:"text,omitempty"`  // for git_check
+}
 ```
+
+`Edit` is under "The MCP tool". All these types are in `internal/merge`.
 
 1. The file has at most 1 MiB, no NUL in its first 8,000 bytes, and is not a link, a submodule or an LFS file.
 2. `old` is not empty and stands exactly once in `b`. Places that overlap count: `aa` stands twice in `aaa`. If it stands more often, the answer names the lines of the first five places, so the agent can send more text around it.
@@ -143,7 +160,7 @@ The id depends on parent, paths, contents, modes, message, account and time. So:
 - **More than one parent** is not possible here. A merge comes from `changeset_combine`.
 - **`replaces`** makes the new changeset the next version of the same change. If that change has landed, the answer is `conflict`, reason `landed`, with `landed_id`: start from the branch. If two callers replace one draft at the same time, both succeed and get two version numbers.
 
-A repository in mode `following` accepts drafts. One in mode `archived` answers `denied`. While a removal runs, creates go on, and a commit may get a new git id afterwards ([removal.md](removal.md)).
+A repository in mode `following` accepts drafts. One in mode `archived` answers `denied`. While a removal runs, creates go on, and a commit may get a new git id afterwards. Only in its short phase `hold` a create on a parent that waits for its new git id answers `unavailable` ([removal.md](removal.md)).
 
 ### Errors
 
@@ -162,7 +179,7 @@ The error object is that of every operation ([reading.md](reading.md)). These ar
 | `invalid` | One or more paths | `paths` |
 | `too_large` | A limit below | `limit`, `max`, `value`, `path?` |
 | `rate_limited` | A limit of the account | `limit`, `max` |
-| `unavailable` | Database, disk, object store or `git` failed. Repeat the call. | |
+| `unavailable` | Database, disk, object store or `git` failed, the parent is in the phase `hold` of a removal, or a file is blocked by one. Repeat the call later. | |
 
 `details.paths` holds up to 50 entries `{path, reason, edit?, lines?, other?, text?}` and `more` with the number of the rest. `edit` is the number of the edit, from 1. The reasons:
 
@@ -171,7 +188,7 @@ The error object is that of every operation ([reading.md](reading.md)). These ar
 | The change | `path`, `path_twice`, `one_form`, `mode`, `link_target`, `submodule_id` |
 | The tree | `no_such_path`, `no_such_file`, `is_directory`, `file_in_the_way`, `directory_in_the_way`, `case_clash` (`other` is the second name) |
 | Edits | `old_empty`, `old_not_found`, `old_not_unique` (`lines`), `edits_overlap`, `replacement_character`, `binary` |
-| Content | `base_needed`, `base_changed`, `base_not_utf8`, `not_uploaded`, `no_source`, `lfs_path`, `lfs_object_missing`, `git_check` (`text` is git's line) |
+| Content | `base_needed`, `base_changed`, `base_not_utf8`, `not_uploaded`, `no_source`, `lfs_path`, `lfs_object_missing`, `attributes_slow` (a pattern in `.gitattributes`; `path` is the first one that git did not answer), `git_check` (`text` is git's line) |
 
 If the base is wrong **and** something else is wrong, the code is `invalid`, and `paths` has both. `conflict` thus always means: read again and repeat.
 
@@ -186,6 +203,7 @@ A short id is refused in a write, because it may fit another changeset tomorrow.
 | File for `edits` | 1 MiB |
 | Ordinary content | 100 MiB. Above that only as an LFS file, up to 5 GiB (step 5). |
 | Message | 64 KiB |
+| `.gitattributes` files above the changed paths | 1 MiB in all |
 | Work for one call | 50 seconds, then `too_large` with `limit: "time"`: send fewer files |
 
 Inline text counts for `upload_bytes_per_day` like an upload, at least 4 KiB for each new content. More than 2,000 files: a stack of drafts, or a push.
@@ -197,11 +215,11 @@ Inline text counts for `upload_bytes_per_day` like an upload, at least 4 KiB for
 | 1 | Find account and token. Count the call. | `access` |
 | 2 | Read the body up to 4 MiB. Check it with `jsontext.Value.IsValid`. Decode, and refuse unknown fields. | `api` |
 | 3 | Resolve the repository. Check `write` and the mode. Check message and time. | `access`, `format` |
-| 4 | Check that `parent_id`, `replaces` and each `from.rev` are readable here. Load the tree nodes on the changed paths. | `store` |
+| 4 | Check that `parent_id`, `replaces` and each `from.rev` are readable here. Load the tree nodes on the changed paths; the lookup stops at an entry that is no directory. | `store` |
 | 5 | Check each change by itself: path, form, mode, token paths. | `format`, `access`, `merge` |
 | 6 | Get the bytes: apply edits, take `text`, find the upload row, or copy the entry of `from`. | `merge` |
 | 7 | Compute the names in the new tree. Refuse a file under a file, and names that differ only in case. | `store`, `access` |
-| 8 | Read `text`, `eol` and `filter` with `git check-attr`, killed after 5 seconds. Convert line ends and LFS files. Check pointers. | `gitcopy`, `merge` |
+| 8 | Read `text`, `crlf`, `eol` and `filter` with `gitcopy.Attributes`, killed after 5 seconds (`attributes_slow`). Convert line ends with `format.ToStored`, and LFS files. Check pointers ([large-files.md](large-files.md)). | `gitcopy`, `format`, `merge` |
 | 9 | Compute content ids. Do the base check. Drop changes without effect. | `merge` |
 | 10 | If a changed file is named `.gitmodules` or `.gitattributes`, in any directory, let `git index-pack --strict` judge it. | `gitcopy` |
 | 11 | `RefuseRemoved` for contents, names and message. | `store` |
@@ -209,7 +227,7 @@ Inline text counts for `upload_bytes_per_day` like an upload, at least 4 KiB for
 | 13 | One transaction: contents, trees, changeset, `origins`, draft, and from step 5 the version of the change. Under the pool lock, repeat step 11 if a removal started meanwhile. | `store` |
 | 14 | Answer. Then delete own files that another caller had stored first. | `api`, `store` |
 
-[storage.md](storage.md) has the transaction, its locks and its repeats. The function is `merge.Create` in `internal/merge/create.go`. `changeset_combine` takes some of the same forms and uses the same code. All faults of steps 5 to 9 are collected. Any fault ends the call before step 12, so a refused call writes nothing.
+[storage.md](storage.md) has the transaction, its locks and its repeats. The function is `merge.Create` in `internal/merge/create.go`. `changeset_combine` takes some of the same forms and uses the same code. All faults of steps 5 to 10 are collected. Any fault ends the call before step 12, so a refused call writes nothing.
 
 **Why step 2 checks the bytes.** Go's `encoding/json`, and the MCP SDK, replace a wrong byte or half a surrogate pair with U+FFFD and report no error. A file would be damaged silently. Of two equal field names only the second arrived `[P]`. `IsValid` from `encoding/json/jsontext` refuses all this, and took 64 ms for 3.8 MB `[P]`. It runs as HTTP middleware in front of `/v1` and `/mcp`.
 
@@ -230,7 +248,7 @@ Expect: 100-continue
 ```
 
 - **`Content-Length` is required.** A chunked body is `invalid`, reason `content_length`. The server must know the size before it accepts bytes. `Content-Type` is ignored. `Content-Encoding` is refused, because the id is that of the bytes sent.
-- **Checks before the body.** Right, mode, size, `upload_bytes_per_day`, and 5% free disk. With `Expect: 100-continue` a refused client sends nothing: `curl -T` with a file of 2 MiB and no token got 403 and sent 0 bytes `[P]`. curl adds the header by itself for large files.
+- **Checks before the body.** Right, mode, size, `upload_bytes_per_day`, and 5% free disk. With `Expect: 100-continue` a refused client sends nothing: `curl -T` with a file of 2 MiB was refused and sent 0 bytes `[P]`. A missing or bad token is 401, a missing right 403. curl adds the header by itself for large files.
 - **Size:** 100 MiB in step 1, and 5 GiB from step 5 for LFS files.
 - **Silence** of 60 seconds ends the connection. There is no limit for the whole upload.
 - **The answer is always the same,** whether the server had the bytes or not. So nobody can ask what other forks contain. Send the file even if you think the server has it.
@@ -238,7 +256,7 @@ Expect: 100-continue
 - **No resume.** A cut upload leaves no row `[P]`; the client sends it again from the start. The upload can repeat without harm.
 - A `PUT` does not count for `calls_per_minute`, but `calls_at_once` applies.
 
-Errors: `invalid` (`content_length`, `content_encoding`), `denied`, `not_found`, `too_large`, `rate_limited`, `unavailable`. The disk check answers `unavailable`.
+Errors: `invalid` (`content_length`, `content_encoding`), `denied`, `not_found`, `too_large`, `rate_limited`, `unavailable`. The disk check answers `unavailable`. An archived repository and removed content answer `denied` with the same `details` as in a create.
 
 ## The MCP tool
 
@@ -267,7 +285,39 @@ This is the final text. It has 1,871 bytes and 438 tokens (`o200k_base`), counte
  "required":["repo","parent_id","message","changes"],"additionalProperties":false}
 ```
 
-The SDK makes this schema from the Go structs, and the same schema checks `/v1`. Where the schema allows `null` in an optional field, it means "not sent". A call without `parent_id` is refused with a text that names the field `[P]`, so an agent cannot start a new root by accident. `edits` with `parent_id: null` are refused with "there is no parent, so there is no file to edit".
+The SDK makes this schema from the first of these structs, and the same schema checks `/v1`. The order of the fields is the order in the schema.
+
+```go
+type ChangesetCreate struct {
+	Repo     string   `json:"repo"`
+	ParentID *string  `json:"parent_id" jsonschema:"changeset at which you read the files; null for the first one of a repository"`
+	Message  string   `json:"message"`
+	Changes  []Change `json:"changes" jsonschema:"one for each path, with one of edits, text, content_id, from, submodule_id, delete"`
+	Replaces string   `json:"replaces,omitempty" jsonschema:"draft that this is a new version of"` // from step 5
+	Time     *int64   `json:"time,omitempty" jsonschema:"whole seconds since 1970, default now; the same call with the same time gives the same changeset"`
+}
+type Change struct {
+	Path          string  `json:"path"`
+	Edits         []Edit  `json:"edits,omitempty" jsonschema:"each old text must stand exactly once in the parent's file"`
+	Text          *string `json:"text,omitempty" jsonschema:"whole file, or target of a link"`
+	ContentID     string  `json:"content_id,omitempty" jsonschema:"uploaded bytes"`
+	From          *From   `json:"from,omitempty" jsonschema:"copy this entry; with delete of the old path, a move"`
+	SubmoduleID   string  `json:"submodule_id,omitempty"`
+	Delete        bool    `json:"delete,omitempty"`
+	BaseContentID string  `json:"base_content_id,omitempty" jsonschema:"content_id you read here; needed to replace a file without edits"`
+	Mode          string  `json:"mode,omitempty" jsonschema:"file, exec or link; default as in the parent"`
+}
+type Edit struct {
+	Old string `json:"old"`
+	New string `json:"new"`
+}
+type From struct {
+	Rev  string `json:"rev"`
+	Path string `json:"path"`
+}
+```
+
+Where the schema allows `null` in an optional field, it means "not sent". A call without `parent_id` is refused with a text that names the field `[P]`, so an agent cannot start a new root by accident. `edits` with `parent_id: null` are refused with "there is no parent, so there is no file to edit".
 
 ## On the command line
 
@@ -287,7 +337,7 @@ This command is for scripts without a clone. A person with a clone uses git.
 
 1. The agent reads. The answer names the state.
 
-```json
+```text
 file_read {"repo":"acme/shop","files":[{"path":"client/http.go"},{"path":"client/retry.go"}]}
 → {"changeset_id":"3f2a…","ref":"refs/heads/main","files":[
     {"path":"client/http.go","content_id":"9b1c…","text":"package client\n…\n\treturn c.do(req)\n…"},
@@ -296,7 +346,7 @@ file_read {"repo":"acme/shop","files":[{"path":"client/http.go"},{"path":"client
 
 2. It edits one file and writes the other one new.
 
-```json
+```text
 changeset_create {"repo":"acme/shop","parent_id":"3f2a…","message":"Retry requests\n\nThree tries, then give up.",
  "changes":[
   {"path":"client/http.go","edits":[{"old":"\treturn c.do(req)\n","new":"\treturn retry(3, func() error { return c.do(req) })\n"}]},
@@ -307,13 +357,13 @@ changeset_create {"repo":"acme/shop","parent_id":"3f2a…","message":"Retry requ
 
 3. It has read the file, so it adds `"base_content_id":"52d0…"` and sends the call again.
 
-```json
+```text
 → {"changeset_id":"77be…","git_id":"90ce…","time":1798329600,"existed":false,"expires_at":1799539200000000}
 ```
 
 4. It lands. Meanwhile somebody else landed another change, so `land` rebases and reports a new id.
 
-```json
+```text
 land {"repo":"acme/shop","ref":"refs/heads/main","source":"77be…"}
 → {"ref":"refs/heads/main","old":"b810…","new":"c4f1…","move_no":128,
     "mapping":[{"from":"77be…","to":"c4f1…"}],"merged_files":[],"already":false}
@@ -331,7 +381,7 @@ If the other person had changed the same lines, step 4 would answer `conflict` a
 | Two callers make the first changeset of one repository | Two roots. One creates the branch. The other lands on it, with a conflict for each path that both have. |
 | The parent draft expires during the call | `not_found`. Create the parent again first. |
 | An upload expires before the create | `invalid`, `not_uploaded`. Send the bytes again. |
-| `git` is missing, or `check-attr` takes more than 5 seconds | `unavailable` for the first, `invalid` for the second. Never unconverted text. |
+| `git` is missing, or `check-attr` takes more than 5 seconds | `unavailable` for the first, `invalid` with `attributes_slow` for the second. Never unconverted text. |
 | Too many transaction conflicts, or the database is away | `unavailable`, after 5 tries |
 
 ## Security
@@ -359,23 +409,11 @@ If the other person had changed the same lines, step 4 would answer `conflict` a
 2. **Edits.** The table of rules above, and 1 million random files with LF, CRLF and mixed ends and wrong bytes: outside of the edit no byte changes.
 3. **Git agrees.** The same change through `git add`, `git commit -S` with the same key, name and time gives the same commit id. Files, modes, links, moves, `.gitattributes`. Then `git clone`, `git fsck --strict`, and `git status` is clean.
 4. **No lost work.** Two callers read one state, change one file, create and land, 1,000 rounds. After each round both texts are on the branch, in a draft, or in a reported conflict. A `text` with an old base is always refused.
-5. **All faults at once.** One call with one fault of each reason gives all of them, and writes no row and no file.
+5. **All faults at once.** One call with one fault of each reason except `attributes_slow` gives all of them, and writes no row and no file.
 6. **Forks.** Id of a changeset, content id and `from.rev` of a private fork: `not_found` or `not_uploaded`, with the same text as for a random id.
 7. **JSON.** Latin-1 bytes, half a surrogate, a field twice, an unknown field, nesting of 20,000: refused on `/v1` and `/mcp`.
 8. **Uploads.** Chunked, too large, bad token (the client sends no body), cut in the middle, silent for 60 seconds, a full disk, another account, after 24 hours.
 9. **An agent** with only the MCP tools changes three files in a CRLF repository, one of them after a wrong first `old`, and lands.
-
-## Needs from other parts
-
-| Part | Need |
-|---|---|
-| storage | The answer of the `PUT` has `expires_at` and is described here. |
-| large files | Its table of forms points here for the base rules. The strict check runs for `.gitmodules` and `.gitattributes` in every directory. |
-| reading | The error object with `code`, `message`, `retry`, `retry_after_ms`, `details`. `mode` has the values `file`, `exec`, `link`, `submodule`. The tool table: `changeset_create` 1,871 bytes and 438 tokens. |
-| access | Inline text counts for `upload_bytes_per_day`. A repeated create does not count for `open_drafts`. |
-| removal | `RefuseRemoved` answers `denied` with `reason: "removed"`. |
-| quality | `internal/merge` begins in step 1 with `Create` and `ApplyEdits`. `internal/gitcopy` has `check-attr` and the strict check in step 1. |
-| checkout | `wc_commit` sends `parent_id`, `changes` and `time`. It uploads with the single `PUT`. |
 
 ## Checked and not checked
 
@@ -386,9 +424,11 @@ If the other person had changed the same lines, step 4 would answer `conflict` a
 - **Two callers.** 50 rounds on each database, the first one in an empty repository. One branch move won, the loser's draft stayed readable, and its repeat on the new tip with the old base was refused. The storage function moved the branch, not `land`.
 - **Git agrees.** Two commits with a CRLF file under `eol=crlf`, an executable, a link, an edit and a new file: `git commit -S` with the same key and time gave the same commit ids, signature included. For this the lines of the signature had 70 characters, as `ssh-keygen` writes them. Another width is valid too and gives other ids.
 - **JSON.** What `encoding/json`, `encoding/json/v2`, `jsontext` and the SDK do with bad bytes, half surrogates, double and unknown fields, and a missing `parent_id`.
+- **The Go structs** above give the schema above with `jsonschema-go` v0.4.3: the same content, and the fields in the same order.
+- **A slow pattern.** With a pipe, `git check-attr` had answered the two paths before the slow one, and nothing after it.
 - **Uploads.** `curl -T` with `Expect`, chunked, empty, twice, and a connection that was cut after 4 of 1,000 bytes.
 
-The lookup of a path must stop at an entry that is no directory. The storage probe did not: for `a.go/x` it took the content id of `a.go` for the id of a tree node.
+The rule in step 4 comes from a fault in the storage probe: for `a.go/x` it took the content id of `a.go` for the id of a tree node.
 
 No web page was read for this part.
 

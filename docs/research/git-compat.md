@@ -1,5 +1,7 @@
 # Git compatibility layer
 
+[`docs/design/`](../design/README.md) wins where it differs from this file.
+
 The shape chosen on 2026-12-26 for the git face of the native store. Three independent designs were written (`git-compat/design-*.md`) and two reviewers tried to break them (`git-compat/review.md`). Both reviewers chose the same shape. Nothing here is built. Small probes ran with git 2.43 and Go 1.27; the reviewers' fixes are text; only the path-rule fix was tried, in an emulation.
 
 Where this document and `design.md` differ, this one is newer and wins.

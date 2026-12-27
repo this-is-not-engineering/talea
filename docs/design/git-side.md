@@ -1,6 +1,6 @@
 # The git interface
 
-This part says how stock git clones, fetches and pushes over HTTPS and SSH: the routes and commands, which ids a client may read, and a push from its first byte to its answer. The main decision: **git's own programs speak the protocol, and the server decides before them and after them.** It checks every wanted id before `git upload-pack` sees it, and it moves every branch itself, in one database transaction, while `git receive-pack` waits.
+This part says how stock git clones, fetches and pushes over HTTPS and SSH: the routes and commands, which ids a client may read, and a push from its first byte to its answer. The main decision: **git's own programs speak the protocol, and the server decides before them and after them.** It checks every id in a fetch before `git upload-pack` sees it, and it moves every branch itself, in one database transaction, while `git receive-pack` waits.
 
 People need only git: no `tal`, no client hook, no client setting.
 
@@ -9,7 +9,7 @@ People need only git: no `tal`, no client hook, no client setting.
 | Decision | Why | Refused |
 |---|---|---|
 | One way for both doors: a list of refs, then one process for each request. SSH works like HTTPS. | The server sees each request before git does. One process for a whole SSH session fixes its options before the client says what it wants `[P]`. | A second set of rules for SSH. |
-| Wanted ids are checked with SQL, for commits, tags, directories and files. | Forks share objects, so git itself would give out a private file of another fork. The check is exact and takes less than 20 microseconds for each id `[P]`. | Refuse directories and files: partial clone would not work. A walk with git for each request. |
+| The ids that a client wants, or says it has, are checked with SQL: commits, tags, directories and files. | Forks share objects, so git itself would give out a private file of another fork. The check is exact and takes less than 20 microseconds for each id `[P]`. | Refuse directories and files: partial clone would not work. A walk with git for each request. |
 | A name is refused at `proc-receive`, one by one. Matters of content are refused at `pre-receive`, for the whole push. | A person who pushes ten branches learns which one is wrong, and the others go through. | Everything in `pre-receive`: one refusal stops all. |
 | `git push --atomic` works. | All moves of a push fit in one transaction. Release tools use it to push a branch and its tag together. | Refuse it: with git alone it needs locks that the store already has. |
 | A refusal after the list of refs is a normal git answer with status 200. | With an HTTP error git hides the text and prints "Everything up-to-date" `[P]`. | 503 and 429 on the second request. |
@@ -19,8 +19,8 @@ People need only git: no `tal`, no client hook, no client setting.
 
 | Name | Input | Output | Right | Step |
 |---|---|---|---|---|
-| `GET /<owner>/<name>.git/info/refs?service=git-upload-pack` | header `Git-Protocol` | abilities of the server, or the list of refs | `read` | 4 |
-| `POST /<owner>/<name>.git/git-upload-pack` | one request, plain or gzip | the pack | `read` | 4 |
+| `GET /<owner>/<name>.git/info/refs?service=git-upload-pack` | header `Git-Protocol` | abilities of the server, or the list of refs | `read` | 2 |
+| `POST /<owner>/<name>.git/git-upload-pack` | one request, plain or gzip | the pack | `read` | 2 |
 | `GET /<owner>/<name>.git/info/refs?service=git-receive-pack` | | the list of refs | `write` or `land` | 4 |
 | `POST /<owner>/<name>.git/git-receive-pack` | commands and a pack | a report for each ref | see "Push" | 4 |
 | SSH `git-upload-pack '<path>'` | variable `GIT_PROTOCOL` | as above | `read` | 4 |
@@ -46,8 +46,8 @@ Each request, in this order:
 1. Find the caller with `Resolve` (`access.md`). HTTPS: Basic, with a `tal_…` token as the password; the user name is ignored. SSH: the key.
 2. Find the repository and call `May`. Without `read` the answer is `not_found`, also for a name that does not exist.
 3. For a push: the caller needs `write` or `land` on some ref here. The exact refs are checked later.
-4. Read `repos.mode`. `removing`: refused, with a time to try again. `following` and `archived`: no push. `deleted`: `not_found`.
-5. If this server is not the home, hand the request on (`servers.md`). The first server reads the body of a push only after the home has answered with status 200; until then it can choose another home.
+4. Read `repos.mode`. `removing`: refused, with a time to try again. `following` and `archived`: no push. `deleted` and `purging`: `not_found`. While the request runs, the server asks for the mode every 2 seconds and stops git when it is `removing` (`removal.md`).
+5. If this server is not the home, hand the request on (`servers.md`). The home does all these steps again. The first server reads the client's body only after the home has answered with status 200; until then it can choose another home.
 6. Bring the git copy up to date, and set `HEAD`: read `event_no` as N, call `syncCopy(repo, N)` if needed, wait at most 2 seconds, go on when `event_shown >= N` (`events.md`).
 7. Take a slot, and one of the caller's `git_at_once`. The list of refs needs neither.
 8. Start git with the settings, environment and limits in `servers.md`.
@@ -101,10 +101,12 @@ Before git runs, the home makes sure that the copy has the objects of what was n
 ### One fetch
 
 1. Read the request into memory. HTTPS: undo `Content-Encoding: gzip`. At most 32 MiB, counted after gzip.
-2. Protocol 2: read up to the flush packet. The first line must be `command=ls-refs` or `command=fetch`; anything else is refused. Protocol 0 and 1: read the first section, which has all `want` lines. Git accepts no `want` after it `[P]`.
-3. Collect the ids of all `want` lines and call `Reachable`. If one is refused, the whole request ends with `ERR upload-pack: not our ref <id>`. These are git's own words, and the same for an id that does not exist.
-4. Start `git upload-pack --stateless-rpc` and give it exactly the bytes that were read. For protocol 0 the rest of the input follows.
-5. Over SSH, go back to step 1 until the client closes. Protocol 0 over SSH is the one exception: git needs one process for the session. The server starts it at once and holds back its input until step 3 is done.
+2. Protocol 2: read up to the flush packet. The first line must be `command=ls-refs` or `command=fetch`; anything else is refused. Protocol 0 and 1: read the first section, which has all `want` and `shallow` lines. Git accepts no `want` after it `[P]`. Over HTTPS the `have` lines follow in the same request.
+3. Collect the ids of all `want`, `shallow` and `have` lines and call `Reachable`.
+   - A refused `want` ends the whole request with `ERR upload-pack: not our ref <id>`. These are git's own words, and the same for an id that does not exist.
+   - In a refused `shallow` or `have` line, the server writes 40 zeros in place of the id. Git ignores an id that it does not have `[P]`. The line must stay: if a request with protocol 2 loses its last `have` line, git sends the pack too early, and the client stops with an error `[P]`.
+4. Start `git upload-pack --stateless-rpc` and give it the request, changed in this way and in nothing else.
+5. Over SSH, go back to step 1 until the client closes. Protocol 0 over SSH is the one exception: git needs one process for the session. The server starts it at once and holds back its input until step 3 is done. The `have` lines come later, in groups that end with a flush packet or `done`. The server holds back each group too, until it has checked it.
 
 Three filters are on: `blob:none`, `blob:limit` and `tree`. `sparse:oid` is refused, because it names an object that step 3 does not see.
 
@@ -115,7 +117,7 @@ This is a function of the package `store`, for up to 1,000 git ids in one query.
 | Object | Allowed if |
 |---|---|
 | Commit | Its changeset is readable |
-| Tag object | A row in `refs` of this repository has it as `tag_id` |
+| Tag object | A row in `refs` of this repository has it as `tag_id`, or names a tag that leads to it |
 | File | Some changeset that wrote this content is readable |
 | Directory | Some changeset that wrote this directory is readable |
 | The empty directory | Always |
@@ -134,7 +136,9 @@ SELECT i.id FROM ids i WHERE EXISTS (
 
 **Why this is exact.** Every file and directory of a commit was written by that commit or by one below it on its line of first parents. If a ref reaches the commit, it reaches the writer too.
 
-**After a force push** only the old tip is a draft, not the commits below it. Somebody with a partial clone of the old branch still loads files from those commits. So for each id that the query refused, the server goes up from its writers, child by child with `changeset_parents_by_parent`, until it meets a live draft of this repository. It stops after 10,000 changesets and then refuses. The client gets the whole history below a draft anyway, so this shows nothing new.
+**After a force push** or the deletion of a branch, every commit that no ref reaches any more is a draft here for 14 days (`storage.md`). So a partial clone of the old branch still loads its files in that time.
+
+**A narrow gap, accepted.** A draft can be a merge whose second side has expired as a draft of its own. The client gets the whole history with the merge. But with a partial clone it cannot load a file version that only the expired side had. The files of the merge itself are always there. `draft_keep` on the second side prevents this.
 
 **Measured `[P]`** with 8,903 real changesets. `main` reached 44,817 objects: all were allowed. 19,993 more were only in a branch without a ref: none was.
 
@@ -142,9 +146,8 @@ SELECT i.id FROM ids i WHERE EXISTS (
 |---|---|---|
 | For each file or directory | 10 to 18 µs | 10 to 18 µs |
 | Slowest query for 1,000 ids | 35 ms | 24 ms |
-| Going up from the writers | 2 ms for each id | not run |
 
-This needs an index on `trees (pool_id, git_id)`: 1.7 MB for 29,998 directories. Without it the check did not end in 100 seconds.
+The index `trees_by_git_id` makes this possible: 1.7 MB for 29,998 directories. Without it the check did not end in 100 seconds.
 
 ## Push
 
@@ -164,18 +167,19 @@ This needs an index on `trees (pool_id, git_id)`: 1.7 MB for 29,998 directories.
 1. **List of refs.** `git receive-pack --http-backend-info-refs`. No slot.
 2. **First bytes.** Take the slot. Make a run: 32 random bytes, the caller, the repository, the state `new`. Start `git receive-pack --stateless-rpc`. The server reads the commands and the 12 bytes of the pack header as they pass, and keeps **the number of objects that the client says it sends**.
 3. **Git reads the pack** into a directory of its own, the quarantine, and checks each object strictly. Too large, broken or not allowed: git refuses in its own words, and no hook runs.
-4. **`PreReceive`.** The run must be `new`, and the name of the quarantine must match `^tmp_objdir-incoming-[A-Za-z0-9]{6}$`. Then, for the push as a whole:
+4. **`PreReceive`.** The run must be `new`, and the name of the quarantine must match `^tmp_objdir-incoming-[A-Za-z0-9]{6}$`. If every command is a deletion, git makes no quarantine: the name must be empty, and steps 2 to 7 and 9 of this list are left out. Then, for the push as a whole:
    1. Refuse if no command has a name that can succeed, or if there are more than 10,000 commands.
-   2. List the objects of the pack with `git show-index`, sorted by offset. **The first ones, as many as the client said, were sent. The others were added by git from the copy**, to complete a pack that holds only differences. Those count as "named", not as "brought".
-   3. Ask git for type and size of the objects that were brought. Refuse more than 8 GiB in all, or a file over the limit of `large-files.md`. Count the bytes for `upload_bytes_per_day`.
+   2. List the objects of the pack with `git show-index`, sorted by offset. **The first ones, as many as the client said, were sent. The others were added by git from the copy**, to complete a pack that holds only differences. Those count as "named", not as "brought". If the copy has all commits already, the client sends an empty pack, and the quarantine holds no file `[P]`. Then nothing was brought.
+   3. Ask git for type and size of the objects that were brought. Refuse more than 8 GiB in all, or a file over the limit of `large-files.md`. Count the bytes for `upload_bytes_per_day`, at least 4 KiB for each object (`access.md`).
    4. Walk the new commits. Every parent, directory and file that they name, and every object added in step 2, must be brought or be allowed by `Reachable`. Otherwise: `missing object <id>`.
    5. `RefuseRemoved` (`removal.md`): retired ids first, then blocked contents and paths, then prints.
-   6. For each commit that is new here: the committer rule and the paths of the token (`access.md`). For each LFS pointer: `CheckPointers`.
-   7. Convert commits, directories and tags (`import.md`). Store contents first, then the rows, at most 500 changesets in one transaction. Each new changeset becomes a draft of this account for 14 days.
-   8. Set the run to `accepted` and keep the commands.
+   6. For each commit that is new here: the committer rule and the paths of the token (`access.md`). For each LFS pointer: `CheckPointers` (`large-files.md`).
+   7. Call `Convert` (`import.md`) with one worker. It stores contents first, then the rows, at most 500 changesets in one transaction. Each commit that is new here becomes a draft for 14 days. The draft belongs to this account only for the last commit of each pushed ref; for the others `principal_id` is NULL, so a long branch does not use up `open_drafts`.
+   8. Set the run to `accepted`. Keep the commands, and the ids of commits and tags that `Convert` returned.
+   9. If the copy already has a pack with the name of the new one, take the maintenance lock (`servers.md`) and hold it until step 8 below or the run has ended. Wait at most 10 seconds, then refuse: `the server is busy; try again in a moment`. This happens when somebody pushes again what a force push had dropped. Git then keeps the old file with its old time `[P]`, and a weekly repack that runs just now would delete it.
 5. **Git moves the objects** from the quarantine into the copy.
 6. **`ProcReceive`.** The state must be `accepted`, and each command must be one of the kept ones. Git leaves out those that it refused itself, such as `refs/changes/…` `[P]`. The state becomes `done`.
-7. **Moves.** One transaction holds up to 1,000 refs. Deletions come first, so `a` can go and `a/b` can come in one push `[P]`. For each ref, `moveRefs` decides in the order of `access.md` and `events.md`; a refused one is left out with its reason. Then each `refs/for/<branch>` calls `land`, in a transaction of its own.
+7. **Moves.** One transaction holds up to 1,000 refs. Deletions come first, so `a` can go and `a/b` can come in one push `[P]`. `moveRefs` gets the kept ids, because no ref shows a new tag object yet. For each ref it decides in the order of `access.md` and `events.md`; a refused one is left out with its reason. Then each `refs/for/<branch>` calls `land`, in a transaction of its own.
 8. **The git copy.** Call `syncCopy` once, with the last event number. Only now can others fetch what was pushed.
 9. **Answer** for each ref: `ok`, or `ng` with the reason. Lines for the person go to the error stream and appear with `remote:`.
 
@@ -211,7 +215,9 @@ remote: Your local commits have other ids. Run: git pull --rebase
  * [new reference]   HEAD -> refs/for/main
 ```
 
-With checks missing, the push is refused and they are requested (`checks.md`). The same push later lands.
+Before step 5 of the plan a chain with a merge commit is refused here: `a merge cannot land here yet; run git pull --rebase`.
+
+**Checks missing**, here or in a push to a protected branch: the ref is refused, and the lines come from `checks.md`. They show the state from before the push asked for the checks: not requested, running, or the end of a failed log. The commits stay as drafts, and the same push later lands.
 
 ### The first push to an empty repository
 
@@ -294,8 +300,10 @@ For one ref, after `ng`. Each is one line:
 
 ## Security
 
-- **Another fork's objects.** The copy of a fork can see the base of its pool. The check of wanted ids, the check of named objects and the count of sent objects together close this. Each alone leaves a way in.
-- **What `have` tells.** A client can ask whether an object exists by sending `have <id>`. It learns only "yes" for an id that it knows already, never a byte. We accept this. Unknown `want` ids count in the counter of `removal.md`: 1,000 in a day, then `rate_limited`.
+- **Another fork's objects.** The copy of a fork can see the base of its pool. The check of the ids in a fetch, the check of named objects and the count of sent objects together close this. Each alone leaves a way in.
+- **A `shallow` line is a request too.** With `deepen`, git sends the parents of the commit in this line, with all their files. In a probe a client got a private commit in this way, although it wanted only a public one `[P]`. So the id must be readable.
+- **So is a `have` line.** Git leaves out what the client says it has, and sends differences against it. The answer would show whether a guessed text equals a private file, and how long that file is `[P]`. With an id that is not readable here, git gets only zeros, so the client also does not learn that the commit exists.
+- **Guessing.** Unknown `want` ids count in the counter of `removal.md`: 1,000 in a day, then `rate_limited`.
 - **Hooks trust nothing.** The hook sends the run id and what git said. Account and rights stay in the server. A run id is random, lives as long as the run, and works once for each hook.
 - **Text for the terminal.** Names of files and refs in our lines are quoted, and control characters are removed.
 - **A refused ref hides nothing.** Its commits are readable here by id for 14 days. A removal hides them at once.
@@ -315,32 +323,18 @@ For one ref, after `ng`. Each is one line:
 The first ten run with git 2.43 and the newest git, over HTTPS and SSH.
 
 1. **Basics.** Clone, `--depth 1`, `--unshallow`, both filters with a checkout, a fetch with 3,000 local commits, protocols 0, 1 and 2. Then `git fsck`.
-2. **Wanted ids.** In a pool with a private fork, ask for its commit, tag, directory and file, also in a gzip body and with protocol 0: "not our ref". Compare `Reachable` with `git rev-list --objects` for every object of three real repositories, and after a force push.
+2. **Wanted ids.** In a pool with a private fork, ask for its commit, tag, directory and file, also in a gzip body and with protocol 0: "not our ref". Name the private commit in a `shallow` line with `deepen 2147483647`, and in a `have` line with `thin-pack`, with protocols 0, 1 and 2, and with protocol 0 over SSH also in the second group: the answer equals that for an unknown id. Compare `Reachable` with `git rev-list --objects` for every object of three real repositories. After a force push, a partial clone of the old branch checks out each of its commits.
 3. **Stolen objects.** A tree that names a private file; a private parent; a difference against a private file. Each: `missing object`, and the quarantine is gone.
-4. **Atomic.** Three refs, one refused, with and without `--atomic`, and with `refs/changes/1/1` among them. Compare `refs`, `ref_moves` and the copy.
+4. **Atomic.** Three refs, one refused, with and without `--atomic`, and with `refs/changes/1/1` among them. Compare `refs`, `ref_moves` and the copy. Then a push that only deletes, and a push of a new branch on a commit that is here already.
 5. **Texts.** Each row of "What a person sees" against the output of git.
 6. **`refs/for`** on the tip and behind it. After `git pull --rebase` the clone equals `origin/main`.
 7. **A client dies** at 50 random moments of a push. Rows and copy agree, a second push works, no quarantine is left.
 8. **Quiet hooks.** 3 minutes in `pre-push` over SSH, and 3 minutes in `PreReceive` behind a proxy with a limit of 60 s.
-9. **Race.** 20 clients push one branch at once, 100 times. Each round has one `ok`, and no commit is lost.
+9. **Race.** 20 clients push one branch at once, 100 times. Each round has one `ok`, and no commit is lost. Then: push, force the branch back, set the time of the packs 25 hours back, and push the same commits again while the weekly repack runs. `git fsck` passes.
 10. **Many refs.** 5,000 tags in one push: at most six transactions and one `syncCopy`. One tag exists with another value: only this one is refused.
 11. **SSH.** Every request but `exec` and `GIT_PROTOCOL` is refused. A key that is offered and does not sign gives no rights. 200 silent connections do not stop a login from another address.
 12. **git-lfs** over SSH: 127, then `git-lfs-authenticate`, then the upload.
 13. **Fuzz** the readers of packets, pack header and SSH command.
-
-## Needs from other parts
-
-- **servers:** `receive.advertiseAtomic=true`. `GitRun.Stateless` is false only for a fetch with protocol 0 over SSH. The limits for a quiet client are those of this file.
-- **`internal.proto`:** `atomic` in `ProcReceiveRequest`; in `ProcResult` the ref, old id and new id that the server moved, for `refs/for`.
-- **storage:** `Reachable` in the package `store`, and the index on `trees (pool_id, git_id)`. The object writer takes a list of changesets.
-- **`import.md`:** the conversion as a function that takes a git object directory and a list of commits, and that says which objects the commits name and do not bring.
-- **format:** the count of sent objects as part of the rule "in the same push, or readable".
-- **removal:** over SSH the reason comes as the packet `ERR`, not on the error stream.
-
-## Conflicts
-
-- `../proposal.md` and `../research/git-compat.md` say that `git push --atomic` is not supported on purpose. That fits a design where git moves the refs. Here the database moves them, and it costs one field and one branch in the code. `servers.md` has the setting `false`.
-- `servers.md` answers a full server with `unavailable` and `Retry-After`. For git's second request the text must be inside git's answer, or the person never sees it.
 
 ## Checked and not checked
 
@@ -353,10 +347,14 @@ The first ten run with git 2.43 and the newest git, over HTTPS and SSH.
 | Atomic push with a hidden ref | Git moved the other ref. With our comparison: nothing. |
 | Tree that names an unreached file | Refused |
 | Difference against an unreached file | **Accepted and readable** at first; refused with the count of sent objects |
+| A private commit in a `shallow` or a `have` line, git 2.43 and 2.98, protocols 0 and 2 | `shallow`: git sent the private commits. `have`: git left out and shortened files because of the private ones. With zeros in place of the id, the answer had only public objects, each complete. |
+| Real clients with 3,000 commits of their own, and shallow clients, through a filter that writes the zeros; protocols 0, 1, 2 over SSH | All fetches ended well and loaded only the new objects. A filter that deleted the lines broke protocol 2: `expected 'acknowledgments', received 'packfile'`. |
+| Push that only deletes, or that brings no new object | No quarantine, and one without a file |
+| The same commits pushed again after a force push had dropped them 25 hours before | The old pack stayed with its old time. A repack that ran before the branch was set deleted the commit |
 | HTTP errors on the second request, against a report | 503 and 429: no reason, and "Everything up-to-date". The report: the reason for each ref, over HTTP/1.1, HTTP/2 and SSH |
-| `refs/for` with the options never, always, or only if the ids stay | Only the last is right in both cases |
+| `refs/for` with the options never, always, or only if the ids stay | Only the last is right in both cases. Also when the push creates the branch, with an `old-oid` of zeros |
 | Deletion of `a` with creation of `a/b` in one push | Works. Git prints a harmless error about its own `refs/remotes` |
 
 **Read:** the source of `golang.org/x/crypto/ssh` 0.62.0 for the window, the number of login attempts and the lists of algorithms.
 
-**Not checked:** conversion, `land`, `RefuseRemoved` and `CheckPointers` behind these hooks, so the time of a large push is unknown. The limits for quiet clients, except the 30 s for a login. The limit of unfinished logins. Two servers and the rule about reading the body late. A reverse proxy. SSH over a slow line. Other clients: PuTTY, JGit, libgit2, go-git. The count of sent objects over SSH (only HTTPS was run), a gzip body, and `Reachable` for tag objects. The first push of `master`. Pushes of thousands of refs. The numbers 6 hours, 10 minutes, 10,000 commands and 100 connections are guesses.
+**Not checked:** conversion, `land`, `RefuseRemoved` and `CheckPointers` behind these hooks, so the time of a large push is unknown. The limits for quiet clients, except the 30 s for a login. The limit of unfinished logins. Two servers; only the late reading of the body was run on its own (`servers.md`). A reverse proxy. SSH over a slow line. Other clients: PuTTY, JGit, libgit2, go-git. The count of sent objects over SSH (only HTTPS was run), a gzip body, and `Reachable` for tag objects, for `have` lines and after a force push. The first push of `master`. Pushes of thousands of refs. The numbers 6 hours, 10 minutes, 10,000 commands and 100 connections are guesses.

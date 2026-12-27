@@ -81,7 +81,9 @@ Every event has the same outer form. Ids are lower-case hex. Times are microseco
 | `default_branch` | `from`, `to` |
 | `mode` | `from`, `to`: `normal`, `following`, `archived`. A removal has its own kind |
 | `deleted` | `purge_at` |
-| `restored` | none |
+| `restored` | `mode`: `normal` or `archived` |
+
+The server writes events from step 2 on. What happened in step 1 has no event, not even `created`, and the `event_no` of such a repository begins at 0.
 
 - `old` is `null` for a new ref, `new` is `null` for a deleted one. `git_id` is the id that `git ls-remote` shows. For an annotated tag it is the id of the tag object, `tag_id` is present too, and `changeset_id` is the changeset at its end.
 - `via` has the values of `ref_moves.via`. For `land` there are three more fields: `how` (`merging.md`), `source_id` (the changeset that the caller named), and `merged_files` (how many files the server merged).
@@ -112,10 +114,10 @@ An event that is not a move is shown at once, unless an earlier move is still hi
 
 After its transaction commits, the caller of `moveRefs` calls `syncCopy(repo, my_event_no)`. A push that needs several transactions calls it once, with the last number.
 
-1. Take the mutex of this repository in the home server's process. Snapshots, repacks and read copies use the same mutex (`servers.md`).
+1. Take the mutex of this repository in the home server's process. Snapshots, `git pack-refs` and read copies use the same mutex (`servers.md`).
 2. Read `event_no` as `last`, and `event_shown`. If `event_shown >= my_event_no`, another caller has done the work: return.
 3. Read the moves of the hidden events up to `last`. For each ref keep the old value of its first move and the new value of its last move. Leave out a ref whose two values are equal, for example both absent: git stops the whole transaction at a deletion with an empty old value `[P]`.
-4. Run `git update-ref --stdin` with these old values for the deletions, then a second time for the rest. One transaction with both fails when `feat` goes and `feat/x` comes `[P]`. The process inherits the open lock file of `data_dir` (`servers.md`). If git or step 5 fails, the copy may hold a part of the moves. The next run then repairs it as after a crash.
+4. Run `git update-ref --stdin` with these old values for the deletions, then a second time for the rest. One transaction with both fails when `feat` goes and `feat/x` comes `[P]`. The process inherits the open lock file of `data_dir` (`servers.md`). If git or step 5 fails, the copy may hold a part of the moves, or it may lack an object. Then release the mutex and repair the copy at once, as after a crash.
 5. In one transaction: lock the repository row, check the epoch, then run
 
 ```sql
@@ -131,7 +133,9 @@ The lock in step 5 must be a statement of its own, `SELECT … FOR NO KEY UPDATE
 
 Moves that arrive while one caller runs git are taken together by the next one. So a busy repository starts fewer git processes than it makes moves.
 
-**After a crash** `event_shown` is smaller than `event_no`. The number exists, and only the mark is behind. At start, when it becomes home of a repository, and once a minute, a server looks for its repositories with `event_shown < event_no`. It takes the mutex, reads `last`, and only then reads `refs`. It compares all branches and tags of the copy with them, sets those that differ, and runs steps 5 and 6. Other refs of the copy are not touched. This covers a crash before, during and after git's update. A branch row without a number cannot exist.
+**After a crash** `event_shown` is smaller than `event_no`. The number exists, and only the mark is behind. At start, when it becomes home of a repository, and once a minute, a server looks for its repositories with `event_shown < event_no`. It takes the maintenance lock of the repository (`servers.md`), then the mutex. A caller that already holds the maintenance lock, such as `land`, `ref_set`, an import or a follow, does not take it again. It reads `last`, and only then reads `refs`. It compares all branches and tags of the copy with them. Then it writes the git objects that are missing (next paragraph), sets the refs that differ, and runs steps 5 and 6. Other refs of the copy are not touched. This covers a crash before, during and after git's update. A branch row without a number cannot exist.
+
+**Missing objects.** Every caller of `moveRefs` brings the git objects of its new values into the copy before the move, if the copy is open. While the copy is being opened, nobody can write into it, and lands go on. And git refuses a ref whose object is not there, with every other ref of the same transaction `[P]`. So the repair asks `git cat-file --batch-check` for the new value of each ref that differs. For each one that the copy lacks, it writes the objects with the function of step 3 in `servers.md`, "Opening the git copy". The maintenance lock keeps a repack from deleting objects between this question and the new ref. Under it, a commit that is in the copy has all its objects: a repack keeps whatever a commit that it keeps needs `[P]`.
 
 If the repair of a repository fails, its events stay hidden, the error goes to the log, and the server starts all the same. It tries again once a minute.
 
@@ -151,7 +155,7 @@ A copy that is absent or being rebuilt hides the events of its repository until 
 ```
 
 ```json
-{"events": [ … ],
+{"events": ["…"],
  "repos": [{"repo": "acme/app", "after": 412},
            {"repo": "9f3c…", "after": 0, "error": {"code": "not_found", "retry": false}}],
  "more": false}
@@ -218,7 +222,7 @@ import (
 )
 
 var (
-	server, token = os.Getenv("TAL_URL"), os.Getenv("TAL_TOKEN")
+	server, token = os.Getenv("TAL_SERVER"), os.Getenv("TAL_TOKEN")
 	repo, target  = os.Getenv("REPO"), os.Getenv("TARGET") // REPO: the id
 	posFile       = os.Getenv("POSITION_FILE")             // first content: event_no of ref_list
 	client        = &http.Client{Timeout: 40 * time.Second, CheckRedirect: noRedirect}
@@ -342,23 +346,23 @@ A product that lets its users type the target address must block internal addres
 | `switching` | The job of `follow_switch` works | By itself, in the new direction or in the old one |
 | `stopped` | A person must look. No run happens | `follow_run`. If the direction is `in` and the mode went back to `normal` meanwhile, it sets `following` again and clears `last_ok_at`, so the first-run check (step 7) applies again |
 
-`follow_start` needs the mode `normal`. For `in` it sets `following`.
+`follow_start` needs the mode `normal`; an archived repository answers `denied`, and one that has a row in `follows` answers `conflict`. For `in` it sets `following`.
 
 **How agents land in phase A: they do not.** The server cannot land for them, because the forge would then have a second writer. An agent can create drafts and have them tested. A product can turn a draft into a pull request: it reads the draft with `changeset_get` and `diff`, makes the branch on the forge with the forge's own API, and the merged result comes back through the follow. If the forge made a new commit, as after a squash or a rebase, that is another changeset and the draft expires.
 
 ### Phase A: one run
 
-A run is a job of kind `follow`, one for each repository. It uses the fetch, the checks, the conversion and the outgoing proxy of `import.md`, with a staging repository that borrows from the git copy.
+A run is a job of kind `follow`, one for each repository. It is a run of `import.md` ("One run") with other rules for the refs. Fetch, checks, conversion, limits and proxy are those of an import.
 
 1. Read the row. End if the direction is not `in`, the state is `stopped` or `switching`, or `repos.mode` is not `following`. If the account in `principal_id` is disabled or has no `repo_admin` any more, set `stopped` with reason `denied`.
-2. `git ls-remote --symref <url>`. It gives all refs and the default branch. Only branches and tags count. If they and the default branch equal ours, go to step 9.
+2. Ask the source for its refs and its default branch, with `git ls-remote --symref` (step 2 there). Only branches and tags count. If they and the default branch equal ours, go to step 9.
 3. If the source has **no** branch and no tag while we have some, set `stopped` with reason `source_empty`. A forge project that was deleted and made again must not empty ours.
-4. `git fetch --prune --no-auto-gc --no-write-fetch-head <url> '+refs/heads/*:refs/heads/*' '+refs/tags/*:refs/tags/*'` into the staging repository, with the import's strict checks. The refs in staging, not those of step 2, are now what we follow.
-5. Convert the new commits and tags to rows, and fetch the LFS objects that are missing (`large-files.md`). Write the git objects into the copy. If a commit is in `retired_git_ids`, the source still has a removed secret: set `stopped` with reason `removal`.
+4. Fetch into staging and check every pack (steps 3 and 4 there). The checks that `git fetch` makes by itself are not enough. The refs in staging, not those of step 2, are now what we follow.
+5. Convert the new commits and tags to rows, fetch the LFS objects that are missing, and give the packs to the git copy (steps 5 to 7 there). The maintenance lock that step 7 there takes is held until `syncCopy` in step 9 has ended, or until the run ends earlier. If a commit is in `retired_git_ids`, the source still has a removed secret: set `stopped` with reason `removal`.
 6. Compare the staging refs with `refs`. Each difference is a move: create, move or delete. `forced` is 1 if the old changeset is not an ancestor of the new one.
 7. If this is the first run and the repository is not empty, every branch here must be an ancestor of the branch with the same name there, and every tag must be equal. If not, nothing moves: set `mode` back to `normal`, set `stopped` with reason `not_contained`, and list the refs. A follow therefore never drops a commit that exists only here.
-8. `moveRefs` with `via = 'follow'`, deletions first, at most 1,000 refs in one transaction. It checks the row lock, the epoch, that the mode is still `following`, and the old values. It skips path rules, required checks and the rules for protected branches and tags, because the forge has already decided. In the last of these transactions also set the default branch. A default branch that is not in the source is kept.
-9. `syncCopy`. Set `state = 'running'`, `last_ok_at`, `failures = 0`.
+8. `moveRefs` with `via = 'follow'` and the set of ids from step 5, deletions first, at most 1,000 refs in one transaction. It checks the row lock, the epoch, that the mode is still `following`, and the old values. It skips path rules, required checks, and the rules 3 and 4 of `ref_set`, because the forge has already decided. Only the test that a branch is a commit stays. In the last of these transactions also set the default branch. A default branch that is not in the source is kept.
+9. `syncCopy`. Set `state = 'running'`, `last_ok_at`, `failures = 0`. A run that brings something new also writes its `progress` and `report` into `imports`, where `import_get` shows them.
 
 **Refs that this server cannot hold** are left out of every comparison, in steps 2, 3, 6 and 7 and in the switch. Otherwise a run would never find both sides equal. These are: a name that breaks the rule "Ref names" in `format.md`, a tag that does not lead to a commit, and a branch whose value is not a commit. A bad name shows in the name. `git ls-remote` does not tell the other two `[P]`, so step 5 finds them. The row keeps all three kinds in `skipped`, as `[{"ref","git_id","reason"}]`, and step 2 passes over a ref that stands there with the same id. `follow_get` shows the list. A source with more than 1,000 of them sets `stopped` with reason `too_many_skipped`.
 
@@ -399,13 +403,13 @@ Between steps 3 and 4 somebody can still push to the forge. That push is not los
 
 The checks in the last step make two writers impossible, whatever happened in between.
 
-**Ids do not change** at any point. The same commit has the same git id on both sides, and its native id depends only on its content. A land in phase B makes the final commit here first, and the forge gets that commit.
+**Ids do not change** at any point. The same commit has the same git id on both sides, and its native id here stays too. A land in phase B makes the final commit here first, and the forge gets that commit.
 
 ### Phase B: one run
 
 A run is a job of kind `mirror`. `syncCopy` sets its `run_after` to now; it also runs once an hour.
 
-1. Read the row. End if the direction is not `out`, the state is `stopped` or `switching`, or `repos.mode` is `removing` or `deleted`. A lost right gives `stopped` with reason `denied`, as in phase A.
+1. Read the row. End if the direction is not `out`, the state is `stopped` or `switching`, or `repos.mode` is `removing`, `deleted` or `purging`. A lost right gives `stopped` with reason `denied`, as in phase A.
 2. `M` = `move_no` of the first hidden `ref` event minus 1, or `repos.move_no` if none is hidden. Read the rows of `ref_moves` after `pushed_move` up to `M`. If there are none, end.
 3. For each ref: `expect` = git id of the old value of its first move, empty if it was created. `want` = git id of the new value of its last move, or delete.
 4. Send the LFS objects that the new changesets point to and that this repository has, with the client of `large-files.md`. Otherwise the forge refuses the push.
@@ -432,15 +436,14 @@ The mirror deletes only refs that this server had. Other refs on the forge, such
 
 ### Credentials and network
 
-- Encrypted with AES-256-GCM and a new random nonce, with `repo_id` and `url` as additional data. A row copied to another repository or URL cannot be opened. No call ever returns it.
+- The credential is encrypted with AES-256-GCM and a new random nonce, with `repo_id` and `url` as additional data. A row copied to another repository or URL cannot be opened. No call ever returns it.
 - The key is the file `data_dir/keys/credential_key`: 32 random bytes, mode 0600, made by `tal admin init` (`servers.md`). All servers use the same one. Like the signing key it is not in the backup, and the backup says so. If it is lost and a new one is made, every follow with a credential becomes `stopped` with reason `credential`, and a person enters the credential again.
-- Given to git in its environment: `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_0=http.<url>.extraHeader`, `GIT_CONFIG_VALUE_0=Authorization: Basic …`. It is not in the arguments, so it is in no process list `[P]`. The server's own account can read it.
-- Also set: `http.followRedirects=false`, `GIT_TERMINAL_PROMPT=0`, `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`. The rest of the environment is empty.
-- **Network** access goes through the outgoing proxy of `import.md`, for the push and for LFS as well. The proxy refuses internal addresses. The bytes that a follow fetches count for the account in `principal_id` (`access.md`).
-- **Time.** Git has no time limit of its own. A forge that accepts the connection and stays silent would hold a job worker for ever. So `git ls-remote` is killed after 60 seconds, and every other git run after one hour; the first run of a follow has the limit of an import. Also set: `http.lowSpeedLimit=1000` and `http.lowSpeedTime=600`. A shorter time breaks healthy runs: a forge that prepares a pack or runs its own hooks sends almost nothing meanwhile `[P]`.
-- **Redirects.** GitLab redirects an address without `.git`. If the first `git ls-remote` of `follow_start` ends with 301 or 302 and the address does not end in `.git`, the server tries once with `.git` added, and stores the address that worked. Otherwise the answer is `invalid` and says that the address redirects.
+- Git gets it in its environment, never in its arguments, so it is in no process list `[P]`. The settings of git for a fetch and for a mirror push are those of `import.md`.
+- **Network** access goes through the outgoing proxy of `import.md`, for the push and for LFS as well. It refuses internal addresses, except those that the operator lists in `outgoing_hosts`. The bytes that a follow fetches count for the account in `principal_id` (`access.md`).
+- **Time.** A forge that accepts the connection and stays silent would hold a job worker for ever, because git has no time limit of its own. The limits of `import.md` hold for a follow and for a mirror push: 60 seconds for `git ls-remote`, 6 hours for every other git run, and `http.lowSpeedTime=600`. A shorter time there breaks healthy runs: a forge that prepares a pack or runs its own hooks sends almost nothing meanwhile `[P]`.
+- **The first question.** `follow_start` runs `git ls-remote` once, on the server that got the call, so a wrong address or credential shows at once. A forge that does not answer gives `unavailable`. GitLab redirects an address without `.git`. If the answer is 301 or 302 and the address does not end in `.git`, the server tries once with `.git` added, and stores the address that worked. Otherwise the answer is `invalid` and says that the address redirects.
 
-`problem.reason` is one of: `unreachable`, `diverged`, `refused` (the state is `failing`); `source_empty`, `not_contained` (the first run found commits that exist only here), `too_many_skipped`, `credential`, `denied`, `removal`, `deleted` (the state is `stopped`).
+`problem.reason` says what is wrong. In the state `failing`, the server tries again: `unreachable`, `limit`, `disk`, `diverged`, `refused`. In the state `stopped`, a person must act: `source_empty`, `not_contained` (the first run found commits that exist only here), `too_many_skipped`, `credential`, `denied`, `removal`, `deleted`, and the other reasons of `import.md`, for example `bad_object`.
 
 ## Branch, tag and repository operations
 
@@ -451,7 +454,7 @@ Each is a `/v1` call and a `tal` subcommand. The rights are defined in `access.m
 | `events` | above | above | `read` | `not_found`, `invalid` | 2 | no: an agent waits with `check_list` |
 | `ref_list` | `repo`, `prefix?`, `contains?`, `limit?`, `cursor?` | `refs[]`, `event_no` (the shown one), `default_branch`, `mode`, `cursor` | `read` | `not_found` | 2 | yes |
 | `ref_log` | `repo`, `ref?`, `limit?`, `cursor?` | `moves[]`, `cursor` | `read` | `not_found` | 2 | no |
-| `ref_set` | below | `ref`, `old`, `new`, `forced`, `event_no` | `land` on the ref | `conflict`, `denied`, `checks_missing`, `invalid`, `not_found`, `unavailable` | 4 | yes |
+| `ref_set` | below | `ref`, `old`, `new`, `forced`, `event_no`, `copy_behind?` | `land` on the ref | `conflict`, `denied`, `checks_missing`, `invalid`, `not_found`, `unavailable` | 4 | yes |
 | `repo_create` | `repo`, `visibility?` = `private`, `default_branch?` = `refs/heads/main` | the repository | `repo_create` on the owner | `conflict`, `invalid`, `denied` | 1 | no |
 | `repo_get` | `repo` | the repository | `read` | `not_found` | 1 | no |
 | `repo_list` | `owner?`, `deleted?`, `limit?`, `cursor?` | those the token may read, from `grants` and `visibility`; with `deleted`, those it administers | none | | 1 | yes, with `owner?` and `cursor?` only |
@@ -459,7 +462,7 @@ Each is a `/v1` call and a `tal` subcommand. The rights are defined in `access.m
 | `repo_set` | `repo`, `visibility?`, `default_branch?`, `archived?`, `forked_from?` = `null`, `confirm_forks?` | the repository | `repo_admin`; `server_admin` for `forked_from` | `conflict`, `invalid`, `denied`, `unavailable` | 5 | no |
 | `repo_delete` | `repo` | `purge_at` | `repo_admin` | `unavailable` | 5 | no |
 | `repo_restore` | `repo` | the repository | `repo_admin` | `not_found`, `unavailable` | 5 | no |
-| `repo_fork` | `repo`, `to` | the new repository | `read`, and `repo_create` on the new owner | `conflict`, `not_found` | 5 | no |
+| `repo_fork` | `repo`, `to` | the new repository | `read`, and `repo_create` on the new owner | `not_found`, `conflict`, `invalid`, `unavailable` | 5 | no |
 | `follow_start` | `repo`, `direction`, `url`, `credential?` | the row, `hook_url` | `import` and `repo_admin` | `conflict`, `invalid`, `denied`, `unavailable` | 3, `out` 5 | no |
 | `follow_get` | `repo` | the row without secrets | `repo_admin` | `not_found` | 3 | no |
 | `follow_run` | `repo`, `overwrite?` | the row | `repo_admin` | `conflict` | 3 | no |
@@ -490,9 +493,20 @@ Each is a `/v1` call and a `tal` subcommand. The rights are defined in `access.m
 
 `expect` and `to` must both be present. An id is a changeset id, a tag id or a git id. `ref` is a full name; a name without `refs/` means `refs/heads/`. `to` accepts what `rev` accepts in `reading.md`, but no short id, and is resolved once, before the transaction. The caller must be able to read it in this repository.
 
-`request_key` works as for `land`: the same key returns the first successful result (`ref_moves.request_key`). It has at most 255 bytes; a longer one is `invalid`, because the key of an index has a limit on PostgreSQL.
+**The git objects come first.** The git copy can lack `to`. A draft from the tool API exists only in the store, and a repack deletes the objects of a commit that a forced push dropped, while the commit stays readable here for 14 days. So before `moveRefs`, and after a first check of the mode and of the right `land`, the home writes these objects into the copy, as `land` does (`merging.md`, step 7):
+
+- the new tag object, if there is one;
+- all objects of `to` and its ancestors, down to the commits that a ref of the copy reaches. A commit that is in the copy but that no ref reaches is written again.
+
+If a commit is among them, the home takes the maintenance lock of the repository before it writes, and keeps it until `syncCopy` has ended. It waits at most 10 seconds for the lock, then the answer is `unavailable`. Without the lock, a repack that runs at the same moment can delete the objects after the ref is set: if the same pack is there already, git does not write it again, and the pack keeps its old time `[P]`.
+
+If the copy is absent, or closed by a removal, nothing is written here. Whoever opens the copy derives the objects from the rows.
+
+`request_key` works as for `land`: the same key returns the first successful result (`ref_moves.request_key`), as long as the ref still contains it. For a deletion that means: as long as the ref is absent. Otherwise the answer is `invalid`, and the caller sends a new key. It has at most 255 bytes; a longer one is `invalid`, because the key of an index has a limit on PostgreSQL.
 
 `land` creates the default branch if it does not exist. Every other branch comes from `ref_set` or a push.
+
+**Mode.** `ref_set` works in the modes `normal` and `removing`. In `following` and `archived` it answers `denied`, with the mode as `details.reason`. The answer is the same during a removal if the repository had one of these two modes before it (`removal_repos.old_mode`). During a removal the git copy is closed, so the answer has `copy_behind: true`. In the mode `removing`, `moveRefs` refuses every move by a push, an import or a follow.
 
 Rules, in `moveRefs`, so a push meets them too. Place: with the rights check, before path rules.
 
@@ -509,16 +523,16 @@ If `to` is the present value and `expect` fits, nothing is written and the call 
 ### Repositories
 
 - **Names.** `name` is 1 to 100 characters of `a-z 0-9 . _ -`, starts with a letter or digit, and does not contain `..` or end with `.git` or `.lock`. `owner` is an account name without a dot; its form and the reserved names are in `access.md`. Create, fork and rename read the owner's row `FOR KEY SHARE` in their transaction, so that a rename of the owner cannot pass between. Input is turned to lower case first, so two names never differ only in case.
-- **Create** also adds the rule that protects the default branch (`access.md`). A change of the default branch adds the same rule for the new one.
+- **Create** also adds the rule that protects the default branch (`access.md`). A change of the default branch adds the same rule for the new one. `tal repo create` prints the two ways to begin: `git clone` of the empty repository, or `git init --object-format=sha1` and a push. A git that makes SHA-256 repositories by default cannot push here without that option (`git-side.md`).
 - **The first push** may bring only `master` while the default branch is `main`. A clone would then be empty `[P]`. So when a repository had no branch before a push and the default branch does not exist after it, the server takes `master` if it is there, else the only branch, as the default. It moves the protecting rule to it in the same transaction and writes the event. With several other branches it changes nothing and prints a line for the person who pushed.
-- **Archive.** `repo_set` with `archived: true` sets the mode from `normal` to `archived`, and `false` sets it back. Every other mode answers `conflict`. In an archived repository every land, push, `ref_set`, `changeset_create`, upload and import answers `denied` with `details.reason = "archived"`. Reads, clones, forks and deletion work.
+- **Archive.** `repo_set` with `archived: true` sets the mode from `normal` to `archived`, and `false` sets it back. In the mode `following` both answer `conflict`. In an archived repository every `land`, push, `ref_set`, `changeset_create`, `changeset_combine`, `draft_keep`, `check_set`, upload and import answers `denied` with `details.reason = "archived"`. Reads, clones, forks and deletion work.
 - **Rename** changes one row and writes an event. The old name works no more, for git remotes also. The answer and `tal` say so.
-- **Delete** sets `mode = 'deleted'`, writes the event, stops the follow, and adds the job `purge_repo` for 30 days later. From then on every call answers `not_found`, except `repo_get`, `repo_list` with `deleted`, `repo_restore` (with `repo_admin`), and `events` (with `read`), so that consumers see the last event. The name stays taken; to use it at once, rename first and then delete.
-- **Restore** sets the mode to `normal`, deletes the job and writes an event. A follow does not start again by itself: its row is `stopped` with reason `deleted`.
-- **Purge** is the job `purge_repo` of `storage.md`. From its first transaction on, `repo_restore` answers `not_found` too. Rows in `snapshots` with kind `base`, and their files, stay while another repository is in the pool, because the forks still borrow from them. The purge of the last one deletes them.
+- **Delete** sets `mode = 'deleted'`, writes the event, stops the follow, and adds the job `purge_repo` for 30 days later. The payload of this job holds the mode from before, as `{"mode": "archived"}`. From then on every call answers `not_found`, except `repo_get`, `repo_list` with `deleted`, `repo_restore` (with `repo_admin`), and `events` (with `read`), so that consumers see the last event. The name stays taken; to use it at once, rename first and then delete.
+- **Restore** reads the mode from the payload of that job. `archived` stays `archived`, and everything else becomes `normal`. It then deletes the job and writes an event. The answer and the event show the mode. A follow does not start again by itself: its row is `stopped` with reason `deleted`.
+- **Purge** is the job `purge_repo` of `storage.md`. Its first transaction sets the mode `purging`. From then on `repo_get`, `repo_restore` and `events` answer `not_found` too, and `repo_list` leaves the repository out. Rows in `snapshots` with kind `base`, and their files, stay while another repository is in the pool, because the forks still borrow from them. The purge of the last one deletes them.
 - **During a removal.** While `removal_repos` has a row for the repository that is not `open`, and the removal is `blocked` or `running`, every call that changes the mode answers `unavailable`: restore, delete, archive, `follow_start`, `follow_switch` and `follow_stop`. The purge waits. Without this rule a restore would open the old git copy and serve the secret, because a deleted repository keeps its mode during a removal.
-- **Fork**: rows for the repository, its refs and their moves in one transaction (`storage.md`), then the base and the git copy as a job (`servers.md`). The fork has the visibility of its source. Its `ref` events stay hidden until its git copy is ready, so a CI cannot clone too early. A repository that is `removing` or `deleted` cannot be forked. A fork of an archived one is `normal`.
-- **Visibility.** If the repository shares its pool, the first call answers `conflict` with `details.forks`. The second call repeats these ids in `confirm_forks`; a list that no longer fits is `conflict` again. To make it private, the row changes at once and the split of the pool follows as a job. To make it public, the split comes first and the row changes at its end. A fork whose source is private, deleted or gone can be made public only by `server_admin`, whether they share a pool or not. Otherwise one member with `read` could fork a private repository and publish it. `repo_set` with `forked_from: null` cuts the tie to the source; only `server_admin` may do it (`access.md`).
+- **Fork**: rows for the repository, its refs and their moves in one transaction (`storage.md`), then the base and the git copy as a job (`servers.md`). The fork has the visibility of its source. Its `ref` events stay hidden until its git copy is ready, so a CI cannot clone too early. While the source is `removing`, or a removal of its whole pool is open, the answer is `unavailable`. A fork of an archived repository is `normal`.
+- **Visibility.** If the repository shares its pool, the first call answers `conflict` with `details.forks`. The second call repeats these ids in `confirm_forks`; a list that no longer fits is `conflict` again. To make it private, the row changes at once and the split of the pool follows as a job, because the repository must not stay public during the split. Until then, forks in the same pool see only what their own refs reach. To make it public, the split comes first and the row changes at its end. A fork whose source is private, deleted or gone can be made public only by `server_admin`, whether they share a pool or not. Otherwise one member with `read` could fork a private repository and publish it. `repo_set` with `forked_from: null` removes the link to the source repository from the row. Only `server_admin` may do it (`access.md`).
 
 ## Metrics
 
@@ -527,7 +541,7 @@ If `to` is the present value and `expect` fits, nothing is written and the call 
 | Metric | Labels | Why |
 |---|---|---|
 | `tal_requests_total` | `op`, `via`, `code` | Load and errors. `via`: `http`, `mcp`, `git_https`, `git_ssh`. `code`: `ok` or an error code |
-| `tal_request_seconds` (histogram) | `op`, `via` | Speed. The time spent waiting for events or checks is left out |
+| `tal_request_seconds` (histogram) | `op`, `via` | Speed. The time spent waiting for events, checks or a job is left out |
 | `tal_request_bytes_total` | `via`, `direction` | Traffic through git against the tool API |
 | `tal_auth_failures_total` | `via` | Attack or a broken client |
 | `tal_moves_total` | `via`, `result` | Land and push. `result`: `ok`, `conflict`, `lost_race`, `rule`, `checks_missing`, `copy_behind` |
@@ -547,6 +561,8 @@ If `to` is the present value and `expect` fits, nothing is written and the call 
 | `tal_follow_oldest_seconds` | `direction` | Longest time since a good run. Alarm above 900 |
 | `tal_job_late_seconds` | `kind` | Age of the oldest job that is due |
 | `tal_job_failures_total` | `kind` | |
+| `tal_checks_total` | `result` | Test work, and runners that die (`checks.md`) |
+| `tal_check_wait_seconds` (histogram) | | From the request of a check to its claim. Too few runners |
 | `tal_removal_oldest_seconds` | | Age of the oldest removal that has not ended |
 | `tal_verify_faults` | `rule` | Faults that the daily check found (`quality.md`). Alarm above 0 |
 | `tal_object_bad_total` | | Files from object storage with a wrong hash (`servers.md`) |
@@ -554,7 +570,7 @@ If `to` is the present value and `expect` fits, nothing is written and the call 
 | `tal_process_cpu_seconds_total`, `tal_heap_bytes`, `tal_goroutines` | | The server itself |
 | `tal_build_info` | `version`, `git_version` | Always 1 |
 
-Histogram limits for seconds: 0.001, 0.005, 0.02, 0.1, 0.5, 2, 10, 60. For rows: 10, 100, 1,000, 10,000, 100,000.
+Histogram limits for seconds: 0.001, 0.005, 0.02, 0.1, 0.5, 2, 10, 60. For `tal_check_wait_seconds`: 1, 5, 20, 60, 300, 1,800, 7,200. For rows: 10, 100, 1,000, 10,000, 100,000.
 
 **What starts each item of step 6.** The numbers here are proposals without a measurement behind them. Each must hold for one week.
 
@@ -590,6 +606,7 @@ One JSON line for each request, through `log/slog`, to standard error:
 |---|---|
 | Crash before the move commits | No move, no event, the number is free again |
 | Crash after the commit: before, during or after the update of the copy | The event has a number and is hidden. The repair at start sets the copy and shows it |
+| A land commits while the git copy is being opened | The copy lacks its objects, and git refuses the ref. The repair writes them and sets the ref |
 | The repair of one repository fails | Its events stay hidden and git waits. The server starts, and tries again every minute |
 | `git update-ref` fails (disk full, lock file) | The land is done. Its answer waits two seconds, then says so with `copy_behind: true`. Retried every minute; the metric rises |
 | Two lands at the same time | One waits for the row lock. Their events have the commit order |
@@ -627,7 +644,7 @@ One JSON line for each request, through `log/slog`, to standard error:
 | Redirect after a rename | An old name can later belong to a new repository, and old clones would push into it | Users who rename often |
 | Release files | A product keeps them in its own store and learns of the tag from the `ref` event. An upload here lives 24 hours unless a changeset or an LFS pointer uses it | Several products that build the same store |
 | Description, topics, statistics, notifications, web pages | They belong to a product, which keys them by `repo_id` | |
-| Signed tags by the server | A server key that signs for others | A decision on signing commits |
+| Signed tags by the server | People read a signature on a tag as the word of the person who releases. The server's own would only say who asked, and `ref_log` says that already | People who check tags made with `ref_set` |
 | Mirror to several places, SSH to the forge, choice of branches | One target is what the switch needs | A real case |
 | Purge at once | A person can delete by mistake. Secrets have the removal | A legal duty with a shorter time |
 | Traces (OpenTelemetry) | The log and the histograms answer the known questions | Several servers |
@@ -638,7 +655,7 @@ Every database test runs on SQLite and on PostgreSQL.
 
 1. **No gap.** Twelve writers on two repositories mix moves, checks and refused moves. Kill the process with SIGKILL twelve times. At the end `COUNT(*) = MAX(event_no) = event_no = event_shown`. A reader that ran the whole time saw no gap and no `ref` event whose ref was not yet in the copy.
 2. **Order of the lock.** Hold a second move open while the first is being shown. `event_shown` must be 1.
-3. **Crash points.** Create and delete a ref while both events are hidden, and move another one: both are shown. Stop the process before `update-ref`, between its two calls, and before the last transaction. Let the last transaction fail once without a restart. After each, `git for-each-ref` equals `refs`, and the event is shown once. Damage the copy of one repository: the server still starts, and serves the others.
+3. **Crash points.** Create and delete a ref while both events are hidden, and move another one: both are shown. Stop the process before `update-ref`, between its two calls, and before the last transaction. Let the last transaction fail once without a restart. After each, `git for-each-ref` equals `refs`, and the event is shown once. Damage the copy of one repository: the server still starts, and serves the others. Land while the copy is being opened: the event is shown, and a clone has the commit.
 4. **Wait.** 200 callers read 400 events that are written at full speed. All get all 400, and no call with `wait_s: 5` returns empty before the last event.
 5. **Two servers** on one PostgreSQL. An event written on the first wakes a caller on the second within 600 ms.
 6. **Position.** `after` at a hidden number waits and then returns the events that follow. `after` below the oldest event, above the newest, and at a jump after a restore gives `position_lost`. A page before the jump ends exactly there.
@@ -648,29 +665,12 @@ Every database test runs on SQLite and on PostgreSQL.
 10. **Hook during a run** starts a second run.
 11. **Mirror.** Push to the forge behind the server's back, then land here. The forge keeps the foreign commit, another branch still arrives, and `follow_get` shows both values. `overwrite` with an old value is refused. Block the repository with `removal_create` during a slow push: the forge gets nothing more, also not from the hourly run. A land with an LFS file arrives with its object.
 12. **There and back.** Follow, switch out, land, switch in. All commit ids are the same on both sides, and a commit that existed before has the same native id. Kill the home at each step of both switches: at the end one side writes, never both.
-13. **Rules.** For each rule of `ref_set`, the same case through `ref_set` and through `git push` gives the same decision. One case is `git push origin v1:refs/heads/x` with an annotated tag `v1`: refused, and the copy stays current.
+13. **Rules.** For each rule of `ref_set`, the same case through `ref_set` and through `git push` gives the same decision. One case is `git push origin v1:refs/heads/x` with an annotated tag `v1`: refused, and the copy stays current. In the mode `removing`, `ref_set` works, and answers `denied` if the repository was archived before. `ref_set` to a draft from `changeset_create`, and to a commit that a forced push dropped before the weekly repack: a clone has the branch, and `git fsck` is clean. Do the second case again while a repack runs that began before the call.
 14. **Tag.** The id of a server-made tag equals that of `git mktag` for the same bytes. `git fsck --strict` passes.
 15. **Metrics** pass the parser of `prometheus/common/expfmt`.
 16. **Log.** Run the whole suite with known secrets in tokens, credentials, hook URLs and git passwords. Search logs, `/metrics`, error answers and `ps` for each of them, also in base64. Nothing is found.
-17. **Repositories.** Restore a deleted repository during a removal: `unavailable`. Delete the source of a fork and let the purge run: the fork still clones. Publish a fork of a private repository as its owner: `denied`, also after the source is purged. Push only `master` to a new repository: a clone has files. Every write to an archived repository is `denied`.
+17. **Repositories.** Restore a deleted repository during a removal: `unavailable`. Delete a public source and let the purge run: its fork still clones. After the purge of a private source, only a caller with a grant on `server` can clone the fork, until `repo_set` with `forked_from: null`; then its owner can. Publish a fork of a private repository as its owner: `denied`, also after the source is purged. Push only `master` to a new repository: a clone has files. Every write to an archived repository is `denied`, also after it was deleted and restored.
 18. **Silent forge.** A follow of a server that accepts and stays silent frees its worker after 60 seconds.
-
-## Needs from other parts
-
-- **storage:** `moveRefs` returns the `event_no` of each move and leaves `event_no` to `appendEvent`. `repo_fork` appends the events. One job worker takes only `removal_*` kinds, so that slow forges cannot hold up a removal. The metric for a late job is `tal_job_late_seconds`. The purge keeps shared bases and waits during a removal, as above.
-- **servers:** the home compares `default_branch` with `HEAD` in its query before each git process. Its list of jobs that run on the home gets `follow_switch`.
-- **`import.md`:** fetch into staging, checks, conversion and the list of refs that cannot be held, as functions that a follow can call. The proxy also carries a push and the LFS client.
-- **`git-side.md`:** the refusal of a tag object as a branch in `pre-receive`, and the choice of the default branch after a first push.
-- **access:** the skip of its rules for `via = 'follow'` covers rules 3 and 4 of `ref_set` as well.
-- **merging:** `land` gives `how` and the number of merged files to `appendEvent`.
-- **`checks.md`:** `check_set` locks the repository row and calls `appendEvent` when a check becomes `requested`, `pass` or `fail`. `check_list` waits on the hub.
-- **removal:** calls `appendEvent` at the block, at the end and when it is cancelled. It kills a running mirror push like a clone. Its table of text columns gets `follows.skipped`. It may rewrite `events.data`; the number stays.
-- **`schema.sql`:** the column `follows.skipped` and the two changed comments, as above.
-- **reading:** a row for `repo_list` in the table of MCP tools.
-
-## Conflicts
-
-`../research/repositories.md` says that a change of visibility first moves the repository to its own pool. For a change to private that would leave it public during the split. Here the row changes first. Forks in the same pool still see only what their own refs reach.
 
 ## Checked and not checked
 
@@ -692,6 +692,9 @@ Ran on 2026-12-27, on one machine with four processors that also ran other work,
 | Mirror with real git over HTTP | Create, move, delete, tag; a foreign push stays; `=` for a repeated push; the lease with the seen value works; the password is in no process list |
 | `schema.sql` with the column `follows.skipped`, each `UPDATE` in this file, `appendEvent` under `FOR NO KEY UPDATE`, the queries for `ref_log`, `stored_bytes` and an open removal | Same results on PostgreSQL 16.16 and SQLite 3.55.0. A finish with an old lease changes no row |
 | `git update-ref --stdin` with a tag object as a branch, and with a deletion that has an empty old value | Exit code 128, and no ref of the transaction is written |
+| A branch on a commit that the copy lacks: never written, or dropped 3 days ago and then gone with the weekly repack | Exit code 128, "trying to write ref … with nonexistent object" |
+| The same pack given twice to `git index-pack --stdin`, the first one 3 days old | Exit code 0, and the file keeps its old time. In the middle of a weekly repack, with the branch set to its commit right after: the repack deleted the pack, and the branch was broken. A pack with other bytes for the same commit stayed |
+| A weekly repack with a new commit on top of one that is 3 days old, no ref on either | Both stay, with all their objects |
 | `git ls-remote` with tags on trees | It shows ids and no types |
 | Clone of a repository whose `HEAD` names a branch that does not exist | "remote HEAD refers to nonexistent ref", and no files |
 | Low-speed limits, against a server that thinks for 35 s before it sends a pack or answers a push | 1,000 bytes/s over 15 s: clone and push end with "Operation too slow". The push also with 1 byte/s. Over 45 s: both work |
@@ -700,4 +703,4 @@ Ran on 2026-12-27, on one machine with four processors that also ran other work,
 
 Read on 2026-12-27: [NOTIFY](https://www.postgresql.org/docs/current/sql-notify.html) (version 19; it says nothing about locks at commit), [Read Committed](https://www.postgresql.org/docs/current/transaction-iso.html) (an update "does not see effects of those commands on other rows"), [git push](https://git-scm.com/docs/git-push), [nginx proxy_read_timeout](https://nginx.org/en/docs/http/ngx_http_proxy_module.html), [Prometheus text format](https://prometheus.io/docs/instrumenting/exposition_formats/), [Standard Webhooks](https://raw.githubusercontent.com/standard-webhooks/standard-webhooks/main/spec/standard-webhooks.md), [GitHub on webhooks](https://docs.github.com/en/webhooks/using-webhooks/best-practices-for-using-webhooks), [GitLab pull mirrors](https://docs.gitlab.com/user/project/repository/mirror/pull/) (every 30 minutes; it does not follow deletions).
 
-Not checked: a real GitHub or GitLab on either side, and their limits on a `git ls-remote` every minute; the whole follow or mirror job in code; the switch; the LFS step of both; the limits of 60 seconds, 10 minutes and one hour against a real forge; the encryption; the rules for a first push, archives and forks, which are text only; two real servers; `NOTIFY` on PostgreSQL 19; the thresholds for step 6; how long a forge shows commits that were pushed away.
+Not checked: the missing objects and the maintenance lock in the code of the server; a real GitHub or GitLab on either side, and their limits on a `git ls-remote` every minute; the whole follow or mirror job in code; the switch; the LFS step of both; the time limits against a real forge; the encryption; the rules for a first push, archives and forks, which are text only; two real servers; `NOTIFY` on PostgreSQL 19; the thresholds for step 6; how long a forge shows commits that were pushed away.

@@ -86,7 +86,7 @@ An object is readable in repository R when both are true:
 ```sql
 SELECT c2.size FROM lfs_objects l
 JOIN contents c2 ON c2.pool_id = l.pool_id AND c2.content_id = l.oid
-WHERE l.repo_id = ? AND l.oid = ? AND EXISTS (
+WHERE l.repo_id = $1 AND l.oid = $2 AND EXISTS (
   SELECT 1 FROM lfs_pointers p
     JOIN changeset_files cf ON cf.pool_id = p.pool_id AND cf.content_id = p.content_id
     JOIN changesets c ON c.pool_id = cf.pool_id AND c.changeset_id = cf.changeset_id
@@ -94,7 +94,7 @@ WHERE l.repo_id = ? AND l.oid = ? AND EXISTS (
     EXISTS (SELECT 1 FROM reached r WHERE r.repo_id = l.repo_id
             AND r.chain_id = c.chain_id AND r.depth >= c.depth)
     OR EXISTS (SELECT 1 FROM drafts d WHERE d.repo_id = l.repo_id
-            AND d.changeset_id = c.changeset_id AND d.expires_at > ?)))
+            AND d.changeset_id = c.changeset_id AND d.expires_at > $3)))   -- $3 now
 ```
 
 This took about 0.1 ms on SQLite with 300,000 changesets `[P]`. Rule 1 alone would keep a file readable after its branch is deleted. Rule 2 alone would let a stranger write a pointer to a hash they know. An object that fails either rule is "not found", with the same text for both.
@@ -106,15 +106,15 @@ How a row gets into `lfs_objects`:
 | Upload | The row is written after the full bytes were received and checked. The answer never says that the pool had them. |
 | `changeset_create` on an LFS path | The same, for the bytes in the call. |
 | `repo_fork` | One `INSERT … SELECT` copies the source's rows for which a pointer is reached by the **fork's** own `reached` rows. Objects of the source's drafts are not copied `[P]`. |
-| `land` from a fork into its source | For each pointer in the landed changesets, the source repository gets a row if the fork has one. It happens in the transaction of `moveRefs`, after the path rules. |
+| `changeset_combine`, `land` or `check_set` with `source_repo` | For each pointer in the changesets that this repository gets from the other one, it gets a row if the other one has one. It happens in the transaction that stores the new changesets or makes the source a draft here, and in `moveRefs`, after the path rules, for those that land with their own ids. |
 | Import | See "Import". |
 | Split of a pool | The rows stay with the repository. The split copies the objects they name, like other contents. |
 
-The job `expire` of `storage.md` calls the function of this part. Once a day it reads `lfs_objects` in pages, deletes each row that is older than 14 days, the life of a draft, and for which rule 2 is false, and calls `collect` with the content. The content goes when nothing else names it.
+The job `expire` of `storage.md` calls the function of this part. Once a day it reads `lfs_objects` in pages. It locks the row of the pool first, as `collect` does. Then it deletes each row that is older than 14 days, the life of a draft, and for which rule 2 is false, and calls `collect` with the content. The content goes when nothing else names it.
 
 ### The pointer rule
 
-A new changeset may contain a pointer only if this repository has the object. `CheckPointers(repo, changesets)` runs in `changeset_create`, in the `pre-receive` hook, and in a `land` between two repositories. It runs **before** the shortcut "this changeset exists already". For each changed file that is a pointer:
+A new changeset may contain a pointer only if this repository has the object. `CheckPointers(repo, changesets)` runs in `changeset_create`, in the `pre-receive` hook, and when `land` or `changeset_combine` takes changesets of another repository. It runs **before** the shortcut "this changeset exists already". For each changed file that is a pointer:
 
 1. R has a row in `lfs_objects` for the oid, and the size agrees: accept.
 2. The same pointer content is in a changeset that R already reaches: accept. This covers a revert in a repository whose import found the object missing.
@@ -125,6 +125,8 @@ A new changeset may contain a pointer only if this repository has the object. `C
 assets/logo.psd is a Git LFS pointer, but this repository does not have the object.
 Run: git lfs push --all <remote>
 ```
+
+In a call with `source_repo`, rule 1 also accepts a row of that repository, because the row is copied.
 
 Rule 3 is not a security hole: reading still needs a row, and a row needs the bytes.
 
@@ -139,9 +141,11 @@ The base is `https://<host>/<owner>/<name>.git/info/lfs`. This is where git-lfs 
 | `PUT …/objects/<oid>` | Stores the bytes | `write` |
 | `…/locks`, `…/locks/verify`, `…/locks/<id>/unlock` | 404 with a JSON message | any |
 
+An archived repository answers 403 to every upload, as to all other writes.
+
 **Batch.** Example:
 
-```json
+```http
 POST /acme/shop.git/info/lfs/objects/batch
 {"operation":"upload","transfers":["basic"],"ref":{"name":"refs/heads/main"},
  "objects":[{"oid":"4d7a…2393","size":12345}],"hash_algo":"sha256"}
@@ -204,7 +208,8 @@ git-lfs first tries `git-lfs-transfer`, which would carry the bytes over SSH. Th
 - `file_read` with `"lfs": true` reads the object instead. All limits on the size of a result stay. A large text file in LFS can then be read by lines. A file that is not a pointer is read as usual, so a caller can always send it.
 - `GET …/raw/<rev>/<path>?lfs=true` streams the object. Without the parameter it returns the pointer. The `ETag` is the hash of what is sent.
 - `dir_list` adds the same `lfs` field to an entry.
-- `available` is the read rule above.
+- `available` is the read rule above. If it is false, `file_read` and `raw` with `lfs` answer `not_found`: "the object of this pointer is not in this repository".
+- `GET …/archive/<rev>.tar?lfs=true` puts objects in place of pointers. This is what a runner gets, because tests need the real files (`checks.md`). A pointer whose object is not available stays a pointer in the tar. An object that a removal blocks, or that cannot be read, breaks the connection.
 
 ### How an agent writes a large file
 
@@ -218,11 +223,11 @@ An ordinary content in a changeset may have at most 100 MiB. A larger one is ref
 
 ### Import
 
-`tal import <url>` brings the objects as well:
+From step 5 on, `tal import <url>` brings the objects as well. Before that, its report only counts the pointers.
 
 1. After the fetch and the conversion, and before the branches move, list the oids of new pointers that this repository has no row for, and those still missing from earlier runs.
 2. Ask `<url>.git/info/lfs/objects/batch` for them, 100 at a time, with the credential of the import.
-3. Download each object. The link may lead to another host, such as object storage. So: only `https`; every connection and every redirect goes through the outgoing proxy of `import.md`, which checks the address; at most 3 redirects; the import credential goes only to the host of the import URL; the fields in `header` go only to the host of that `href`.
+3. Download each object. The link may lead to another host, such as object storage. So: only `https`; the HTTP client dials with `Outgoing.Dial` of `import.md`, which checks the address of every connection, redirects included; at most 3 redirects; the import credential goes only to the host of the import URL; the fields in `header` go only to the host of that `href`.
 4. Check size and hash, store, and add the row. Eight downloads run at once. The bytes count for the account that started the import.
 5. An object that the source does not have is reported and does not stop the import. A changeset that names it is stored as it is.
 
@@ -275,7 +280,7 @@ A submodule entry is a path with mode 4 and a commit id of **another** repositor
 |---|---|
 | `git clone` | Leaves an empty directory. `--recurse-submodules` clones the others, each with its own request and its own rights. |
 | `tal checkout` | Writes an empty directory. The person runs `git clone` for the submodule. |
-| `tree`, the tar for runners | An empty directory. |
+| The archive over HTTP, also for runners | An empty directory. |
 
 One token can cover several repositories, so a CI token needs `read` on each submodule's repository.
 
@@ -299,11 +304,14 @@ This happens to the files of `changeset_create`, and to those that a caller send
 // Attributes returns one map for each path: attribute name to "set", "unset", "unspecified" or the value.
 // files holds each .gitattributes file of the tree that lies above one of the paths, by its path.
 func Attributes(ctx context.Context, files map[string][]byte, paths [][]byte, names ...string) ([]map[string]string, error)
+
+// SlowError is the error when git was killed. Path is the first path that has no answer.
+type SlowError struct{ Path []byte }
 ```
 
 1. No files: every attribute is `unspecified`. No process runs.
 2. Write the files into an empty temporary directory, at the same places. More than 1 MiB in all is `too_large`. Paths were validated before, so none can leave the directory.
-3. Run once, with the paths on standard input:
+3. Run once, with the paths on standard input and a pipe as standard output. Into a pipe, git sends the answer for each path at once; into a file, nothing had arrived when git was killed `[P]`.
 
 ```
 GIT_ATTR_NOSYSTEM=1 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
@@ -311,7 +319,7 @@ git --git-dir=<shared empty repository> --work-tree=. -c core.attributesFile=/de
     check-attr -z --stdin <names>
 ```
 
-4. Kill the process after 5 seconds. The answer is then `invalid`: "a pattern in `.gitattributes` is too slow". The user writes the patterns, and git has no limit for them: a line of 160 bytes with `**/a/` 30 times ran longer than 5 seconds on one long path `[P]`.
+4. Kill the process after 5 seconds. The answer is then `invalid` with the reason `attributes_slow` and the first path that git did not answer (`writing.md`). The user writes the patterns, and git has no limit for them: a line of 160 bytes with `**/a/` 30 times ran longer than 5 seconds on one long path `[P]`.
 
 **Storing a file**, after the new tree is known and before contents are stored:
 
@@ -351,7 +359,7 @@ func ToStored(a map[string]string, b, parent []byte) []byte {
 
 `working-tree-encoding` needs nothing: git stores UTF-8, and a tool sends UTF-8. `ident` and filters other than `lfs` are ignored; the server runs no filter program.
 
-**Names that differ only in case.** `README` and `readme` in one directory break a clone on macOS and Windows. `changeset_create` and `land` compare each **new** path, part by part, with the other names in the same directory of the new tree. The comparison is the access part's: Unicode case folding and NFC. A clash is `invalid` in `changeset_create`, and a `conflict` with kind `case` in `land`, because two harmless changes can meet there. Both answers name the two paths. Pairs that exist already do not matter. A plain `git push` is not checked: a project for Linux only may want such a pair, and it can push it.
+**Names that differ only in case.** `README` and `readme` in one directory break a clone on macOS and Windows. `changeset_create` and `land` compare each **new** path, part by part, with the other names in the same directory of the new tree. The comparison is `FoldPath` of `access.md`: Unicode case folding and NFC. A clash is `invalid` in `changeset_create`, and a `conflict` with kind `case` in `land`, because two harmless changes can meet there. Both answers name the two paths. Pairs that exist already do not matter. A plain `git push` is not checked: a project for Linux only may want such a pair, and it can push it.
 
 ## Files that are not text
 
@@ -415,7 +423,7 @@ Everything a person does here works with stock git and git-lfs. `tal` is never n
 - **Asking whether a content exists.** An upload always takes all bytes. The batch answer depends only on this repository.
 - **A wrong size.** The size in a pointer is a claim. Limits count received bytes. Rule 1 compares it with the real one.
 - **Downloaded files as web pages.** A user can store HTML. `nosniff` and `application/octet-stream` keep a browser from running it on our host.
-- **SSRF through an import.** A hostile LFS server can answer with `href: https://169.254.169.254/`. The proxy checks the address of every connection.
+- **SSRF through an import.** A hostile LFS server can answer with `href: https://169.254.169.254/`. `Outgoing.Dial` checks the address of every connection.
 - **Stealing the import credential.** It is never sent to a host other than the import host.
 - **`.lfsconfig`** can send a client's uploads to another server. git-lfs allows it by design. A forge product can guard this file with a path rule.
 - **`git` child processes** get validated paths on standard input, never as arguments, and a fixed environment. `check-attr` has a time limit, because a pattern of the caller decides how long it runs.
@@ -447,21 +455,6 @@ Everything a person does here works with stock git and git-lfs. `tal` is never n
 10. `README` and `readme`: refused in one changeset, and by `land` when two drafts bring one each.
 11. A PNG round trip with `from`, `content_id` and `delete`: the content id of the image never changes.
 
-## Needs from other parts
-
-- **storage:** the function that inserts a content fills `lfs_pointers`. `expire` calls the function of this part. `collect` keeps a content that `lfs_objects` names. `repo_fork` copies rows, and a split of a pool copies the objects, as in "How a row gets into `lfs_objects`".
-- **git side:** the SSH command `git-lfs-authenticate`, and exit status 127 for `git-lfs-transfer`. `CheckPointers` and the limit of 100 MiB in `pre-receive`.
-- **import:** it calls the LFS client of this part after the conversion and before the branches move, and lists missing objects in its report. The proxy carries these connections.
-- **checks:** `tree` takes `lfs=true` and then puts objects in place of pointers. The runner asks for it by default, because tests need the real files.
-- **merging:** the case check in `land`, and the strict check for the files in `resolve`.
-- **checkout:** it asks for `crlf` as well and calls `ToStored`. It writes objects in place of pointers, and empty directories for submodules.
-- **quality:** `Attributes` and the strict check get no `fault.Point`, because they write nothing that stays. Two rules: `lfs_pointer_size`, below, with the damage "insert a pointer row for a large content"; and in the byte rules, for each content under 1,024 bytes, `ParsePointer` gives exactly its row in `lfs_pointers`, or there is none.
-
-```sql
--- lfs_pointer_size
-SELECT p.content_id, c.size FROM lfs_pointers p JOIN contents c ON c.pool_id=p.pool_id AND c.content_id=p.content_id WHERE c.size>=1024;
-```
-
 ## Checked and not checked
 
 Run on 2026-12-27 with git 2.43.0, git-lfs 3.8.1, Go 1.27.5, `modernc.org/sqlite` 1.64.0, on a machine under heavy load from other work:
@@ -471,7 +464,7 @@ Run on 2026-12-27 with git 2.43.0, git-lfs 3.8.1, Go 1.27.5, `modernc.org/sqlite
 - `ToStored` as printed above against `git add`: 12,400 cases with 31 settings, among them the forms of `crlf` and `text=input`; 4,385 converted, 0 different. `git check-attr`: 3 to 5 ms for one process, 52 ms for 12,400 paths. The slow pattern: killed after 5 s.
 - `git index-pack --strict` on twelve `.gitmodules` files, and on packs with several files that each have their own tree, one of them bad.
 - Relative submodule URLs over HTTP, from the same owner and from a fork.
-- The read rule, then still without the test of `expires_at`, and the copy for a fork, on the tables of `schema.sql` in SQLite with 300,000 changesets, and in PostgreSQL 16.16 with 200,000 (0.35 ms, from the client). The present text of the rule and `lfs_pointer_size` ran on both databases with a few rows.
+- The read rule, then still without the test of `expires_at`, and the copy for a fork, on the tables of `schema.sql` in SQLite with 300,000 changesets, and in PostgreSQL 16.16 with 200,000 (0.35 ms, from the client). The present text of the rule and the rule `lfs_pointer_size` of `quality.md` ran on both databases with a few rows.
 
 Read on 2026-12-27: the LFS documents `batch.md`, `basic-transfers.md`, `authentication.md`, `server-discovery.md`, `locking.md`, `spec.md` and parts of the client's source, all at version 3.8.1 (https://github.com/git-lfs/git-lfs/tree/v3.8.1/docs). GitLab's page on missing objects and `.lfsconfig` (https://docs.gitlab.com/topics/git/lfs/troubleshooting/). GitHub's refusal, error GH008, was seen only in search results and forum posts.
 

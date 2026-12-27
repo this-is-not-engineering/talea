@@ -9,7 +9,7 @@ The tests of each part stay in the file of that part. This file does not repeat 
 | Decision | Why | Alternative refused |
 |---|---|---|
 | Plain `go test ./...` with the standard library | One command for people, agents and CI. The tests need `git` and the PostgreSQL programs, and no service that somebody must start first. | *A test framework:* nothing here needs one. *A container for each database:* it needs a container engine in every sandbox. |
-| The test starts a PostgreSQL of its own from the installed programs | 0.8 s at the start, then 0.05 s for each fresh database, also as root `[P]` | `embedded-postgres`, which `proposal.md` names. It downloads the same programs from a third place, and is one more dependency. |
+| The test starts a PostgreSQL of its own from the installed programs | 0.8 s at the start, then 0.05 s for each fresh database, also as root `[P]` | The module `embedded-postgres`. It downloads the same programs from a third place, and is one more dependency. |
 | A missing PostgreSQL or a too old git is a **failure**, not a skip | A skipped half of the suite looks green. | `t.Skip` |
 | The test program is also `tal`: it starts itself as the server, and git starts it as the hook | The tests kill a real process and use the real `main`. No second build is needed `[P]`. | A server inside the test process. It cannot be killed. |
 | A named point in the code calls a hook that is `nil` outside tests | `kill -9` at an exact place, not at a random time. The released program has no way to turn it on. | *Build tags:* then we test another program. *Random kills only:* they hit a window of a millisecond by luck. Random kills stay as an addition. |
@@ -21,20 +21,22 @@ The tests of each part stay in the file of that part. This file does not repeat 
 
 ## Packages and the order of work
 
-The module has ten packages of its own and one generated package. A package may import only those above it. A test runs `go list -deps` and checks this.
+The module has ten packages of its own and one generated package. A package may import only those above it. A test runs `go list -deps` and checks this. A second test searches all string literals outside `store` for `FROM`, `JOIN`, `INTO` or `UPDATE`, followed by the name of a native table (`storage.md`), and allows none.
+
+The module path is `github.com/this-is-not-engineering/talea`. `go.mod` and `go_package` in `internal.proto` use it, and `go get` loads the public package from `github.com/this-is-not-engineering/talea/client`. Names such as `internal/store` in these files are relative to it.
 
 | Package | Holds | Main text |
 |---|---|---|
-| `internal/format` | Ids, encoder, decoder, tree application, git bytes, checks of paths, refs and idents, erasure. No files, no SQL. The client uses it too. | `format.md` |
+| `internal/format` | `ID` and `RowID`, encoder, decoder, tree application, git bytes, checks of paths, refs and idents, erasure, `ToStored`, `ParsePointer`. No files, no SQL. The client uses it too. | `format.md`, `large-files.md` |
 | `internal/fault` | `Point(name)` and `Hook`. Ten lines. | here |
 | `internal/db` | Open either database, the transaction helper, migrations, `schema.sql` | `storage.md` |
-| `internal/access` | Accounts, tokens, grants, ref and path rules, limits. Its checks take the open transaction. | `access.md` |
-| `internal/store` | Contents, changesets, trees, `reached`, `moveRefs`, events, jobs, collector, backup, the rules for `tal verify`. The only package whose code names the tables of the native store (`fallback.md`). | `storage.md`, `events.md` |
+| `internal/access` | Accounts, tokens, grants, limits, and the checks of ref and path rules. The checks take the open transaction. | `access.md` |
+| `internal/store` | Contents, changesets, trees, `reached`, `moveRefs`, events, jobs, collector, backup, the rules for `tal verify`. The repository and rule operations, such as `repo_create` and `rule_set`, because they write an event in the same transaction. The only package whose code names the tables of the native store (`fallback.md`). | `storage.md`, `events.md` |
 | `internal/read` | Diff, blame, search, archive, and the calls for history and ancestry. Its queries are functions of `store`. | `reading.md` |
-| `internal/gitcopy` | Runs git programs. Writes objects, `syncCopy`, repack, snapshots, import and follow, hooks. The only package that knows the layout of the git copy. | `servers.md`, `events.md` |
-| `internal/merge` | `combine`, `land`, versions of a change | `merging.md` |
+| `internal/gitcopy` | Runs git programs. Writes objects, `syncCopy`, repack, snapshots, `Convert` for push and import, follow, the git protocols and hooks, `Attributes`, the strict check. The only package that knows the layout of the git copy. | `servers.md`, `git-side.md`, `import.md`, `events.md` |
+| `internal/merge` | `Create`, `ApplyEdits`, `combine`, `land`, versions of a change | `writing.md`, `merging.md` |
 | `internal/api` | The table of operations, HTTP, MCP, the OpenAPI text | the operation tables |
-| `internal/server` | Configuration, start and stop, homes, gRPC, git over HTTPS and SSH, the job loop | `servers.md` |
+| `internal/server` | Configuration, start and stop, homes, gRPC, the listeners for HTTPS and SSH, the job loop | `servers.md` |
 | `internal/internalpb` | Generated from `internal.proto` | |
 
 Beside them: `cmd/tal` (the program), `client` (the public Go package, generated from the operation table), `internal/taltest` (test helpers), and `tools/` (load, build, comparison scripts). Large files, removal and required checks are files inside `store`, `gitcopy` and `api`. They become packages only if they get too large to read.
@@ -42,11 +44,11 @@ Beside them: `cmd/tal` (the program), `client` (the public Go package, generated
 | Step | Built, in this order | Depends on | Ready when somebody can |
 |---|---|---|---|
 | 0 | `format` with the vectors. `db` with `schema.sql`. In `store` only `Readable`, `advance`, `release` and the row writers. `taltest`. | | run the vectors, and ask two forks "who can read what" on both databases |
-| 1 | `fault`. The rest of the `store` write path without moves, uploads, jobs, expiry. `access` with tokens. `read` for one revision. `api`, `server`, `cmd/tal`. Backup, restore, verify. | 0 | let an agent create and read a changeset over MCP |
+| 1 | `fault`. The rest of the `store` write path, but no moves. Uploads, jobs, expiry. `repo_create`, `repo_get`, `repo_list`. `access` with tokens. `read` for one revision. `gitcopy` with `Attributes` and the strict check. `merge` with `Create` and `ApplyEdits`. `api`, `server`, `cmd/tal`. Backup, restore, verify. | 0 | let an agent create and read a changeset over MCP |
 | 2 | `moveRefs`, `landed`, events. `gitcopy`: object writer, `syncCopy`, clone and fetch. `merge` with `combine` and `land`. The rest of `read`. Path rules. Metrics. `tools/load`. | 1 | land a change and `git clone` it |
-| 3 | Import, repeated import, follow. Then the freeze and the decision. | 2 | import a real repository |
-| 4 | Hooks, push over HTTPS, then SSH. `ref_set`. Repack and prune. The outgoing mirror. | 3 | push from an editor |
-| 5 | Checks. Forks and repository operations. `merge`, `squash`, `pick`, `revert`, names of changes. Large files. Sign-in. Removal. Then `v1` and `client`. | 4 | build a small forge product outside this project |
+| 3 | `Convert`, import, repeated import, follow. Then the freeze and the decision. | 2 | import a real repository |
+| 4 | Hooks, push over HTTPS, then SSH. `ref_set`. Repack and prune. | 3 | push from an editor |
+| 5 | Checks. The outgoing mirror. Forks and the other repository operations. `merge`, `squash`, `pick`, `revert`, names of changes. Large files. Sign-in. Removal. Then `v1` and `client`. | 4 | build a small forge product outside this project |
 | 6 | Bucket, homes, several servers. Then the pack cache, read copies and the checkout client, each only when its own gate says so. | 5 | lose a server and go on |
 
 **These are needed before their feature,** because later is too late or much dearer: `pools.salt_key` and `repo_id` in step 0; `fault` points and the rules in step 1, with the first transaction; `rewrites` and `landed` in step 2; the table `erased` before the freeze.
@@ -87,7 +89,7 @@ func EachDB(t *testing.T, f func(t *testing.T, dsn string))
 - **PostgreSQL:** one server for each test program, started when the first test asks. `initdb --locale=C -E UTF8`, a unix socket in a temporary directory, no TCP port. The schema is loaded once into a database `tpl`. Each test gets `CREATE DATABASE t<n> TEMPLATE tpl`.
 - The programs come from `PATH`, or else from the newest `/usr/lib/postgresql/*/bin`.
 - PostgreSQL refuses root, and sandboxes of agents often run as root. Then the child gets the uid of the account `postgres`, with `SysProcAttr.Credential`.
-- `fsync` stays on. The server refuses to start without it, and a test must not need a door around that.
+- `fsync` stays on. The server refuses to start without it, and the tests get no way to switch this check off.
 
 **No process may stay behind.** A small shell starts PostgreSQL and then reads a pipe that the test holds. When the test ends in any way, the pipe closes:
 
@@ -98,7 +100,7 @@ cat >/dev/null; kill -INT $p; wait $p; rm -rf "$dir"
 
 After `kill -9` of the test program, PostgreSQL and its directory were gone within two seconds `[P]`.
 
-Writing each test for both is worth its small cost. In the probe one query used `min()` on a `BYTEA` column. SQLite ran it and PostgreSQL 16 has no such function `[P]`.
+Writing each test for both is worth its small cost. In the probe one query used `min()` on a `BYTEA` column. SQLite ran it and PostgreSQL 16 has no such function `[P]`. A test of query plans makes its pool **after** `ANALYZE`, because a new pool is where PostgreSQL chose badly (`storage.md`).
 
 ### Git
 
@@ -120,7 +122,7 @@ Without `TAL_TEST_REPOS` the tests on public repositories skip, so that `go test
 1. `internal/format` reads the file and checks every list in both directions. It gives the `git_*` values also to the installed git.
 2. The test prints the bytes that differ. It never writes the file. A flag that updates vectors would make a wrong id right.
 3. Until the freeze, a change of the file is a normal change with a review. The freeze is one commit that sets `"frozen": true` and stores the SHA-256 of each line in `frozen.txt`. From then on a test refuses a missing or changed line. New lines are allowed.
-4. The answers of the operations have golden files too, in `internal/api/testdata/`: one request and one answer for each operation and each error. The size limit of the tool list (`reading.md`) is tested there.
+4. The answers of the operations have golden files too, in `internal/api/testdata/`: one request and one answer for each operation and each error, on `/v1` and over MCP. The size limit of the tool list (`reading.md`) is tested there.
 
 ### Fuzz targets
 
@@ -137,7 +139,7 @@ Each target has its seeds in `testdata/fuzz/`. A plain `go test` runs the seeds,
 | `FuzzHunks` | `merge` | All hunks as `branch` give one side, as `change` the other |
 | `FuzzPathInOut`, `FuzzCursor`, `FuzzGlob` | `api` | Round trip. A changed cursor is `invalid`. |
 | `FuzzRequest` | `api` | Any JSON to any operation: an error code of the fixed list, never a panic |
-| `FuzzPointer` | `store` | LFS pointer: same verdict as git-lfs on the seeds |
+| `FuzzPointer` | `format` | LFS pointer: same verdict as git-lfs on the seeds |
 
 A found input goes into the seeds in the same commit as the repair.
 
@@ -194,18 +196,18 @@ The probe did this with 12 points, a real git copy and real pushes. In three com
 | `copy.deletes_done`, `copy.refs_set`, `move.shown` | Half of the refs; all refs, event hidden; all done, no answer sent | 2 |
 | `import.batch`, `import.before_refs` | Changesets that only drafts hold | 3 |
 | `rebuild.temp_ready`, `rebuild.renamed` | A new copy under a temporary name; the renamed copy | 3 |
-| `follow.moves_done`, `follow.mode_set` | Refs moved, state not; `following` together with `out` | 3, 4 |
+| `follow.moves_done`, `follow.mode_set` | Refs moved, state not; `following` together with `out` | 3, 5 |
 | `push.accepted`, `push.between_refs` | Changesets as drafts, no ref; one of two refs moved | 4 |
 | `fork.committed` | A repository without a git copy | 5 |
 | `split.batch`, `split.before_switch` | Half a pool | 5 |
 | `removal.scan`, `removal.rewrite`, `removal.copies`, `removal.in_switch`, `removal.open_renamed`, `removal.purge_files` | As in `removal.md` | 5 |
 | `snapshot.put`, `home.claimed`, `home.given` | Files without a row; a home without a copy; a home that moved | 6 |
 
+`Attributes` and the strict check have no point, because they write nothing that stays.
+
 Git's own programs are killed too: the test kills the process group of a running `receive-pack`, `index-pack` or `repack`, and the server must go on.
 
-**A late git process.** When the server is killed, a `git update-ref` that it started lives on. It can write after the next server has repaired the copy. In the probe a branch that had been deleted came back in the copy. `event_shown` was equal to `event_no`, so no later repair would look for it `[P]`. The two protections in `servers.md` do not help here. The old value "does not exist" was true again after the deletion, and a process that has already started follows its directory through a rename. systemd and a container kill such a process; a start by hand does not.
-
-The repair is small: every `git update-ref` inherits the open lock file of `data_dir` (`cmd.ExtraFiles`). The lock ends only when the last of them has ended, and the new server waits for it. With this the fault was gone `[P]`. A test holds back `git update-ref` with a wrapper in `PATH`, kills the server, and checks the refs.
+**A late git process.** When the server is killed, a `git update-ref` that it started may live on. In the probe it wrote after the next server had repaired the copy, and a deleted branch came back. `event_shown` was equal to `event_no`, so no later repair would look for it `[P]`. `servers.md` has the answer: every program that writes refs inherits the lock file of `data_dir`, and the next server waits for that lock. With this the fault was gone `[P]`. The test holds back `git update-ref` with a wrapper in `PATH`, kills the server, and checks the refs.
 
 **Power loss.** `kill -9` does not lose what the kernel has in memory, so it cannot find a missing `fsync`. Before the end of step 3, and after each change in how files are written: run the load in a virtual machine that can be thrown away, and write `b` to `/proc/sysrq-trigger`. The kernel then restarts at once and writes nothing. The client runs on another machine and keeps the ledger. Do it 20 times on each database.
 
@@ -222,6 +224,8 @@ The repair is small: every `git update-ref` inherits the open lock file of `data
 | A change of `ref_rules` before commit | A land | The land sees the new rule |
 | `removal.in_switch` | A create on a rewritten parent | The create runs again with the new git id |
 | Home stopped inside `moveRefs` | Another server claims the home | The old write is refused |
+| `move.in_tx` of a `land`, a `ref_set`, an import and a push, one after the other. Each brings a commit that is in the copy for two days and that no ref reaches | The weekly repack | The repack waits for the maintenance lock (`servers.md`). Afterwards `git fsck --connectivity-only` finds nothing missing |
+| The weekly repack, held by a wrapper for `git` in `PATH` | A `land` of such a commit, and a `land` with new objects only | The first one is `unavailable` after 10 seconds. The second one lands, and its objects stay |
 
 ## The rules
 
@@ -229,130 +233,175 @@ Three lists. `tal verify` runs the first two. The third needs to know what clien
 
 ### Rows
 
-They are one Go slice, `store.Rules`, of a name and a statement. The text below ran on both databases `[P]`. Each statement must return no row; the first two columns of a returned row name the object.
+They are one Go slice, `store.Rules`, of a name, a damage and a statement. Each statement must return no row; the first two columns of a returned row name the object. After the name stands the damage: the statement with which the test breaks good data, so that the rule must report it. All of this text ran on both databases `[P]`.
 
 ```sql
--- move_numbers
-SELECT r.repo_id, r.move_no FROM repos r WHERE r.mode<>'deleted' AND
+-- move_numbers        UPDATE repos SET move_no=move_no+1
+SELECT r.repo_id, r.move_no FROM repos r WHERE r.mode<>'purging' AND
   (r.move_no <> (SELECT count(*) FROM ref_moves m WHERE m.repo_id=r.repo_id)
    OR r.move_no <> (SELECT COALESCE(max(m.move_no),0) FROM ref_moves m WHERE m.repo_id=r.repo_id));
--- event_numbers
+-- event_numbers       DELETE FROM events WHERE event_no=3
 SELECT repo_id, event_no FROM (
   SELECT repo_id, event_no, lead(event_no) OVER (PARTITION BY repo_id ORDER BY event_no) AS nxt FROM events) e
   WHERE nxt <> event_no+1 AND nxt <= event_no+1000000;
--- event_last
-SELECT r.repo_id, r.event_no FROM repos r WHERE r.mode<>'deleted' AND
+-- event_last          UPDATE repos SET event_no=event_no+1
+SELECT r.repo_id, r.event_no FROM repos r WHERE r.mode<>'purging' AND
   r.event_no <> (SELECT COALESCE(max(e.event_no),0) FROM events e WHERE e.repo_id=r.repo_id)
   AND r.event_no < 1000000 + (SELECT COALESCE(max(e.event_no),0) FROM events e WHERE e.repo_id=r.repo_id);
--- event_shown
-SELECT r.repo_id, r.event_shown FROM repos r WHERE r.event_shown < 0 OR r.event_shown > r.event_no
-  OR (r.event_shown < r.event_no AND NOT EXISTS (SELECT 1 FROM events e WHERE e.repo_id=r.repo_id AND e.event_no=r.event_shown+1 AND e.move_no IS NOT NULL));
--- event_of_move
-SELECT m.repo_id, m.move_no FROM ref_moves m WHERE
-  m.move_no >= (SELECT min(e.move_no) FROM events e WHERE e.repo_id=m.repo_id)
-  AND 1 <> (SELECT count(*) FROM events e WHERE e.repo_id=m.repo_id AND e.move_no=m.move_no);
--- event_order
+-- event_shown         UPDATE repos SET event_shown=event_no+1
+SELECT r.repo_id, r.event_shown FROM repos r WHERE r.mode<>'purging' AND (r.event_shown < 0 OR r.event_shown > r.event_no
+  OR (r.event_shown < r.event_no AND NOT EXISTS (SELECT 1 FROM events e WHERE e.repo_id=r.repo_id AND e.event_no=r.event_shown+1 AND e.move_no IS NOT NULL)));
+-- event_of_move       UPDATE events SET move_no=NULL WHERE move_no=2
+SELECT m.repo_id, m.move_no FROM ref_moves m
+  JOIN (SELECT repo_id, min(move_no) AS first FROM events GROUP BY repo_id) f ON f.repo_id=m.repo_id AND m.move_no>=f.first
+  LEFT JOIN (SELECT repo_id, move_no, count(*) AS n FROM events WHERE move_no IS NOT NULL GROUP BY repo_id, move_no) e
+    ON e.repo_id=m.repo_id AND e.move_no=m.move_no WHERE e.n IS DISTINCT FROM 1;
+-- event_order         UPDATE events SET move_no=CASE move_no WHEN 1 THEN 2 ELSE 1 END WHERE move_no IN (1,2)
 SELECT repo_id, event_no FROM (
   SELECT repo_id, event_no, move_no, lag(move_no) OVER (PARTITION BY repo_id ORDER BY event_no) AS prv FROM events WHERE move_no IS NOT NULL) e
   WHERE prv >= move_no;
--- move_chain
+-- move_chain          UPDATE ref_moves SET old_id=new_id WHERE move_no=2
 SELECT repo_id, move_no FROM (
   SELECT repo_id, move_no, old_id, lag(new_id) OVER (PARTITION BY repo_id, ref ORDER BY move_no) AS prv FROM ref_moves) m
-  WHERE old_id IS DISTINCT FROM prv AND NOT EXISTS (SELECT 1 FROM repos r WHERE r.repo_id=m.repo_id AND r.mode='deleted');
--- ref_is_last_move
+  WHERE old_id IS DISTINCT FROM prv AND NOT EXISTS (SELECT 1 FROM repos r WHERE r.repo_id=m.repo_id AND r.mode='purging');
+-- ref_is_last_move    DELETE FROM refs
 SELECT l.repo_id, l.ref FROM (
   SELECT m.repo_id, m.ref, m.move_no, m.new_id, m.new_tag_id, row_number() OVER (PARTITION BY m.repo_id, m.ref ORDER BY m.move_no DESC) AS n FROM ref_moves m) l
   LEFT JOIN refs r ON r.repo_id=l.repo_id AND r.name=l.ref
   WHERE l.n=1 AND ((l.new_id IS NULL AND r.name IS NOT NULL) OR (l.new_id IS NOT NULL AND
     (r.name IS NULL OR r.changeset_id<>l.new_id OR r.move_no<>l.move_no OR r.tag_id IS DISTINCT FROM l.new_tag_id)))
   UNION ALL SELECT r.repo_id, r.name FROM refs r JOIN repos o ON o.repo_id=r.repo_id
-  WHERE o.mode<>'deleted' AND NOT EXISTS (SELECT 1 FROM ref_moves m WHERE m.repo_id=r.repo_id AND m.ref=r.name);
--- ref_inside_ref
+  WHERE o.mode<>'purging' AND NOT EXISTS (SELECT 1 FROM ref_moves m WHERE m.repo_id=r.repo_id AND m.ref=r.name);
+-- ref_inside_ref      INSERT INTO refs SELECT repo_id, name || '/x', pool_id, changeset_id, NULL, move_no FROM refs
 SELECT a.repo_id, a.name FROM refs a JOIN refs b ON b.repo_id=a.repo_id AND b.name > a.name || '/' AND b.name < a.name || '0';
--- landed_ref
+-- landed_ref          UPDATE landed SET ref='refs/heads/other'
 SELECT l.repo_id, l.move_no FROM landed l JOIN ref_moves m ON m.repo_id=l.repo_id AND m.move_no=l.move_no WHERE m.ref<>l.ref OR m.new_id IS NULL;
--- parent_positions
+-- parent_positions    UPDATE changeset_parents SET position=1
 SELECT p.changeset_id, count(*) FROM changeset_parents p GROUP BY p.pool_id, p.changeset_id HAVING max(p.position)<>count(*)-1 OR min(p.position)<>0;
--- generation
+-- generation          UPDATE changesets SET generation=generation+1 WHERE depth=2
 SELECT c.changeset_id, c.generation FROM changesets c WHERE c.generation <> 1 + COALESCE(
   (SELECT max(q.generation) FROM changeset_parents p JOIN changesets q ON q.pool_id=p.pool_id AND q.changeset_id=p.parent_id WHERE p.pool_id=c.pool_id AND p.changeset_id=c.changeset_id),0);
--- depth_and_chain
+-- depth_and_chain     UPDATE changesets SET depth=depth+100 WHERE depth=3
 SELECT c.changeset_id, c.depth FROM changesets c
   LEFT JOIN changeset_parents p ON p.pool_id=c.pool_id AND p.changeset_id=c.changeset_id AND p.position=0
   LEFT JOIN changesets q ON q.pool_id=p.pool_id AND q.changeset_id=p.parent_id
   LEFT JOIN changesets b ON b.pool_id=c.pool_id AND b.chain_id=c.chain_id AND b.depth=c.depth-1
   WHERE c.depth <> 1+COALESCE(q.depth,0) OR (b.changeset_id IS NOT NULL AND b.changeset_id IS DISTINCT FROM q.changeset_id)
     OR (q.chain_id = c.chain_id AND b.changeset_id IS NULL);
--- root_tree
+-- root_tree           UPDATE changesets SET tree_id=changeset_id WHERE depth=2
 SELECT c.changeset_id, c.depth FROM changesets c WHERE NOT EXISTS (SELECT 1 FROM trees t WHERE t.pool_id=c.pool_id AND t.tree_id=c.tree_id);
--- tree_base
+-- tree_base           UPDATE trees SET base_depth=4
 SELECT t.tree_id, t.base_depth FROM trees t LEFT JOIN trees b ON b.pool_id=t.pool_id AND b.tree_id=t.base_id
   WHERE t.base_depth <> CASE WHEN t.base_id IS NULL THEN 0 ELSE b.base_depth+1 END OR t.base_depth>31;
--- reached
+-- reached             UPDATE reached SET depth=depth-1
 WITH RECURSIVE a(repo_id, pool_id, id) AS (
     SELECT repo_id, pool_id, changeset_id FROM refs
     UNION SELECT a.repo_id, a.pool_id, p.parent_id FROM a CROSS JOIN changeset_parents p WHERE p.pool_id=a.pool_id AND p.changeset_id=a.id),
   w AS (SELECT a.repo_id, c.chain_id, max(c.depth) AS depth FROM a CROSS JOIN changesets c WHERE c.pool_id=a.pool_id AND c.changeset_id=a.id GROUP BY a.repo_id, c.chain_id)
   SELECT w.repo_id, w.chain_id FROM w LEFT JOIN reached h ON h.repo_id=w.repo_id AND h.chain_id=w.chain_id WHERE h.depth IS DISTINCT FROM w.depth
   UNION ALL SELECT h.repo_id, h.chain_id FROM reached h LEFT JOIN w ON h.repo_id=w.repo_id AND h.chain_id=w.chain_id WHERE w.depth IS NULL;
--- unowned_changeset
+-- unowned_changeset   DELETE FROM drafts
 SELECT c.changeset_id, c.depth FROM changesets c WHERE
   NOT EXISTS (SELECT 1 FROM changeset_parents p WHERE p.pool_id=c.pool_id AND p.parent_id=c.changeset_id)
   AND NOT EXISTS (SELECT 1 FROM refs r WHERE r.pool_id=c.pool_id AND r.changeset_id=c.changeset_id)
   AND NOT EXISTS (SELECT 1 FROM drafts d WHERE d.pool_id=c.pool_id AND d.changeset_id=c.changeset_id)
-  AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.kind='collect');
--- unowned_tree
+  AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.kind IN ('collect','split_pool'));
+-- unowned_tree        DELETE FROM changeset_trees
 SELECT t.tree_id, t.base_depth FROM trees t WHERE
   NOT EXISTS (SELECT 1 FROM changeset_trees c WHERE c.pool_id=t.pool_id AND c.tree_id=t.tree_id)
   AND NOT EXISTS (SELECT 1 FROM trees b WHERE b.pool_id=t.pool_id AND b.base_id=t.tree_id)
-  AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.kind='collect')
+  AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.kind IN ('collect','split_pool'))
   AND NOT EXISTS (SELECT 1 FROM removals r WHERE r.pool_id=t.pool_id AND r.state='running');
--- unowned_content
+-- unowned_content     DELETE FROM changeset_files
 SELECT t.content_id, t.size FROM contents t WHERE
   NOT EXISTS (SELECT 1 FROM changeset_files f WHERE f.pool_id=t.pool_id AND f.content_id=t.content_id)
   AND NOT EXISTS (SELECT 1 FROM uploads u WHERE u.pool_id=t.pool_id AND u.content_id=t.content_id)
   AND NOT EXISTS (SELECT 1 FROM lfs_objects l WHERE l.pool_id=t.pool_id AND l.oid=t.content_id)
-  AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.kind='collect')
+  AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.kind IN ('collect','split_pool'))
   AND NOT EXISTS (SELECT 1 FROM removals r WHERE r.pool_id=t.pool_id AND r.state='running');
--- home_row
+-- home_row            UPDATE homes SET epoch=0
 SELECT r.repo_id, 0 FROM repos r LEFT JOIN homes h ON h.repo_id=r.repo_id WHERE h.repo_id IS NULL OR h.epoch<1;
--- removing_mode
+-- removing_mode       UPDATE repos SET mode='removing'
 SELECT r.repo_id, 0 FROM repos r WHERE (r.mode='removing') <> EXISTS (
   SELECT 1 FROM removal_repos x JOIN removals m ON m.removal_id=x.removal_id
   WHERE x.repo_id=r.repo_id AND x.state<>'open' AND x.old_mode<>'deleted' AND m.state IN ('blocked','running'));
--- removal_ended
-SELECT removal_id, 0 FROM removals WHERE state IN ('done','cancelled') AND request IS NOT NULL;
--- removed_content
+-- removal_ended       UPDATE removals SET request=removal_id WHERE state='done'
+SELECT removal_id, 0 FROM removals WHERE state IN ('done','cancelled') AND request IS NOT NULL
+  UNION ALL SELECT w.removal_id, count(*) FROM removal_rewrites w JOIN removals m ON m.removal_id=w.removal_id WHERE m.state IN ('done','cancelled') GROUP BY w.removal_id;
+-- removed_content     INSERT INTO removal_targets SELECT m.removal_id, 'content', c.content_id, c.pool_id, NULL FROM removals m JOIN contents c ON c.pool_id=m.pool_id WHERE m.state='done'
 SELECT c.content_id, c.size FROM contents c JOIN removal_targets t ON t.pool_id=c.pool_id AND t.target_id=c.content_id AND t.kind IN ('content','lfs')
   JOIN removals m ON m.removal_id=t.removal_id WHERE m.state='done' AND c.created_at<=m.finished_at;
--- retired_id_in_use
-SELECT c.changeset_id, 0 FROM changesets c JOIN retired_git_ids g ON g.pool_id=c.pool_id AND g.git_id=c.git_id;
--- erased_known
+-- retired_id_in_use   INSERT INTO retired_git_ids SELECT m.pool_id, t.git_id, 'tag', t.tag_id, m.removal_id FROM removals m JOIN tags t ON t.pool_id=m.pool_id
+SELECT c.changeset_id, 0 FROM changesets c JOIN retired_git_ids g ON g.pool_id=c.pool_id AND g.git_id=c.git_id
+  UNION ALL SELECT t.tag_id, 0 FROM tags t JOIN retired_git_ids g ON g.pool_id=t.pool_id AND g.git_id=t.git_id;
+-- erased_known        UPDATE removals SET state='blocked'
 SELECT e.object_id, 0 FROM erased e LEFT JOIN removals m ON m.removal_id=e.removal_id WHERE m.state IS NULL OR m.state NOT IN ('running','done');
+-- account_name        UPDATE principals SET name = 'anna' WHERE name = 'ana'
+SELECT p.principal_id, p.name FROM principals p LEFT JOIN principals o ON o.principal_id = p.owner_id
+  WHERE p.kind <> 'retired' AND ((p.owner_id IS NOT NULL) <> (p.name LIKE '%.%')
+    OR (p.owner_id IS NOT NULL AND p.name NOT LIKE o.name || '.%') OR (p.kind = 'agent' AND p.owner_id IS NULL));
+-- repo_owner          UPDATE repos SET owner='nobody' WHERE owner='ana'
+SELECT r.repo_id, r.owner FROM repos r WHERE NOT EXISTS (SELECT 1 FROM principals p
+  WHERE p.name = r.owner AND p.kind IN ('person', 'group') AND p.owner_id IS NULL);
+-- grant_holder        UPDATE grants SET right_name = 'server_admin' WHERE right_name = 'repo_admin'
+SELECT g.principal_id, g.right_name FROM grants g JOIN principals p ON p.principal_id = g.principal_id
+  WHERE p.kind NOT IN ('person', 'service', 'group') OR (g.scope = 'server' AND p.owner_id IS NOT NULL)
+    OR (g.scope <> 'server' AND g.right_name IN ('server_admin', 'principal_admin'));
+-- member_kind         UPDATE principals SET kind = 'agent' WHERE name = 'bob'
+SELECT m.group_id, m.principal_id FROM group_members m JOIN principals g ON g.principal_id = m.group_id
+  JOIN principals p ON p.principal_id = m.principal_id WHERE g.kind <> 'group' OR p.kind NOT IN ('person', 'service');
+-- token_chain         UPDATE tokens SET principal_id=(SELECT principal_id FROM principals WHERE name='bob') WHERE parent_id IS NOT NULL
+SELECT t.token_id, p.token_id FROM tokens t JOIN tokens p ON p.token_id = t.parent_id
+  JOIN principals a ON a.principal_id = t.principal_id
+  WHERE (t.principal_id <> p.principal_id AND a.owner_id IS DISTINCT FROM p.principal_id) OR t.ssh_key_id IS NOT NULL;
+-- one_primary         UPDATE emails SET is_primary = 1
+SELECT principal_id, count(*) FROM emails WHERE is_primary = 1 GROUP BY principal_id HAVING count(*) > 1;
+-- rule_value          UPDATE ref_rules SET on_result = 1 WHERE check_name = ''
+SELECT repo_id, pattern FROM ref_rules WHERE on_result NOT IN (0, 1) OR (on_result = 1 AND check_name = '');
+-- one_signing_key     UPDATE signing_keys SET valid_until = NULL
+SELECT max(public_key), count(*) FROM signing_keys WHERE valid_until IS NULL HAVING count(*) > 1;
+-- rewrite_row         UPDATE rewrites SET how='land'
+SELECT changeset_id, merged_files FROM rewrites WHERE from_id=changeset_id
+  OR how NOT IN ('rebase','merge','squash','pick','revert') OR merged_files<0 OR resolved_files<0;
+-- change_version      UPDATE changes SET versions=0
+SELECT v.change_id, v.version FROM change_versions v JOIN changes c ON c.repo_id=v.repo_id AND c.change_id=v.change_id
+  WHERE v.version<1 OR v.version>c.versions;
+-- lfs_pointer_size    UPDATE contents SET size=1024
+SELECT p.content_id, c.size FROM lfs_pointers p JOIN contents c ON c.pool_id=p.pool_id AND c.content_id=p.content_id WHERE c.size>=1024;
+-- check_row           UPDATE checks SET reported_by=NULL
+SELECT changeset_id, name FROM checks WHERE state NOT IN ('requested','running','pass','fail') OR attempts NOT IN (0,1,2)
+  OR (state='requested' AND (claimed_by IS NOT NULL OR attempts<>0)) OR (state='running' AND (claimed_by IS NULL OR attempts=0 OR lease_until=0))
+  OR (state='pass' AND reported_by IS NULL);
+-- import_row          UPDATE imports SET credential=principal_id WHERE state='done'
+SELECT i.repo_id, i.started_at FROM imports i WHERE i.state NOT IN ('waiting','running','done','failed','stopped')
+  OR (i.state IN ('waiting','running')) <> (i.finished_at IS NULL) OR (i.finished_at IS NOT NULL AND i.credential IS NOT NULL);
 ```
 
 - After a restore the numbers of events jump by 1,000,000 (`servers.md`). `event_numbers` and `event_last` allow a jump of this size or more, and report every smaller gap.
-- The "unowned" rules hold because a new changeset always comes with a draft, a new content with a changeset or an upload, and a new tree with `changeset_trees`, each in one transaction. A waiting job `collect` or a running removal is the exception.
-- A new table that names a changeset, content or tree adds its line to the "unowned" rules, and its own rules here. The damage test fails for a rule without a damage.
+- In a repository that is being purged, the moves and events go in batches, the lowest numbers first. The rules about totals leave the mode `purging` out. The rules about gaps hold between two batches `[P]`.
+- The "unowned" rules hold because a new changeset always comes with a draft, a new content with a changeset or an upload, and a new tree with `changeset_trees`, each in one transaction. The exceptions are a waiting job `collect`, a running removal, and a `split_pool` job, whose new pool has no refs and drafts until its last transaction.
+- A new table that names a changeset, content or tree adds its line to the "unowned" rules, and its own rules here. The damage test fails for a rule without a damage. For the test, foreign keys are off (`PRAGMA foreign_keys=OFF`, `SET session_replication_role=replica`), and each damage is rolled back.
 - `removed_content` looks only at contents that are older than the end of the removal. The same bytes may come back later if `keep_out` was `false`, and that is no fault.
 - The unique indexes and foreign keys are not repeated here. `PRAGMA integrity_check` and `foreign_key_check` on SQLite, and `pg_amcheck` on PostgreSQL, test them. One land for each `request_key` is such an index: `ref_moves_by_key`.
 
-All 25 together took 1.6 s on SQLite and 0.7 s on PostgreSQL for a repository of 19,689 changesets and 61,742 contents, and 5.6 s on SQLite for git's own 86,839 changesets and 168,175 contents `[P]`.
+All together took 1.3 s on SQLite and 0.7 s on PostgreSQL for 20,000 changesets of small test data in 200 repositories, one of them with 30,000 moves. The rules about history alone took 1.6 and 0.7 s for a real repository of 19,689 changesets and 61,742 contents, and 5.6 s on SQLite for git's own 86,839 changesets and 168,175 contents `[P]`. No rule may read the whole log of a repository again for each of its moves.
 
 They found a real fault in the probe of another part: 2,280 trees had a wrong `base_depth`, and one chain of bases was 1,228 long, not 31 `[P]`.
 
 ### Bytes and the git copy
 
-These read files and start git, so they are not one statement. A row that disappears meanwhile is not a fault.
+These read files and start git, so they are not one statement. A row that disappears meanwhile is not a fault. An object with a row in `erased` follows "Verification" in `format.md`.
 
 | Rule | Exact test |
 |---|---|
-| `content_bytes` | Step 1 of `tal verify` in `storage.md`: the file decodes and gives `size`, `content_id`, `git_id` |
-| `tree_bytes`, `changeset_bytes`, `tag_bytes` | Steps 2, 3 and 5 there. An object with a row in `erased` follows "Verification" in `format.md`. |
+| `content_bytes` | The file exists and decodes to `size` bytes, which give `content_id` and `git_id`. If they are fewer than 1,024, `ParsePointer` gives exactly the row in `lfs_pointers`, or there is none. |
+| `tree_bytes` | Each node, rebuilt from its bases, gives `tree_id` and `git_id`. Each child in it exists. |
+| `changeset_bytes` | In order of `generation`: the changes, applied to the tree of the first parent, give `tree_id`. The native id, the git id, `generation`, `depth` and `committed_at` are computed again and equal. The chain is that of the first parent, or a new one. |
+| `tag_bytes` | The ids of `tags` and of `git_trees` are computed again and equal |
 | `copy_refs` | Read `event_no` and `event_shown`, all refs with their git ids, then `git for-each-ref`, then `event_no` again. If the two numbers were equal and the third is the same, both lists must be equal. If not, wait 50 ms and start again. After 20 tries report `busy`, which is not a fault. `HEAD` names `default_branch`. |
 | `copy_objects` | `git fsck --connectivity-only`. With `--rebuild`: a complete `git fsck --full --strict`. |
 | `no_retired` | `git cat-file --batch-check` for every id in `retired_git_ids`: each is `missing`, in every copy and base |
-| `no_erased_text` | For each finished removal with `keep_out`: its prints find nothing in the contents, tails, tags, and text columns of the pool. The bytes of contents are read once for this rule and `content_bytes`. |
+| `no_erased_text` | For each finished removal with `keep_out`: its prints find nothing in the contents, tails, tags, and text columns of the pool. The bytes of contents are read once for this rule and `content_bytes`. A literal without `keep_out` has a print only in the file for a restore, not in `removal_prints`; so only the rehearsal of `removal.md` looks for it. |
 | `files_without_row` | A count, not a fault, for files younger than 7 days. Older ones are a fault: the sweep does not work. |
 
 A server checks the copies of which it is the home, in the directory of the present epoch. A repository in mode `removing` skips `copy_refs`.
@@ -366,7 +415,7 @@ The test client writes down each request before it sends it, and each answer. Af
 | Rule | Exact test |
 |---|---|
 | `acked_is_kept` | Every acknowledged land, ref change and push is in `ref_moves`, exactly once. Its commit is an ancestor of the branch in the git copy, unless a later acknowledged move forced it away. |
-| `one_land_per_key` | For each `request_key`, acknowledged or not: at most one row in `ref_moves` for each ref. Sending it again gives the first id if there was one, and the change is on the branch once: its line is in the file once. |
+| `one_land_per_key` | For each `request_key`, acknowledged or not: at most one row in `ref_moves` for each ref. Sending it again gives the first id if there was one, and the change is on the branch once: its line is in the file once. If a later move dropped it, the answer is `invalid`. |
 | `refused_is_nothing` | A refused land, push or ref change left no row in `ref_moves` |
 | `draft_readable` | Every acknowledged `changeset_create` is readable with the same id |
 | `events_complete` | A reader that ran all the time and followed its `cursor` has every number once, without a gap. At the moment it read a `ref` event, the copy had that commit. |
@@ -388,7 +437,7 @@ Git is the judge. Each test does the same work with both and compares the comple
 | Search | `search` | `git grep -n -I -P` | lines |
 | Push | hooks and `moveRefs` | a bare repository with `receive.fsckObjects=true`, the same `receive.fsck.*` exceptions as ours, and no rule of ours | see below |
 | Names | the checks in `format` | `git fsck --strict`, `git check-ref-format` | verdict |
-| Archive | `tree`, `GET …/archive` | `git archive --format=tar` | names, modes, bytes |
+| Archive | `GET …/archive` | `git archive --format=tar` | names, modes, bytes |
 
 The numbers of cases are in the files of the parts.
 
@@ -447,7 +496,7 @@ Nobody has given numbers yet. So the numbers are inputs:
 | Repeated transactions, waiting for a connection or the SQLite lock | metrics |
 | Faults | `tal verify` after the run. A run with a fault has no valid times. |
 
-`fallback.md` asks for a small program `tal bench` with a fixed list of calls. It is the same program: `tools/load -fixed` makes one call after the other, then 16 at once, and prints the same report. It speaks only `/v1`, so it can judge the fallback as well. The same file has the times of plain git to compare with.
+`tools/load -fixed` makes a fixed list of calls, one after the other and then 16 at once, and prints the same report. `fallback.md` uses it for its limits and has the times of plain git to compare with. The program speaks only `/v1`, so it can judge the fallback as well.
 
 ## The gates
 
@@ -461,7 +510,7 @@ A step ends when its row holds. All times are 95th percentiles on one machine wi
 | 3 | The table below | The table below | The table below |
 | 4 | All points of step 4. 2,000 random pushes. Git 2.43 and the newest. | A push of one commit takes at most 0.5 s longer than to a bare repository | This project's own repository lives on it for two weeks |
 | 5 | All points of step 5. The removal rehearsal. The suite with two neighbouring releases. | Required checks add at most 5 ms to a move | A program outside this project uses only `/v1` and finds nothing missing |
-| 6 | One hour of random kills and pauses with three servers. All rules. | Takeover 40 s. The owner's load times 2. | A server is lost in working hours and nobody calls |
+| 6 | One hour of random kills and pauses with three servers. All rules. | Takeover 40 s. The owner's load times 2. | A server is lost in working hours, and no user reports a problem |
 
 A night with a fault in the rules, or with an unexpected difference to git, blocks the next step until it is explained. A test that fails sometimes is a fault, not a "flaky test": the seed is in its output and it is repaired or removed with a reason.
 
@@ -484,7 +533,7 @@ A night with a fault in the rules, or with an unexpected difference to git, bloc
 | 11 | The first real repository in phase A of `follow` for one week: refs that differ, longest delay | `follow_get` | none; 0, and under 5 minutes |
 | 12 | Share of the lines of row 4 that a switch would throw away | `store`, `format`, import | none; the owner decides |
 
-A fault in row 1 or 10 comes first: the other numbers mean nothing until it is repaired. Rows 7 and 8 compare with single calls of plain git. They do not prove that the native store wins under load, as `proposal.md` says.
+A fault in row 1 or 10 comes first: the other numbers mean nothing until it is repaired. Rows 7 and 8 compare with single calls of plain git. They do not prove that the native store is faster under load.
 
 The format is frozen only after "go on", with: rows 1 and 10 at zero, vectors for every odd thing that R1 to R3 had, the vectors of erased objects verified by both programs, and the power test done. After the freeze, no id can change.
 
@@ -738,42 +787,23 @@ done
 9. **Same bytes.** Two builds in two directories are equal. A changed `SHA256SUMS` fails the check.
 10. **Upgrade.** The data of every old release passes all rules after the last upgrade.
 
-## Needs from other parts
-
-| Part | What |
-|---|---|
-| all | `fault.Point` at the places in the table. Each new table adds its rules and damages. |
-| storage | `store.Rules` and the byte rules replace the list under "`tal verify`". The job `verify_rows`. The daily run needs `statement_timeout` of 10 minutes on PostgreSQL. The migration runner calls `migrate.between`. |
-| events, servers | Every `git update-ref` inherits the lock file of `data_dir`. At start the server waits for the lock up to 30 seconds and then stops with a message. The metric `tal_verify_faults{rule}`. |
-| removal | `no_erased_text` needs the prints after the end of the removal. They are kept already. Literals with `keep_out: false` leave no print, so only the rehearsal tests them. |
-| servers | One number for a release, a patch without migrations, and the tag form above. |
-| fallback | The limits stay there. If one changes, the gates here change with it. |
-| protocol | A golden request and answer for each operation and error. |
-
-## Conflicts
-
-1. **`proposal.md` and `research/storage.md`** use `embedded-postgres` for tests. This file starts the installed programs.
-2. **`storage.md`** says that a crash is repaired by `event_shown < event_no`. A git process that outlives the server can change the copy after that repair, and `servers.md` says that such processes end by themselves. They end only when they read or write a pipe; `git update-ref` had its whole input already `[P]`.
-3. **`servers.md`** wants the tests on git 2.43 and on the newest release. The runner's image does not have the newest. Only the nightly run builds it.
-4. **`storage.md`**, sizes of trees: its probe let chains of bases grow over the limit of 31. With the limit in force, the trees of `prometheus` need 22.2 MB, not 21.2 MB. The design stays right.
-5. **`fallback.md`** plans `tal bench` as a command of the server. Here it is a mode of `tools/load`, so the released program does not carry it.
-
 ## Checked and not checked
 
 All on 2026-12-27, with Go 1.27.5, git 2.43.0, PostgreSQL 16.16, `modernc.org/sqlite` 1.64.0 and `pgx` 5.14.0, as root on Ubuntu 24.04 with 4 cores. Other work ran on the machine, so times are rough.
 
-**Ran.** A probe of about 1,700 lines of Go: one repository on the schema of all parts, a real git copy, `land`, branches, stock `git push` over HTTP through both hooks, `syncCopy`, repair, the points, the rules, the ledger. The rules and the damage test ran again on the merged `schema.sql` with 51 tables.
+**Ran.** A probe of about 1,700 lines of Go: one repository on the schema of all parts, a real git copy, `land`, branches, stock `git push` over HTTP through both hooks, `syncCopy`, repair, the points, the rules, the ledger. The rules with their damages, exactly as printed above, ran again on `schema.sql` with its 52 tables, filled with at least one row in each table.
 
 | What | Result |
 |---|---|
 | PostgreSQL from the test, as root | First database after 0.8 s, each further one about 0.05 s. After `kill -9` of the test: no process, no directory |
 | Kill at 12 points, twice each, both databases | Three complete runs: 144 kills, 9,914 moves. Every answered land and push was there, no key landed twice, all rules silent |
 | Earlier runs failed | The probe lacked the rule "no name inside a name", so its rows had `feat` and `feat/x` and git refused. The list lacked a rule for it, too: `ref_inside_ref` was added |
-| All rules in a loop beside the working server | First run 863 passes on SQLite and 1,061 on PostgreSQL; a later one, with the present text of the rules, 611 and 935. No report |
-| One damage for each rule, both databases | Each found. `content_bytes` and `copy_refs` too |
+| All rules in a loop beside the working server | First run 863 passes on SQLite and 1,061 on PostgreSQL; a later one 611 and 935. No report |
+| One damage for each of the 38 rules, both databases | Each found; before the damage no rule reported. `content_bytes` and `copy_refs` too |
 | Git process held back for one second, server killed | Without the inherited lock a deleted branch came back in the copy, on both databases. With it, no |
-| Rules on `prometheus` | 1.6 s SQLite, 0.7 s PostgreSQL. They found the wrong `base_depth` of an older probe |
-| Rules on `git/git` | 5.6 s SQLite, the slowest is `reached` with 1.5 s. Not tried on PostgreSQL |
+| The rules after each batch of a purge, one row in each batch, both databases | None reported |
+| The rules about history on `prometheus` | 1.6 s SQLite, 0.7 s PostgreSQL. They found the wrong `base_depth` of an older probe |
+| The same on `git/git` | 5.6 s SQLite, the slowest is `reached` with 1.5 s. Not tried on PostgreSQL |
 | Open and closed load | 99th percentile 847 ms against 4 ms for the same stop |
 | Two builds in two directories, linux/amd64 and linux/arm64 | Equal. The same source did not build for darwin/arm64, because of `syncfs` |
 | Signature with `ssh-keygen` 9.6p1 | Accepted; refused after a change |
@@ -788,7 +818,9 @@ All on 2026-12-27, with Go 1.27.5, git 2.43.0, PostgreSQL 16.16, `modernc.org/sq
 - The power test. The scripts `compat.sh`, `repos.sh` and `newest-git.sh` do not exist.
 - The load program. Only the way of measuring was tried.
 - The points of steps 3, 5 and 6, and the rules for removal, erasure and homes on real data: only their damages were tried.
+- The two races with the weekly repack. Only the damage without the maintenance lock was seen, in the probes of `merging.md`, `git-side.md` and `events.md`.
+- The rules after `erased_known`, and the present text of `event_of_move`, beside a working server.
 - `no_erased_text`, `no_retired` and `other_repo_sees_nothing` as code.
 - In the probe `advance` and `release` were replaced by a complete computation, a changeset had one parent, and all files were in one directory.
 - All limits in the gates without `=` are proposals, and nothing of ours was measured against them.
-- In the damage test `removed_content` was tried in both directions. The other removal rules were tried with one damage each.
+- Each rule was tried with one damage only. A rule with several conditions can still have one that never fires.
