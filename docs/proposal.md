@@ -63,7 +63,7 @@ One server binary, plus an installed git (2.43 or newer) for the git interface, 
 3. **Many repositories, large ones included.** From step 1 every row of history belongs to a repository, or to a repository and its forks together; forks share storage, and several servers follow in step 6. See Repositories and forks.
 4. **Ordinary branches and tags.**
 5. **The same checks on every write**, push or land.
-6. **Identity inside the tool.** Every write records the verified account behind the caller's token or SSH key. Rights belong to accounts, and a token can only narrow them. The first account is made by the operator; in step 5 the server accepts signed identities from an outside identity provider or a CI system and exchanges them for its own short tokens.
+6. **Identity inside the tool.** Every write records the verified account behind the caller's token or SSH key. Rights belong to accounts, and a token can only narrow them. An agent works in one of two ways: as `ana.claude`, with at most Ana's rights, or under a shared identity for a role, such as `acme.reviewer`, which has rights of its own. An administrator says who may start a run under a shared identity, and every changeset and every move of a branch or tag records both the identity and who started it. The first account is made by the operator; in step 5 the server accepts signed identities from an outside identity provider or a CI system and exchanges them for its own short tokens.
 7. **Growth by replacing the storage underneath**: SQLite, then PostgreSQL; local disk, then object storage. The git copy stays on a local disk, because git's own programs read repositories only from one. It is disposable: a server rebuilds it, or restores a snapshot from object storage.
 8. **Open.** A published, versioned protocol and a Go client package, both generated from one table of operations. See Interfaces for programs and people.
 
@@ -232,7 +232,7 @@ If a criterion fails, the fallback takes over: the tool API and its tests stay; 
 | Order and replay of events | Events have numbers without gaps, written in the same transaction as the move, and shown once git can serve them. Programs read them with a call; the server sends no webhooks. | `events.md` |
 | Drafts and limits | A draft on no branch expires after 14 days. Every account has limits on calls, uploads and drafts. | `storage.md`, `access.md` |
 | Finding code without a clone | A bounded `search`, and several paths in one `file_read`. | `reading.md` |
-| Sign-in and rights | Accounts, flat groups and grants. No callback to outside programs. | `access.md` |
+| Sign-in and rights | Accounts, flat groups and grants. Agents borrow their owner's rights or take on a shared identity with its own. No callback to outside programs. | `access.md` |
 | LFS, submodules, file names that collide | LFS objects live in the normal content store. Submodule entries are kept, not followed. | `large-files.md` |
 | Creating a change | One call with edits, new texts or uploaded files; it refuses to overwrite a file that changed meanwhile. | `writing.md` |
 | Merge, squash, cherry-pick, revert, stacks | One operation makes a draft; `land` moves the branch. | `merging.md` |

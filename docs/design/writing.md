@@ -136,9 +136,9 @@ Over MCP the answer is text:
 
 ### Author, committer, time and signature
 
-The author line and the committer line are the same: name and address of the caller's account ([access.md](access.md)), `time`, and `+0000`. For an agent this is the agent, not its owner. The commit has the server's signature.
+The author line and the committer line are the same: name and address of the caller's account ([access.md](access.md)), `time`, and `+0000`. For an agent this is the agent, not its owner. For a run under a shared identity it is the service, not who started it. The commit has the server's signature.
 
-`acting_for` is not an input. It is the `label` of the token, for example a model and a run. The server copies it into `origins` with the account and the channel. It is not part of the commit, so another label gives the same id. The first row of `origins` for a repository stays.
+`acting_for` is not an input. It is the `label` of the token, for example a model and a run. The server copies it into `origins` with the account, the channel and, for a run under a shared identity, who started it. It is not part of the commit, so another label gives the same id. The first row of `origins` for a repository stays.
 
 ### Repeat a call
 

@@ -1,6 +1,6 @@
 # Access: who someone is and what they may do
 
-This part defines accounts, tokens, sign-in, rights, branch rules, path rules, limits and signatures. The main decision: **an account holds rights as rows, a token can only narrow them, and an agent borrows the rights of its owner.** People sign in at an outside identity provider. Our server only checks what that provider signed; it has no passwords, no login page and no OAuth server.
+This part defines accounts, tokens, sign-in, rights, branch rules, path rules, limits and signatures. The main decision: **an account holds rights as rows, a token can only narrow them, and an agent works either with the rights of its owner or under a shared identity that has rights of its own.** People sign in at an outside identity provider. Our server only checks what that provider signed; it has no passwords, no login page and no OAuth server.
 
 ## Decisions
 
@@ -8,6 +8,7 @@ This part defines accounts, tokens, sign-in, rights, branch rules, path rules, l
 |---|---|---|
 | Rights are rows in `grants`, given to an account or a group. A token never adds a right. | One place to look and to revoke. A leaked token is never stronger than its account. | Rights stored only on tokens. To remove a person you would have to find all their tokens. |
 | An agent is an account with an owner and with no grants of its own. | "Never more than the owner" needs no check: there is nothing else to use. Every row still names the agent. | Agents as ordinary accounts with copied grants. The copies go stale when the owner loses a right. |
+| A role that agents share, such as `acme.reviewer`, is a service with its own grants. Whoever has the right `assume` on it may start runs under it. Every changeset and every move of a branch or tag records the service and who started the run. | Some work belongs to a role and not to a person. The role keeps its rights when people change, and one place says what it may do. | An account with grants for each single agent: hundreds of accounts that nobody reviews. An agent that acts under the name of a person: the record would then say that the person did it. |
 | Flat groups. An organisation is a group whose name owns repositories. | Removing one membership row takes away every right of the group at once. | Nested groups. Groups kept only by a product, which must then edit many grants for one change. |
 | One call, `token_exchange`, turns a signed identity into our token. It serves people, CI jobs and web products. | One verifier, one place to attack and to test. | A browser flow in the server, with cookies, redirects and a client secret. |
 | For MCP the server is an OAuth resource server only. | The MCP specification needs no more. The identity provider is the authorization server. | Our own authorization server: consent pages, client registration, refresh tokens, key rotation. |
@@ -27,7 +28,7 @@ An account is a row in `principals`. There are four kinds in use:
 |---|---|---|---|---|
 | `person` | A human | Yes | Own, and those of its groups | `ana` |
 | `agent` | A program that acts for its owner | Yes | None. It uses its owner's. | `ana.claude` |
-| `service` | A program that acts for nobody: CI, a forge product | Yes | Own, and those of its groups | `acme.runner` |
+| `service` | A program that acts for nobody: CI, a forge product. Or a role that agents take on | Yes | Own, and those of its groups | `acme.runner`, `acme.reviewer` |
 | `group` | An organisation or a team | Never | Yes, for all members | `acme`, `acme.core` |
 
 A fifth kind, `retired`, only blocks an old name, so that nobody can take it over.
@@ -43,6 +44,8 @@ These names are reserved, because they are paths of the server or would mislead:
 **Erase a person.** Accounts are never deleted, only disabled, because history points to them. `principal_set` with `erase` disables the account, renames it to `gone-<8 hex digits>`, empties `display`, and deletes its emails and identities. The names in its `retired` rows become `erased:<SHA-256 of the name in hex>`. A new account may not take a name whose hash is there. So a stranger cannot take over old clone URLs, and nobody reads the name in the table. Someone who has the database can still test a guess. The name in commits and in `access_changes` is text; the removal takes it out (`removal.md`).
 
 **Who an agent acts for** needs no extra column in the log rows: `principal_id` names the agent, and its owner is fixed. **Model, workflow and run** are one free text, `tokens.label`, at most 200 bytes, for example `model=x workflow=triage run=812`. The server copies it to `acting_for` in `origins` and `ref_moves`. It is a claim of whoever made the token. No rule reads it.
+
+**Who started a run** under a shared identity is not a claim. The server takes it from the token chain and writes it to `launched_by` in `origins` and `ref_moves`. See "Shared identities for agents".
 
 **Anonymous** is a real value in Go, not a missing one. A nil caller is always refused. An anonymous caller can only read public repositories, and only when the operator sets `anonymous_read`. Otherwise "public" means every signed-in account.
 
@@ -136,7 +139,7 @@ CREATE INDEX trusts_by_principal ON trusts (principal_id, issuer);
 
 CREATE TABLE grants (
   principal_id BYTEA  NOT NULL REFERENCES principals (principal_id), -- person, service or group
-  scope        TEXT   NOT NULL,          -- 'server', 'owner:<hex principal_id>', 'repo:<hex repo_id>'
+  scope        TEXT   NOT NULL,          -- 'server', 'owner:<hex principal_id>', 'repo:<hex repo_id>', 'service:<hex principal_id>'
   right_name   TEXT   NOT NULL,
   pattern      TEXT   NOT NULL,          -- ref for 'land', check name for 'check_report', else ''
   created_by   BYTEA  NOT NULL,
@@ -198,7 +201,7 @@ The job `expire` deletes a token row 400 days after it expired, once no other to
 
 ## Rights
 
-The final list. A right on a repository always includes `read` of it.
+The final list. A right on a repository always includes `read` of it. `assume` is not a right on a repository.
 
 | Right | Pattern | Allows | Checked in |
 |---|---|---|---|
@@ -212,13 +215,14 @@ The final list. A right on a repository always includes `read` of it.
 | `repo_admin` | | `read`, `write`, `land` on all refs, `push_others`, `check_request`, `import`; grants, rules, visibility, archive, rename, delete, and the block of a secret (`removal.md`). On an owner name: also the teams, services and members of that owner. | Each administration operation |
 | `repo_create` | | Create, fork or move a repository under an owner name | `repo_create`, `repo_fork`, `repo_rename` |
 | `principal_admin` | | Create and disable people, groups and services; change members; register emails; set limits. For a forge product. | The operations below |
-| `server_admin` | | Everything above except `check_report`; removal of secrets; server settings | Everywhere |
+| `assume` | | Start runs under one service | `token_create` with `as`, and every request of such a run |
+| `server_admin` | | Everything above except `check_report` and `assume`; removal of secrets; server settings | Everywhere |
 
 - **`check_report` is never implied.** An administrator who wants to report a check must have the grant. So an agent of an administrator cannot pass its own test by accident.
 - Without `principal_admin` a forge product would need `server_admin`, which includes the removal of secrets.
-- A right is given in one of three places: `server`, `owner:<id>` (all repositories of that owner, future ones included), or `repo:<id>`. `principal_admin` and `server_admin` exist only on `server`.
+- A right is given in one of three places: `server`, `owner:<id>` (all repositories of that owner, future ones included), or `repo:<id>`. `principal_admin` and `server_admin` exist only on `server`. `assume` has a place of its own, `service:<id>`, and exists only there.
 - A pattern is an exact name, or a prefix that ends in `*`. There is no other wildcard.
-- Who may give a right: `repo_admin` of the repository or of the owner, for grants there. `server_admin` for grants on `server`. A grant to an agent is `invalid`. So is a grant on `server` to a name with a dot: whoever administers the name before the dot makes its tokens and chooses its members.
+- Who may give a right: `repo_admin` of the repository or of the owner, for grants there. `server_admin` for grants on `server`. For `assume`: `repo_admin` on the owner of the service, or `server_admin` if it has no owner. A grant to an agent is `invalid`. So is a grant on `server` to a name with a dot: whoever administers the name before the dot makes its tokens and chooses its members.
 - A new person gets `repo_admin` and `repo_create` on their own name. A new repository gets one row in `ref_rules` that protects its default branch. A fork gets the same, and copies no grants and no other rules.
 
 **A fork of a private repository** needs `read` on the fork **and** on its source. Someone who leaves the organisation then cannot read the fork they kept. The check on the source looks at the account, not at the token, so a token for the fork alone is enough. It follows `forked_from` up to the first public repository, and answers "no" after 10 levels.
@@ -243,7 +247,7 @@ type ScopeItem struct {
 }
 ```
 
-Callers send `owner/name`, `owner/*` or `*`. The server stores ids, so a token never moves to a new repository with an old name. `land` without `refs`, or `check_report` without `checks`, is `invalid` at creation. A person's login token may have `null`. A token for an agent must have a list. `repo_admin` in a list covers all refs, but no checks.
+Callers send `owner/name`, `owner/*` or `*`. The server stores ids, so a token never moves to a new repository with an old name. `land` without `refs`, or `check_report` without `checks`, is `invalid` at creation. A person's login token may have `null`. A token for an agent must have a list. `repo_admin` in a list covers all refs, but no checks. For `assume` the caller sends `service:acme.reviewer`. An item with `assume` names only services and no other right; anything else is `invalid`.
 
 One word exists only in scopes: `credentials`. It allows SSH keys, email changes, and tokens that outlive this one. Every token of the chain must allow it at that moment. A list allows it by naming it. `null` allows it only in the first 10 minutes of the token. After that the person signs in again, and `tal` starts this by itself. So a stolen login of yesterday cannot make a token for a year.
 
@@ -253,13 +257,14 @@ One word exists only in scopes: `credentials`. It allows SSH keys, email changes
 |---|---|---|---|
 | Login of a person | `token_exchange` | 7 days | 7 days |
 | Agent run | `token_create` from the owner's token | 2 hours | 7 days |
+| Run under a shared identity | `token_create` with `as` | 2 hours | 7 days, and never longer than its parent |
 | CI job | `token_exchange` with a trust | 1 hour | 12 hours |
 | git-lfs over SSH | The server, for `git-lfs-authenticate` | 1 hour | 1 hour |
 | Service, or a person's script | `token_create` with `credentials` | 90 days | 366 days |
 
-Every token expires, and none outlives its parent unless the parent has `credentials`. **Rotation** is two calls: create the new one, then revoke the old one; both work in between. There is no renewal call.
+Every token expires, and none outlives its parent unless the parent has `credentials`. A token made with `as` never does, also not then. **Rotation** is two calls: create the new one, then revoke the old one; both work in between. There is no renewal call.
 
-**Child tokens.** A token made from another one stores `parent_id`. Every request checks the scope of **each** token up the chain, at most 4. The server therefore never has to prove that one scope is inside another, which is hard to get right. A child that asks for more simply gets nothing more. `for` in `token_create` names the caller itself, an agent that the caller owns, or a service that the caller administers. Only `server_admin` can name another person, or a service without an owner; until sign-in exists (step 5) that is how people get their tokens. So an agent can make narrower tokens for its helpers, under its own name, and can never make one in the name of its owner. A token for a service or for another person has no parent: it must survive the token of whoever made it.
+**Child tokens.** A token made from another one stores `parent_id`. Every request checks the scope of **each** token up the chain, at most 4. The server therefore never has to prove that one scope is inside another, which is hard to get right. A child that asks for more simply gets nothing more. `for` in `token_create` names the caller itself, an agent that the caller owns, or a service that the caller administers. Only `server_admin` can name another person, or a service without an owner; until sign-in exists (step 5) that is how people get their tokens. So an agent can make narrower tokens for its helpers, under its own name, and can never make one in the name of its owner. A token that `for` makes for another account has no parent if that account is a service or a person: it must survive the token of whoever made it. Every other token has one: a token for the caller's own account, also when the caller is a service; a token for the caller's agent; and a token made with `as`.
 
 **Token for git-lfs.** A person who uses SSH needs a token for the HTTPS side of git-lfs (`large-files.md`). The server makes one for the account of the key, with `ssh_key_id` and no parent. Its scope is one repository with `read`, or `read` and `write`. The scope and the revocation of the key, and those of the token that registered the key, count as well.
 
@@ -379,6 +384,33 @@ tal agent token claude --in acme/shop --right write --right land \
 
 This is `token_create` with `for: "ana.claude"`. The agent account is created on first use. The run can write drafts and `agent/*` branches in one repository, under `docs`, for two hours, and never more than Ana can do herself.
 
+### Shared identities for agents
+
+`ana.claude` is right for Ana's own work. A role that many people start, such as review, triage or release, gets a service of its own. It is one service for each role, not one for each agent. `label` says which model and run it was.
+
+```
+tal principal create service acme.release
+tal grant set acme.release --in acme/shop --right land --ref 'refs/heads/release/*'
+tal grant set acme.core --in service:acme.release --right assume
+
+tal agent token --as acme.release --in acme/shop --right land \
+    --ref 'refs/heads/release/*' --hours 2 --label 'model=x run=813'
+```
+
+An administrator of `acme` runs the first three. Then each member of `acme.core` can run the last one, which is `token_create` with `as: "acme.release"`. The run may land on `release/*`, also when its starter may not. That is the purpose: **to give someone `assume` is to give them what the service may do.**
+
+- **The caller** needs `assume` on the service, from a grant to their account or to one of their groups. For an agent the grant of its owner counts. Every token of the caller's chain that has a list, of whatever account, must also name `assume` on that service; `null` allows it. So a narrow token without it cannot change identity. `May` does not answer this, because no repository is involved: `token_create` tests the scopes and the grant, and step 3 of "From token to caller" tests the grant again on each request.
+- **The parent** is the caller's token. Its scope still counts in every request, as for each child token. Taking on an identity changes whose grants count, and never widens a token. An access token of the identity provider has no row and cannot be a parent.
+- **The scope** must be a list. Only `read`, `write`, `land` and `check_request` work, whatever the service holds. Administration, `import`, `push_others` and `credentials` do not. `check_report` does not either: whoever starts a run also writes its instructions, and could so approve their own change. A service that reports checks gets its token from its administrator or from a trust, never from a person who asks for it.
+- **Grants on `server`, of the service or of its groups, do not count** in such a run. Otherwise the administrator of a team that may assume the service could reach the whole server.
+- **No second step.** Such a token can make tokens with `for` set to its own account, and no others. It cannot use `as`. So a run has exactly one starter.
+- **Operations.** Of the operations below it can call `whoami`, `rule_list` and `token_create`, and `token_list` and `token_revoke` for itself and its children only. It cannot touch the runs of other people under the same service.
+- **It ends** at the next request after the starter's token is revoked, the starter or the owner of a starting agent is disabled, or `assume` is taken away, also by leaving the group. Nothing is left behind, so `left` does not list it.
+
+**The record.** `principal_id` is the service, and `launched_by` is the account that used `as`: `ana`, or `ana.claude` if Ana's agent did it. `changeset_get` and `ref_log` show both. For other writes, such as asking for a check, the row names only the service, and the request log has the starter. The commit has only the service in its committer line, so a git clone does not show the starter. A token that an administrator made with `for` has no starter. Its `launched_by` is NULL, and `tokens.created_by` says who made it.
+
+**A `git push`** in such a run follows the rule for pushed commits: the committer address must belong to the service. The run sets `user.email` to the service's address.
+
 ### What the server must not become
 
 It has no passwords, login page, sessions, consent page, second factor, password reset, SAML, LDAP, SCIM or mail. It issues no ID tokens, and nobody else should accept a `tal_` token. A directory sync, such as SCIM, is a product with `principal_admin` that calls `principal_set` and `member_set`. That call, and not the 7 days of a login token, is how a person who leaves is locked out: SSH keys and running agents stop with it. What stays is in `left`, see "Operations".
@@ -398,6 +430,7 @@ It has no passwords, login page, sessions, consent page, second factor, password
 type Caller struct {
 	Principal   RowID // who: recorded in every row
 	For         RowID // whose grants count: the owner of an agent, else the same
+	Launcher    RowID // who started a run under a shared identity, else none; recorded as launched_by
 	Anonymous   bool
 	Layers      [][]ScopeItem // one for each token and key in the chain that has a scope
 	Credentials bool          // every token of the chain allows `credentials` now
@@ -481,7 +514,7 @@ func Sign(key ed25519.PrivateKey, commit []byte) ([]byte, error)
 
 1. Check the shape and the checksum. Hash the text and find the row by hash. An SSH connection starts with the row of the key instead: not revoked, not expired, its scope is a layer, and then its token as in step 2.
 2. Refuse if it has expired. Walk up `parent_id`: refuse if any token in the chain is revoked, or if the chain is longer than 4. The expiry of a parent does not matter. A token with `ssh_key_id` goes on with the row of that key.
-3. Load the account and, for an agent, its owner. Refuse if either is disabled.
+3. Load the account and, for an agent, its owner. Refuse if either is disabled. If the account is a service and a token up the chain belongs to another account, the account of the nearest such token is the `Launcher`. Refuse if it or its owner is disabled, or if it (for an agent, its owner) or one of its groups has no `assume` on the service that is in force.
 4. Every refusal here is 401 with one text, "token is not valid". The log has the reason.
 
 **On another server.** A write that is forwarded to the home carries the ids of the account and of its token or key, and no rights. The home runs steps 2 and 3 again and then `May`. Only an access token of the identity provider has no row. For it the first server sends its scopes and its client name, and the home builds the one layer from them. The home refuses a caller that has neither a token, a key nor scopes and is not marked as anonymous.
@@ -492,6 +525,8 @@ func Sign(key ed25519.PrivateKey, commit []byte) ([]byte, error)
 
 ```
 if caller is nil:                          no_grant
+if caller.Launcher is set, and right is not one of read, write, land, check_request:
+                                           no_scope
 for layer in caller.Layers:
     if no single item in layer covers repo, right, ref or check name, and path:
                                            no_scope
@@ -503,7 +538,8 @@ if repo is a fork of a private source:
     else if May(caller without layers, read, source) is not yes:
                                            that answer
 for g in grants of caller.For and of its groups,
-        with scope in ('server', owner of repo, repo), not expired:
+        with scope in ('server', owner of repo, repo), not expired,
+        and not 'server' if caller.Launcher is set:
     if g.right is the asked right and its pattern matches, or g.right implies the asked right:
                                            yes
 no_grant
@@ -531,6 +567,18 @@ no_grant
 | 12 | Run token | `land` on `main` | no_scope | Ana could; this token cannot |
 | 13 | Child of the run token, scope "all refs" | `land` on `main` | no_scope | The parent's scope still counts |
 | 14 | Child with only `read` and `land` | `write` to `docs/a` | no_scope | |
+
+Now `acme.bot` has `land` on `refs/heads/release/*` and `check_report` on `review` in `shop`, and is in the operator's group `readers`, which has `read` on `server`. The members of `acme` have `assume` on it. "Bob's run" is a token that Bob made with `as`, for `read`, `write`, `land`, `check_request` and `check_report` on `*`. `token_create` accepts such a list; a right that does not work in a run is refused when it is used.
+
+| # | Caller | Asks | Answer | Reason |
+|---|---|---|---|---|
+| 15 | Bob's run | `land` on `refs/heads/release/1` | yes | Grant to the service |
+| 16 | Bob's run | `land` on `main` | no_grant | Bob could; the service cannot |
+| 17 | Bob's run | report check `review` | no_scope | Never in a run that someone started with `as` |
+| 18 | `acme.bot` with its own token | report check `review` | yes | |
+| 19 | Bob's run | `read` of a private repository outside `acme` | no_grant | A grant on `server`, here from its group, does not count |
+| 20 | The run token of Ana above | `token_create` with `as` | denied | Its scope does not name `assume` |
+| 21 | Bob's run, after Bob left `acme` | anything | 401 | No `assume` any more |
 
 ## Branch rules and path rules
 
@@ -650,7 +698,7 @@ The outsider needs no right in the target at any time. The limits below apply to
 
 ## Limits
 
-They belong to an account. A call of an agent counts for the agent and for its owner, so ten agents do not give ten times the limit, and one wild agent cannot use up everything its owner has. `limits` overrides a number for one account. The numbers are guesses to be replaced by measurements.
+They belong to an account. A call of an agent counts for the agent and for its owner, so ten agents do not give ten times the limit, and one wild agent cannot use up everything its owner has. For a run under a shared identity the first five limits count for the service and for its starter, in the same way. `open_drafts` counts, for such a run, only the drafts of the service whose row in `origins` has the same `launched_by`. `open_checks` counts for the service alone, so one starter can use it up until the checks end. `limits` overrides a number for one account. The numbers are guesses to be replaced by measurements.
 
 | Name | Person, service | Agent | No token, per address | Enforced in |
 |---|---|---|---|---|
@@ -697,7 +745,7 @@ After the removal of a secret, later commits get new git ids and lose their sign
 ## Records
 
 - **Changes of access** go to `access_changes`, in the transaction of the change: account, token, operation and its JSON input. An operation names the fields of its input that must not be stored; `removal_create` leaves out the text that it removes. Tokens for agent runs are left out, because the `tokens` row is the record.
-- **Reads are not stored in the database.** Every request writes one line of JSON to the server's log: time, account, token id, operation, repository, revision, result, bytes, duration, address. A clone is one line. The operator keeps these lines as long as their rules ask. A row for each read would make reads write, which is what a large installation can least afford.
+- **Reads are not stored in the database.** Every request writes one line of JSON to the server's log: time, account, starter of the run, token id, operation, repository, revision, result, bytes, duration, address. A clone is one line. The operator keeps these lines as long as their rules ask. A row for each read would make reads write, which is what a large installation can least afford.
 - A token, an ID token or a private key never appears in either. The log shows `token_id`.
 
 ## Operations
@@ -707,12 +755,12 @@ All are `/v1` calls and `tal` subcommands. **None is an MCP tool**: an agent alm
 | Operation | Input | Output | Right | Step |
 |---|---|---|---|---|
 | `whoami` | `repo?` | account, owner, label, expiry; with a repository: rights and patterns | any token | 1 |
-| `token_create` | `for?`, `scope`, `label`, `seconds` | text (once), id, expiry | oneself or one's agent: any token; a service: `repo_admin` on its owner; another person, or a service without an owner: `server_admin`; `credentials` to outlive this token | 1 |
-| `token_list` | `principal?`, `cursor` | rows without the hash | own and own agents, or as above | 1 |
+| `token_create` | `for?` or `as?`, `scope`, `label`, `seconds` | text (once), id, expiry | `as`: `assume` on that service; `for`: oneself or one's agent: any token; a service: `repo_admin` on its owner; another person, or a service without an owner: `server_admin`; `credentials` to outlive this token, not with `as` | 1 |
+| `token_list` | `principal?`, `cursor` | rows without the hash | own, own agents, and runs that one or one's own agent started with `as`; `repo_admin` on the owner of the service; else `server_admin`. In a run under a shared identity: only itself and its children | 1 |
 | `token_revoke` | `token_id`, `only_this` | number stopped | the same | 1 |
 | `principal_create` | `kind`, `name`, `display` | account | agent: its owner; team or service: `repo_admin` on the owner; person, organisation, or a service without an owner: `principal_admin` | 1 |
 | `principal_set` | `name`, `display?`, `new_name?`, `disabled?`, `erase?` | account; `left` with `disabled` or `erase` | display: itself; an agent: its owner; a team or service: `repo_admin` on its owner; else `principal_admin`. Only `server_admin` may erase, or change an account that has a grant on `server`, also through a group. | 1 |
-| `grant_set` | `principal`, `in`, `right`, `pattern`, `expires?`, `remove` | row | `repo_admin` there, or `server_admin` | 1 |
+| `grant_set` | `principal`, `in`, `right`, `pattern`, `expires?`, `remove` | row | `repo_admin` there, or `server_admin`; for `assume`, `repo_admin` on the owner of the service, or `server_admin` if it has none | 1 |
 | `grant_list` | `in` or `principal`, `cursor` | rows | the same; or about oneself | 1 |
 | `limit_set` | `principal`, `name`, `value?` | row | `principal_admin` | 1 |
 | `access_change_list` | `repo?`, `after`, `cursor` | rows | `repo_admin` of the repository, else `server_admin` | 1 |
@@ -725,11 +773,11 @@ All are `/v1` calls and `tal` subcommands. **None is an MCP tool**: an agent alm
 | `token_exchange` | `token`, `as?`, `scope?`, `label?`, `seconds?` | text (once), account, expiry | none | 5 |
 | `trust_set`, `trust_list` | `service`, `issuer`, `claims`, `scope`, `remove` | row | `repo_admin` on the service's owner | 5 |
 
-**`left`.** A person who leaves may have made things that go on without them: tokens and trusts of services. Taking them out of a group, or disabling them, does not stop these. So both operations return them as `left`: the live tokens and the trusts of services whose `created_by` is this person. `member_set` looks at the services of this organisation, `principal_set` at all. The caller ends them with `token_revoke` and `trust_set`.
+**`left`.** A person who leaves may have made things that go on without them: tokens and trusts of services. Taking them out of a group, or disabling them, does not stop these. So both operations return them as `left`: the live tokens without a parent and the trusts of services whose `created_by` is this person. A token made with `as` has a parent and is not listed: it stops when its starter is disabled or loses `assume`. `member_set` looks at the services of this organisation, `principal_set` at all. The caller ends them with `token_revoke` and `trust_set`.
 
 Plain `GET`, without a token: `/v1/sign_in` (step 5), `/v1/signing_keys` (step 1), the metadata document (step 5).
 
-The code is one Go package, `access`, with the functions `Resolve`, `May`, `PathsAllowed` and `Sign` (above), `MayReport` (one check name in many repositories, grants loaded once, for `claim`), `Exchange`, `KeyToken` (for git-lfs) and `FoldPath` (case folding and NFC, also for `large-files.md`). New dependencies: `go-oidc` with `go-jose`, `golang.org/x/oauth2` in the client, `x/time`. `x/text` and `x/crypto` are already there through pgx and the SSH server.
+The code is one Go package, `access`, with the functions `Resolve`, `May`, `PathsAllowed` and `Sign` (above), `MayReport` (one check name in many repositories, grants loaded once, for `claim`; it follows the rules of `May`, so it answers no for every name if `Launcher` is set), `Exchange`, `KeyToken` (for git-lfs) and `FoldPath` (case folding and NFC, also for `large-files.md`). New dependencies: `go-oidc` with `go-jose`, `golang.org/x/oauth2` in the client, `x/time`. `x/text` and `x/crypto` are already there through pgx and the SSH server.
 
 **Before the format freezes** only two things are needed: the signature in `Tail`, and the built-in email form, because both end up in hashed bytes.
 
@@ -757,6 +805,8 @@ The code is one Go package, `access`, with the functions `Resolve`, `May`, `Path
 - **Text in a repository tells an agent to do harm.** The agent can do only what its run token allows. Give runs `land` on `agent/*` and let required checks guard `main`.
 - **Laundering.** An agent limited to `docs` cannot create a changeset that brings a new content outside `docs`, with `changeset_create`, `changeset_combine` or a push. But rules at the branch test the account that **lands**. If a strong account lands a stranger's draft, the strong account's rights count. A product that lands for its users must use each user's token, not its own service.
 - **An agent passes its own test.** `check_report` is never implied, never through OAuth, and must be named in the token.
+- **Too many people may assume a strong service.** Each of them has its rights. `grant_list` with `in: "service:…"` shows who. Give `assume` to a small group, and keep required checks on the branches that the service may land on: they hold for it as for everyone.
+- **Approving one's own change through another identity.** A run cannot report a check. A product that wants a second person must compare persons: `by` and `launched_by` in `changeset_get`, each replaced by its owner if it is an agent. It does this for every changeset that the approval covers: the whole stack, and the source of each changeset that `land` or `changeset_combine` rewrote.
 - **An ID token for another program.** `aud` must be ours. A CI token has `public_url`, a person's has a client id; one cannot be used as the other.
 - **Account takeover by email.** Impossible here: email is never a key.
 - **Name takeover.** Old names stay blocked, also after a person is erased, and scopes and grants hold ids.
@@ -786,7 +836,7 @@ The code is one Go package, `access`, with the functions `Resolve`, `May`, `Path
 
 Each runs on SQLite and PostgreSQL unless it needs no database.
 
-1. The truth table above, as a table test on `May`. Nil caller: refused for every operation in the table of operations.
+1. The truth table above, rows 1 to 19, as a table test on `May`; rows 20 and 21 are in test 21. Nil caller: refused for every operation in the table of operations.
 2. For every operation and a token with no rights: `not_found` for a private repository, and the same bytes for a missing one.
 3. Token chain: login, run, sub-run. `logout` stops only the first. `token_revoke` on the first stops all three, an SSH key and a git-lfs token of this key. `ssh_key_revoke` stops the git-lfs token. Disabling the owner stops all.
 4. `credentials`: a login token makes a token for 90 days in minute 9 and is refused in minute 11. A child that it makes in minute 20 with `credentials` in its list is refused as well.
@@ -806,6 +856,7 @@ Each runs on SQLite and PostgreSQL unless it needs no database.
 18. A `docs` approval: `pass` on the source; `main` moves in another file: lands. The author amends: refused. A land with a merged file: refused, and the new id is returned. With `on_result`, a `pass` on the source alone is refused.
 19. Limits: call 601 in a minute gives 429 with `Retry-After`; 1,000 `PUT`s of a content do not. Two agents together cannot pass the owner's limit. 100 calls with bad tokens from one address do not stop a good token from there.
 20. The log of a full test run contains no text that matches `tal_[a-z2-7]{58}`.
+21. Runs under a shared identity: rows 15 to 21 of the truth table. A token that asks for more than its parent gets nothing more. The run is refused after each of these alone: the starter's token is revoked, the starter is disabled, the owner of a starting agent is disabled, the starter leaves the group, the grant expires. It cannot use `as`, cannot make a token for another account, and cannot list or revoke another person's run. A land writes the service and the starter to `ref_moves`. A second starter who uses the same `request_key` gets `invalid`.
 
 The eight rules of this part for `tal verify`, from `account_name` to `one_signing_key`, stand in `quality.md`, each with the damage that its test makes.
 
@@ -824,6 +875,7 @@ The eight rules of this part for `tal verify`, from `account_name` to `one_signi
 - The answers 401, 403 and 400 of test 9 with the MCP Go SDK behind the small handler.
 - The table of attacks with real git merges (`git merge-tree`, `git commit-tree`, `git diff-tree`) and 186 random pushes. The rules ran in a Python model, not in `moveRefs`.
 - SSH signatures from about 30 lines of Go: `git verify-commit` accepted a good one and refused an ended key, an unlisted key and a changed message. Same id twice. 0.17 ms and 306 bytes for each commit. The lines had 64 characters there; `writing.md` has the probe with 70, which has the same length.
+- Shared identities, added later on the same day: rows 15 to 19 and 21 of the truth table, a child of such a run, a run that an agent started, and the end of a run for each of the five reasons in test 21, on both databases. `token_create` with `as`, the list and revoke rules, and the limits did not run.
 
 **Read on 2026-12-27:** the MCP authorization pages of revision 2026-07-28 ([overview](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization), [discovery](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization/authorization-server-discovery), [registration](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization/client-registration), [security](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization/security-considerations)) and the [list of extensions](https://github.com/modelcontextprotocol/ext-auth); the ID token pages of [GitHub](https://docs.github.com/en/actions/reference/security/oidc) and [GitLab](https://docs.gitlab.com/ci/secrets/id_token_authentication/); [SLSA source requirements 1.2](https://slsa.dev/spec/v1.2/source-requirements); git's text on [`gpg.ssh.*`](https://raw.githubusercontent.com/git/git/master/Documentation/config/gpg.adoc). The GitHub, GitLab, SLSA and git pages were read through a summarising tool, not word by word.
 
