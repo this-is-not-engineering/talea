@@ -1,5 +1,7 @@
 # Protocol, transports, the `tal` command and import
 
+[`docs/design/`](../design/README.md) wins where it differs from this file.
+
 Designed on 2026-12-27, from the project owner's comments on the proposal, and corrected the same day after a review (see `repositories.md`); the corrections were not reviewed again. Nothing is built. `[P]` marks a probe on git 2.43.0.
 
 ## The published protocol
