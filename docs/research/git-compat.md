@@ -98,10 +98,14 @@ Not measured: the cost of writing git objects inside a land. Step 2 of the propo
 | G4 | `refs/for/<branch>` | Two clones push at once and both land |
 | G5 | Maintenance, snapshots, measurement on a large repository | Partial clone of a repository with a million objects |
 | G6 | Removing a secret | Old ids are refused, the list of new ids is served |
-| G7 | SSH, LFS, Go module fetch | |
+| G7 | LFS, Go module fetch. SSH moved to G3, together with push (`interfaces.md`) | |
 
 The designer's estimate for the whole layer is about 2,950 lines of Go. It is an estimate, not a measurement.
 
 ## Not checked
 
 Tree derivation from real changesets (the probes copied git objects), SSH, concurrent pushes, repositories above 12 MiB, clients other than git 2.43 and go-git v5, and the cost of updating the git copy inside every ref move. A probe exported the git objects of one 12 MiB repository at 105 to 238 commits a second, which is 1.2 to 2.6 hours for a million commits. It copied git objects and did not derive trees from changesets, so the speed of a real rebuild is not measured.
+
+## Later additions
+
+Forks, who may read which id, and which server holds the git copy are designed in `repositories.md` (2026-12-27). It adds two rules to this file: git copies never borrow objects from each other, only from a frozen base; and a wanted id that is a tree or a file is checked as well, not only commits.

@@ -30,6 +30,8 @@ It was gathered on 2026-12-26, and the files from `improvements-check.md` down o
 | `gaps.md` | Twelve subjects the proposal does not cover, ranked, with the smallest next action for each. |
 | `ci.md` | The survey of CI engines and runners, the first CI design and its review. |
 | `proposal-ci-review.md` | The review of `../proposal-ci.md` and of the changes of 2026-12-27 to `../proposal.md`. |
+| `repositories.md` | The repository model: forks, who may read what, the home server of a repository. With probes of a leak between forks. |
+| `interfaces.md` | The published protocol and why it is not REST, GraphQL or gRPC; SSH; the `tal` command for people; import, what it keeps and what it drops. |
 | `ci-prototype/` | A throwaway prototype of the check table, the gate and the runner. A probe, not product code. |
 
 ## Goal
@@ -49,7 +51,7 @@ Direction chosen by the project owner on 2026-12-26: the native Scion-style mode
 
 ## How to read this
 
-- Every file except `design.md` and this one is the report of a research or review agent, lightly cleaned. They are sources, not decisions, and they disagree with each other in places. `design.md`, `git-compat.md` and `storage.md` record what was decided; the newer of them wins where they differ.
+- Most files are reports of a research or review agent, lightly cleaned. They are sources, not decisions, and they disagree with each other in places. `design.md`, `git-compat.md`, `storage.md`, `repositories.md` and `interfaces.md` record what was decided; the newer of them wins where they differ.
 - "Confirmed" in a report means the agent opened the page or ran the test. Two claims in `status.md` were opened a second time and held: the interview details (Rust server and client, no open-source release) and the `GoogleCloudPlatform/scion` collision.
 - Nothing was built. The only code kept is the CI prototype in `ci-prototype/` and the one-tool MCP skeleton in `mcp-surface.md`, on Go 1.27.5 against `github.com/modelcontextprotocol/go-sdk` v1.9.1.
 - Paths that start with `scratch/` point at temporary files of the research session. They were not kept.

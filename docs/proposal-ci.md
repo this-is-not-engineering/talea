@@ -79,6 +79,7 @@ Not planned until a real branch needs them: a merge queue, and automatic revert.
 | A general job runner beside the server, such as Dagu (Go, GPL-3.0) | Workers that call out, MCP tools, history, a web page. It ran with the prototype in a 16-line job file. Works with this proposal at any time. | A 226 MB binary, state in files, and logs under its own accounts. |
 | An engine with a job file, a run history and its own container handling (the previous version of this proposal) | Jobs are versioned with the code. Full logs, live output. | About 1,300 lines by a first guess; comparable parts of Woodpecker are about 4,600. A job format of our own, which pulls towards caches, a matrix and a web page. |
 | Serve the protocol of an existing runner | Maintained runners. An unchanged Gitea runner accepted jobs from a 66-line stand-in server. | None of the seven surveyed has a published, versioned protocol, so an update can break it. |
+| Dagger inside the server | Pipelines as code in eight languages, caching, parallel steps, the same run on a laptop and in CI. | It runs tests; it does not decide whether a branch may move, so the checks and the gate are needed anyway. Its engine is a privileged container. Better as the command of a runner: `tar x && dagger call test --source=.` needs no change here. Not tried. |
 | Only the checks and the gate, no runner | Two fewer calls and one command less. | No CI could test a draft, because git refuses commits that no branch reaches. |
 
 ## Plan

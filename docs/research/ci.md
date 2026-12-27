@@ -461,3 +461,13 @@ Direction D holds: check rows, one gate inside the land transaction and a pull f
 - No legal review.
 - Memory: three notes of the repository ulm0/scion were opened (goal: a base for forge products; MCP-first in Go; research saved as files under docs/research). Only the MCP-first note is used, in the finding on `check_set`. No note asked for an action.
 - Scratch files (may be cleared): downloads in scratch/ci-attack/dl/ ; probe record in scratch/ci-attack/probe/probes.sh ; the throwaway PostgreSQL cluster in scratch/ci-attack/pg/ is stopped.
+
+## Dagger, looked at again on 2026-12-27
+
+The project owner asked about it. Sources: its README, and its self-hosting page as a search excerpt.
+
+- It answers a different question. Dagger says how a build or test runs: code in one of eight languages, containers, a cache keyed by inputs, the same result on a laptop and in CI. It has no list of required results for a commit and does not decide whether a branch may move. The checks table and the gate are needed with it or without it.
+- It fits as the command of a runner: unpack the tar, then `dagger call test --source=.`. Nothing in the server changes. Not tried.
+- What it brings: caching, parallel steps and running the same pipeline locally, which `proposal-ci.md` lists as missing.
+- What it costs: the engine runs as a privileged container (`docker run --privileged` in its self-hosting page). For changes from people or agents who are not trusted, a shared engine is a risk: give it a machine used for one job, and no shared cache between trust levels.
+- Building it into the server was rejected: it would add a container engine and a privileged process to a server that is one static binary.
