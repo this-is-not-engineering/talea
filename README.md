@@ -43,3 +43,7 @@ The [proposal](docs/proposal.md#plan) says what each step must show before the n
 ## The name
 
 *Talea* is Latin for a cutting used to grow a new plant, which is also what a scion is. The design grows from Scion, the system that Anthropic described in October 2026.
+
+## License
+
+[Apache License 2.0](LICENSE).
