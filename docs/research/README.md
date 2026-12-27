@@ -2,14 +2,14 @@
 
 Background research for a from-scratch Go implementation of the server-centric version control system that Anthropic describes in [Redesigning source control at Anthropic](https://www.anthropic.com/research/redesigning-source-control) (published 2026-10-13, updated 2026-10-15). The article itself is not copied here.
 
-It was gathered on 2026-12-26, and the last six files of the table on 2026-12-27. Versions, star counts and release dates are as of those days.
+It was gathered on 2026-12-26, and the files from `improvements-check.md` down on 2026-12-27. Versions, star counts and release dates are as of those days.
 
 ## Files
 
 | File | What it holds |
 |---|---|
 | `../proposal.md` | The short proposal for discussion. Start here. |
-| `../proposal-ci.md` | A separate proposal: tests before a land, and a small CI engine. |
+| `../proposal-ci.md` | A separate proposal: tests before a land, with a very small runner. |
 | `design.md` | The chosen design of the native core. |
 | `status.md` | Where Scion stands: not open source, public reimplementations, reactions, criticisms, name collisions. |
 | `naming.md` | Name candidates with collision checks. Recommendation: `talea`, binary `tal`. |
@@ -30,6 +30,7 @@ It was gathered on 2026-12-26, and the last six files of the table on 2026-12-27
 | `gaps.md` | Twelve subjects the proposal does not cover, ranked, with the smallest next action for each. |
 | `ci.md` | The survey of CI engines and runners, the first CI design and its review. |
 | `proposal-ci-review.md` | The review of `../proposal-ci.md` and of the changes of 2026-12-27 to `../proposal.md`. |
+| `ci-prototype/` | A throwaway prototype of the check table, the gate and the runner. A probe, not product code. |
 
 ## Goal
 
@@ -50,6 +51,6 @@ Direction chosen by the project owner on 2026-12-26: the native Scion-style mode
 
 - Every file except `design.md` and this one is the report of a research or review agent, lightly cleaned. They are sources, not decisions, and they disagree with each other in places. `design.md`, `git-compat.md` and `storage.md` record what was decided; the newer of them wins where they differ.
 - "Confirmed" in a report means the agent opened the page or ran the test. Two claims in `status.md` were opened a second time and held: the interview details (Rust server and client, no open-source release) and the `GoogleCloudPlatform/scion` collision.
-- Nothing was built. The only code that ran is the one-tool MCP skeleton in `mcp-surface.md`, on Go 1.27.5 against `github.com/modelcontextprotocol/go-sdk` v1.9.1.
+- Nothing was built. The only code kept is the CI prototype in `ci-prototype/` and the one-tool MCP skeleton in `mcp-surface.md`, on Go 1.27.5 against `github.com/modelcontextprotocol/go-sdk` v1.9.1.
 - Paths that start with `scratch/` point at temporary files of the research session. They were not kept.
 - Not checked anywhere: trademarks for the candidate names, a real MCP host, a load balancer, a second server replica.

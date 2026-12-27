@@ -12,7 +12,7 @@ On 2026-12-26 the last section of `assessment.md` suggested three improvements t
 
 - The section in `assessment.md` was rewritten. It now states the corrections and the outcome for each suggestion.
 - Suggestion 1 became a note on the schema: the graph row that `design.md` already writes gets generation, first parent and first-parent depth.
-- Suggestion 2 was replaced by a two-phase update of the git copy, recorded in `git-compat.md` under "Keeping the git copy current" and in `../proposal.md`. The three reviewers gave three variants; the one adopted is the git reviewer's, which the reviewer arguing against also reaches from the other side: git objects before the branch row, the ref right after, refuse when behind.
+- Suggestion 2 was replaced by a two-phase update of the git copy, recorded in `git-compat.md` under "Keeping the git copy current" and in `../proposal.md`. The three reviewers gave three variants; the one adopted takes the two phases from the git reviewer (git objects before the branch row, the ref right after) and the refusal when behind from the reviewer arguing against. A later review corrected details (`proposal-ci-review.md`).
 - Suggestion 3 was dropped as an improvement. It changed nothing.
 - Not adopted, kept as options: serving the older position for a bounded time, a `wait_git` flag on `land`, and content merge through `git merge-file`.
 

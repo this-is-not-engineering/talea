@@ -32,7 +32,7 @@ The design is built for trunk-based landing by agents, which works at step 2 (`c
   - Affects: Scion-style trunk (tests after merge, automatic revert); merge queue; pull-request approvals; monorepo ownership by path; forks.
   - Smallest fix: Three primitives, no queue or CI in the server. (1) Move one synchronous admission callback from step 5 into the branch-move function at step 4, with arguments (principal, ref, old, new, changed paths). (2) A read tool `ref_log(ref, after_seq)` over the branch-log rows that already exist, so CI polls instead of waiting for events. (3) `revert(changeset_id, ref)` that restores the first-parent entry of each changed path under the same path rule. For the bypass: exempt a merged path only if the first parent's entry also equals the entry at the merge base of the two parents; the probe shows that refuses P4.
 
-Applied to the proposal on 2026-12-27: a table of the ways of working, a tool to create, move and delete branches and tags in step 4, and a proposed rule for unprotected branches and tags. Not applied: `land(mode: merge)`, `land(mode: ff_only)`, a revert tool and an admission callback at step 4. They are choices for the group.
+Applied to the proposal on 2026-12-27: a table of the ways of working, a tool to create, move and delete branches and to create tags in step 4, and a proposed rule for unprotected branches and tags. Not applied: `land(mode: merge)`, `land(mode: ff_only)`, a revert tool and an admission callback at step 4. They are choices for the group.
 
 ## Each way of working
 

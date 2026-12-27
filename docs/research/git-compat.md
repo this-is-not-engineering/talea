@@ -44,22 +44,23 @@ Revised on 2026-12-27, after a check of three suggestions (`assessment.md`, last
 
 A branch move updates the copy in two phases:
 
-1. Before the ref row commits, the git objects of the new changesets are written into the copy. A push has already put them there.
+1. Before the ref row commits, the git objects of the new changesets are written into the copy. A push has usually put them there; this step checks. An id mismatch fails the move, for a push and for a land.
 2. The ref row commits.
 3. The copy's ref is updated with `git update-ref <ref> <new> <old>`, in the order of the ref rows.
-4. Then the caller gets its answer, and the branch-move event is sent.
+4. The branch row gets its event number, from a counter row updated in the same transaction, so that events commit in order. A PostgreSQL sequence does not guarantee that, and a probe lost an event with one.
+5. The caller gets its answer.
 
 What this gives:
 
-- A ref row never reaches a changeset whose git objects are missing from the copy. A fetch by id of a landed commit works even while the copy's ref is behind. A probe on git 2.43.0 confirmed that stock git serves an object by id while the ref still shows the old commit.
+- While the copy is served, a ref row never reaches a changeset whose git objects are missing from it.
 - The push result, the `land` result and the event all come after the ref update, so a clone started from any of them finds the commit by name and by id.
-- The copy's ref is behind only after a fault: a crash between steps 2 and 3, or an exporter stopped on an id mismatch. The server then marks the repository behind and reconciles in the background.
+- The copy's ref is behind only after a crash between steps 2 and 3. The server then marks the repository behind and reconciles in the background. A crash between steps 3 and 4 leaves a branch row with no event number; at start the server fills those, in branch order. No prune runs while the copy is behind.
 
 When the copy is behind:
 
-- A read waits up to two seconds, then is refused at `GET info/refs` with `Retry-After`. The status is 429 for a transient state, because git 2.54 and later can retry it, and 503 while a secret is removed or the exporter is stopped.
-- A push is refused at the advertisement, never on the later POST. A push that loses the compare-and-swap waits until the copy holds the winning commit and then answers `ng <ref> fetch first`.
-- A copy that is absent, importing or being rebuilt is not served.
+- A read waits up to two seconds, then is refused at `GET info/refs` with `Retry-After`. The status is 429 for a transient state, because git 2.54 and later can retry it, and 503 while a secret is removed.
+- A push is refused at the advertisement, never on the later POST. A push that loses the compare-and-swap waits up to two seconds for the copy to hold the winning commit and answers `ng <ref> fetch first`; after that it answers `ng <ref> git copy is behind, retry`.
+- A copy that is absent, importing or being rebuilt is not served. Lands go on; the copy takes them in before it is served again, and their events are numbered then.
 - The age of the oldest ref row not yet in the copy is a metric with an alarm.
 
 One git copy per repository serves clients. Two servers that each keep their own copy can disagree.
@@ -72,9 +73,9 @@ Not measured: the cost of writing git objects inside a land. Step 2 of the propo
 - A protected branch accepts only a new tip whose first-parent chain contains the old tip. This is stricter than git's fast-forward: after `git pull` made a merge, the old tip is an ancestor but not on that chain, and the push is refused. The refusal names `git pull --rebase`. That merge cannot go to `refs/for/<branch>` either, because merge commits are refused there. `design.md` states the same rule.
 - `git push origin HEAD:refs/for/<branch>` asks the server to land. The server may rebase, so ids change. A probe showed that `git pull --rebase` then drops the local commit.
 - A push and an agent's `land` call one ref-move function under one lock. Path write rules run there for both.
-- Path write rules and merges. Checked on each changeset against its first parent, the rules refuse a token limited to some paths when it pushes a branch that merged main, because the merge carries main's changes. The reviewers' fix: check the first-parent chain from the old tip to the new one, on refs that carry rules; in a merge, a path whose entry equals the entry in another parent that is already an ancestor of a protected ref is exempt. This fix is text and is not tested.
+- Path write rules and merges. Checked on each changeset against its first parent, the rules refuse a token limited to some paths when it pushes a branch that merged main, because the merge carries main's changes. The reviewers' fix: check the first-parent chain from the old tip to the new one, on refs that carry rules; in a merge, a path whose entry equals the entry in another parent that is already an ancestor of a protected ref is exempt. A probe broke this fix: a token limited to `docs/` pushed a hand-made merge whose second parent was an older main commit, and so restored an old source file. One more condition refused it in an emulation: the first parent's entry must also equal the entry at the merge base of the two parents (`dev-styles.md`).
 - A merge commit pushed to `refs/for/<branch>` is refused.
-- Conversion and admission run in git's `pre-receive` hook, inside git's quarantine, so a refused push leaves nothing behind.
+- Conversion and admission run in git's `pre-receive` hook, inside git's quarantine, so a push refused there leaves nothing behind. The branch moves in `proc-receive`, when git has moved the objects into the copy. A push that loses the compare-and-swap there leaves objects until the next prune; they are not served, because no ref reaches them.
 
 ## Security
 

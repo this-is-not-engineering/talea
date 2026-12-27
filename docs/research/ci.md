@@ -1,6 +1,6 @@
 # CI: survey, first design and its review
 
-Asked by the project owner on 2026-12-26: "what about a ci engine around all this? it must be as lightweight as possible, runners, and all." Three agents worked in a chain on 2026-12-27: a survey of existing engines and runners, a design, and an attack on that design. `../proposal-ci.md` is the proposal that came out of it; it starts from the corrected shape at the end of this file, not from the first design. Nothing was built.
+Asked by the project owner on 2026-12-26: "what about a ci engine around all this? it must be as lightweight as possible, runners, and all." Three agents worked in a chain on 2026-12-27: a survey of existing engines and runners, a design, and an attack on that design. `../proposal-ci.md` is the proposal that came out of it; its first version started from the corrected shape at the end of this file. A second review replaced that with a lighter design (`proposal-ci-review.md`), so this file is background. Nothing was built.
 
 ## Survey of engines
 

@@ -1,134 +1,108 @@
-# Proposal: tests before a land, and a small CI engine
+# Proposal: tests before a land, with a very small runner
 
-Draft for discussion, 2026-12-27. It belongs to `proposal.md` and starts after step 4 of that plan. Nothing is built, and every size below is a guess.
+Draft for discussion, 2026-12-27, rewritten the same day after a review by five agents (`research/proposal-ci-review.md`). It belongs to `proposal.md`, which defines changeset, land, path rule and the native store. A *draft* here is a changeset on no branch.
 
 ## Summary
 
-Two parts, and the second is optional.
+The server keeps one table of *checks*: named results, such as `test`, for a changeset. A branch rule names the checks it requires, and a land without them is refused. The same table is the work queue and holds the end of each log, so there is no separate CI engine.
 
-1. **A check contract in the server.** CI writes a result for a changeset. A branch rule names the results it needs. `land` refuses, or waits, until they are there. With this part alone, a team that has a CI able to clone any git URL can keep it.
-2. **A small CI engine, as a removable product.** One queue in the same database, one runner command, one job file. It is for a team with no CI that fits, and for agents that must start a test and read its log over MCP.
+Anything that can make three HTTP calls can run the tests: a CI you already have, a shell script, or `tal runner`, a small command in the same binary.
 
-The recommendation is to build the first part inside step 5 of the main plan and the second only if the first repositories need it. Existing runners were looked at first; none can be used unchanged at a small cost (see Alternatives).
+A throwaway prototype of this shape works: about 340 lines of Go, with the MCP tools and the runner (`research/ci-prototype/`). In it an agent asked for a test of a commit that was on no branch, read the failing line over MCP, was refused, and landed the corrected commit. It is not the product: one repository, SQLite, a stand-in for `land`, no limits.
 
-Terms: a *check* is a named result (`test`: pass) for one changeset. A *run* is one execution of a job by the engine. A *gated branch* has a rule that requires checks.
-
-## Why not only an existing CI
-
-- The main proposal says the server "is not a forge" and that CI is a product on top. That stays true: only the gate has to be in the server, because only the server can refuse a land in the same transaction that moves the branch.
-- Existing CI fits only in part. GitHub's runner, Gitea and Forgejo Actions and Woodpecker start from a forge's webhooks or from the forge itself. A team on those keeps its CI only by keeping that forge as a mirror. A CI that takes any git URL and an outside trigger works with part 1 alone.
-- An outside CI cannot test a change before it is on a branch or tag, because the git interface refuses other ids. The engine can, because it reads the native store.
-
-## Part 1: the check contract
-
-**Checks.** `check_set(changeset, name, state, description)` records a result; `check_list(changeset, branch)` shows the results and says whether the branch would accept the change, and if not, why. The changeset is given as a native id or a git commit id, never as a branch name, because a branch can move between the test and the report. Both are ordinary tools, so agents, products and CI use the same call. States: pending, pass, fail, error, skipped.
-
-**Who may report.** A token needs the scope `check` and a list of the check names it may set. A branch rule names the check and the reporter it trusts, so an agent cannot pass its own test. The program that reports runs outside the job: if the tested code held the token, it could report a pass.
-
-**The gate.** A rule on a branch has two fields: `required` (check and reporter) and `max_behind` (how many landed changesets old the tested base may be). The gate reads them inside the land transaction. A result is bound to a changeset id, which fixes content and parents, so it never applies to other code. It can only be old, and `max_behind` limits how old.
-
-A stack is tested at its top. Changes below the top that fail alone are not detected.
-
-**Waiting.** `land` on a gated branch stores a request (change, branch, who asked) and answers `waiting` with the missing checks. When the last required check arrives, the server runs the land with the rights the requester has at that moment, and records the requester. No CI program ever needs the right to move a branch. `git push origin HEAD:refs/for/<branch>` does the same, and its message says that the land is waiting. A plain push to a gated branch is accepted only if the new tip already has its checks.
-
-**Events.** One table, one row per branch move, written after the git copy holds the commit. A consumer calls `events(after, limit)` and polls. Ids come from a counter row updated in the same transaction, so that they commit in order; a PostgreSQL sequence does not guarantee that, and a probe lost an event with one. A consumer that was down continues from its last id.
-
-Size: 600 to 700 lines of Go. The main proposal gets one correction from this: required checks are rows that CI writes before the land, not a callback the server makes during it. That needs no outbound call inside a transaction, and works when CI sits behind a firewall.
-
-## Part 2: the engine
+## How it works
 
 ```
- agent ── run_start, run_get, run_log ──►┌─────────────┐
-                                         │ tal serve   │
- land on a gated branch ────────────────►│ runs table  │── check_set ──► gate
-                                         └──────┬──────┘
-                                   claim, log, finish (runner calls out)
-                                                │
-                                         ┌──────▼──────┐
-                                         │ tal runner  │── docker or podman
-                                         └─────────────┘
+ agent, git push ── land ──► refused: "test" missing ──► marks it requested
+                                                             │
+        ┌────────────────────────────────────────────────────┘
+        ▼
+ ┌──────────────┐   claim   ┌──────────────────────────────────┐
+ │ checks table │◄──────────│ tal runner, a script, or your CI │
+ │              │   tree    │ behind NAT is fine: it calls out │
+ │              │──────────►│                                  │
+ │              │◄──────────│                                  │
+ └──────┬───────┘ check_set └──────────────────────────────────┘
+        ▼
+ land again ──► the gate sees `pass` ──► the branch moves
 ```
 
-**Job file.** `.talea/ci.json` in the repository, read from the changeset under test:
+**Two tools**, for agents, products and CI alike:
 
-```json
-{
-  "version": 1,
-  "jobs": {
-    "test": {
-      "image": "docker.io/library/golang@sha256:<digest>",
-      "run": "go vet ./...\ngo test ./...",
-      "branches": ["main"],
-      "timeout_minutes": 15
-    }
-  }
-}
+- `check_set(changeset, name, state, output)`. `requested` asks for a check. `pass` and `fail` report it, with the last 20 KiB of the log.
+- `check_list(changeset, branch, wait)` returns the results, the log ends, and what the branch still needs.
+
+**Two calls for a runner**, over plain HTTP: `claim` hands out the oldest requested check, and `tree` streams the files of a changeset as a tar, drafts included. The runner needs no git and no access to the git copy.
+
+**The gate.** Only `pass` opens it. It is read in the transaction that moves the branch, whichever way the branch is moved: `land`, a push, or the branch tool. A branch with required checks is always a protected one.
+
+**Nothing waits inside the server.** A refused `land` names the missing checks and marks them requested. The caller waits with `check_list` and lands again. `git push origin HEAD:refs/for/<branch>` behaves the same: the first push is refused and starts the tests, and a second push of the same commits lands.
+
+**What a pass means.** It belongs to one changeset and cannot be moved to another. But a land rebases when the branch has moved, so the code that lands may never have been tested as a whole, and two changes that each pass can break the branch together. Proposed answer: after each move of the branch, the server requests the same checks for the new tip, so a break shows. It does not repair it.
+
+**The runner.** The operator starts one per check:
+
+```
+tal runner test 15 docker run --rm -i … sh -c 'tar x && sh ./ci.sh'
 ```
 
-Jobs are independent and run in parallel. Exit code 0 is a pass; a timeout is a fail. JSON, because Go's standard library reads it. A job runs when a waiting land needs it, after a move of a listed branch, or when someone calls `run_start`. Never on its own for a draft changeset. A job that is required and missing from the file leaves its check missing, so the land stays blocked.
+It claims `test`, pipes the tar into the command, and reports the exit code and the end of the output; 15 is the time limit in minutes. The repository supplies the script. Docker, podman, a sandbox, or `ssh` to another machine are all just a different command. If a runner dies, the check is handed out once more after its time limit; a second loss is a fail.
 
-**Runner.** `tal runner` is the same binary. It calls out to the server, so it works behind NAT, and it makes three HTTP calls:
+## Using a CI you already have
 
-| Call | What it does |
-|---|---|
-| `claim` | Waits up to 30 seconds for a run and takes it with a lease of 60 seconds |
-| `log` | Appends output, renews the lease, and learns whether to stop |
-| `finish` | Reports the exit code; the engine writes the check |
-
-A runner that disappears loses its lease and the run is given out once more. A failed job is never repeated by itself.
-
-The source arrives as a tar stream from the native store, unpacked inside the container. The runner host therefore needs no git, handles no file of the tested change, and does not wait for the git copy. The cost: the job has no `.git` directory.
-
-**For agents.** Three tools: `run_start(changeset, job)`, `run_get(run, wait)` and `run_log(run, cursor, match)`. An agent starts a test on a draft, waits, and reads the failing lines in one page, without a clone and without landing.
-
-Size: about 1,300 lines of Go, two tables (`runs`, `run_log`), no new dependency; the runner host needs docker or podman.
+GitHub, GitLab and Gitea can start a workflow through their API with text inputs. A small repository holding one workflow is enough: it receives a changeset id, fetches the tar, runs the tests and calls `check_set`. The code itself is not mirrored. What is lost is their automatic start on a push; a small program that claims checks and starts the workflow replaces it. This was read in their documentation and not tried.
 
 ## Security
 
-Every run is hostile code, whoever asked for it.
+Every tested change is hostile code, whoever wrote it.
 
-- **One kind of runner, with no credentials.** The server stores no secrets and the job gets no token. Deploy jobs are therefore outside this design.
-- **One token per runner**, limited to named repositories, with an expiry and a number of claims that the server enforces. A shared token would turn one escaped container into a permanent false runner that can read every repository it serves.
-- **Containers** drop all capabilities, run as a non-root user with limits on memory, processor and processes, and get a network of their own that is removed after the run. The runner executes one job at a time by default. The operator blocks private address ranges with a firewall rule and lists the allowed image registries.
-- **Limits per principal**: waiting lands, runs per hour, log size (1 MiB, kept seven days).
-- **The job file is protected** by a path rule on gated branches, so a token without that right cannot land a change to it.
-- Log text is output of untrusted code. It is returned in a field of its own, marked as data, and never read for the result.
+- **Who may report.** A token lists the check names it may set. No agent token has one, so an agent cannot pass its own test. The tested code never sees the token.
+- **Who may ask.** Asking for a check runs code on your machines, so it needs a right of its own, off by default. A refused `land` asks only for the checks of that branch.
+- **One token per runner**, for named repositories and checks, with an expiry. A stolen one can still pass every check it names and read those repositories until it expires. A machine used for one job gets a token good for one claim.
+- **The container is the operator's.** The documentation must give one safe command: no capabilities, no new privileges, not root, a read-only root, limits on memory, processor, processes and disk, and the time limit inside the container as well, because a container outlives a runner that dies.
+- **Network off by default.** Turn it on only after blocking private and link-local addresses, which include the cloud metadata service, and the runner's own host.
+- **Limits per caller** on open requests and requests per hour.
+- **Log text is untrusted data** in its own field. An agent may still obey what it reads there; the gate and its token's rights limit the damage.
 
-Three limits stay, and should be said aloud. A container shares the kernel, so it is not a boundary against a determined attacker; a sandbox runtime such as gVisor or one-job machines are. A check from the engine is as trustworthy as the runner that ran it. And no gate stops an author who weakens the tests; path rules and review do.
+Three limits remain. A container shares the kernel, so it does not stop a determined attacker; a sandbox such as gVisor or one-job machines do. A pass is as trustworthy as the machine that reported it. And an author can weaken the tests; a path rule on the test script, and review, are the answer to that.
 
-## What people will miss
+## What you do not get
 
-Accepted for a first version, to be said before anyone is invited: no cache, no artifacts, no service containers (a database beside the tests must start inside the job), no matrix, no dependencies between jobs, no web page, no schedule, no Windows or macOS runner. After a push to `refs/for/<branch>`, git reports success while the land still waits; the result comes from `check_list` or from a second push of the same commit.
+Full logs and history of earlier runs, live output, cancelling, caches, artifacts, secrets for jobs, a matrix, dependencies between jobs, schedules and a web page. The image and the time limit live with the runner and not in the repository, so a new check needs the operator. Tests that need the internet need the network switched on.
 
-Each of these has one condition for adding it, listed in `research/ci.md`. Two parts of the first design were removed on purpose after review:
-
-- **A merge queue.** `max_behind` covers the need at first. Build a queue when a real branch keeps answering that the tested base is too old.
-- **Automatic revert of a change that breaks a branch after landing.** The rule in the first design found no culprit when two bad changes landed together, and let a false runner remove any change. Until then a failed run after a land is a check that people and agents can see.
+Not planned until a real branch needs them: a merge queue, and automatic revert.
 
 ## Alternatives
 
 | Alternative | For | Against |
 |---|---|---|
-| Part 1 only | Smallest. Every other option needs it. | No runners. Agents cannot start or read a run. |
-| Serve the protocol of an existing runner | Maintained runners, Kubernetes, and with Gitea's the GitHub Actions ecosystem. | No runner protocol is a published standard. Gitea's six calls carry a GitHub Actions workflow, so the server would have to implement that model. Woodpecker's agent refuses a server with another protocol version, now 16. |
-| Woodpecker unchanged, with an adapter that makes Talea look like a forge | No engine to write. A pipeline syntax that exists. | The adapter's interface has 19 methods, among them login, teams and pull requests, which the server does not have before step 5. It stays possible later, outside the server. |
-| Both parts, the engine as a removable product (**proposed**) | Works with an existing CI, and without one. The engine reports like any outside CI, so it can be replaced. | A job format of our own. One more thing to maintain, with a known pull towards caches, a matrix and a web page. |
+| A general job runner beside the server, such as Dagu (Go, GPL-3.0) | Workers that call out, MCP tools, history, a web page. It ran with the prototype in a 16-line job file. Works with this proposal at any time. | A 226 MB binary, state in files, and logs under its own accounts. |
+| An engine with a job file, a run history and its own container handling (the previous version of this proposal) | Jobs are versioned with the code. Full logs, live output. | About 1,300 lines by a first guess; comparable parts of Woodpecker are about 4,600. A job format of our own, which pulls towards caches, a matrix and a web page. |
+| Serve the protocol of an existing runner | Maintained runners. An unchanged Gitea runner accepted jobs from a 66-line stand-in server. | None of the seven surveyed has a published, versioned protocol, so an update can break it. |
+| Only the checks and the gate, no runner | Two fewer calls and one command less. | No CI could test a draft, because git refuses commits that no branch reaches. |
 
 ## Plan
 
-| Step | Built | Shown working |
-|---|---|---|
-| C1, inside step 5 | Checks, gate, waiting lands, events | An outside script of about 30 lines reads the events, clones, tests and reports. A land without the check waits, and completes when the check arrives. |
-| C2, after step 5, if needed | Engine and runner | An agent starts a run on a draft over MCP and reads the failing lines. The runner sits behind NAT. Killing it during a job gives one retry on another runner. |
-| C3, as measurements require | A cache first; then what the list above asks for | |
+It is part of step 5 of the main plan. If the main plan falls back to plain git repositories, all of this stays, and the tar comes from `git archive`.
+
+| Built | Shown working |
+|---|---|
+| The table, two tools, the gate, two runner calls, `tal runner`, limits, SQLite and PostgreSQL | An agent's land is refused, tested on a runner behind NAT, and lands. Killing the runner moves the job to another one. |
+
+There is no size estimate. The prototype's 340 lines are a lower bound: tests, limits, token expiry and PostgreSQL come on top.
 
 ## Decisions
 
-1. **Do the first repositories have a CI that takes a plain git URL and an outside trigger?** If yes, stop after C1 and build no engine.
-2. **Checks as rows written by CI**, instead of the callback in the main proposal.
-3. **Network for jobs.** With none, a job cannot download its dependencies, and there is no cache. Proposed: outbound access on, private ranges blocked by the operator.
-4. **JSON only for the job file**, or YAML as well at the cost of one dependency.
+Now, because it shapes the main proposal:
+
+1. **Checks are rows that CI writes before the land**, not a callback from the server. `proposal.md` already assumes this.
+2. **A land without its checks is refused, and the caller lands again.** The alternative is that the server waits and lands by itself: easier for people, but it needs stored requests, delayed actions with someone else's rights, and rules for every way a wait can end.
+
+After the decision point at step 3:
+
+3. **Which first repositories cannot use the CI they have?** If there are none, `tal runner` can be left out; the two calls stay.
+4. **Isolation and network** for runners: plain containers or a sandbox, and whether any job needs the internet.
 
 ## Not checked
 
-No part was run as a whole. Probed: the lost event on PostgreSQL, and the claim statement on SQLite and PostgreSQL. Not tested: containers, networks, the tar stream, runner tokens with a claim count, and the waiting lands. The survey, the first design and its review are in `research/ci.md`.
+The prototype ran on one machine, so NAT was not tested, nor PostgreSQL, podman, gVisor, large trees or many runners. The re-test of a new branch tip, the marking of missing checks by `land`, and the refused first push to `refs/for/` are text only.
