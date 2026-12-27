@@ -2,6 +2,8 @@
 
 Name: Talea (command `tal`). Draft for discussion, 2026-12-26, revised on 2026-12-27.
 
+Why the name: *talea* is Latin for a cutting used to grow a new plant, which is also what a scion is, and this design grows from Scion. It is also the root of *tally*, the notched stick that was split so that each side kept a matching record. The name `scion` itself was already taken by other Go projects.
+
 Nothing is built. The design had three rounds of adversarial review and a few small probes. Two reviews of this proposal followed; their blockers and major findings are applied here (`research/proposal-review.md`). A later check of three suggested improvements changed how the git copy is kept current (`research/improvements-check.md`). Tests before a land, and a small CI engine, have a proposal of their own: `proposal-ci.md`.
 
 ## Summary
