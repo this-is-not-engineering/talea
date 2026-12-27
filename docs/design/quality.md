@@ -346,14 +346,15 @@ SELECT r.repo_id, r.owner FROM repos r WHERE NOT EXISTS (SELECT 1 FROM principal
 -- grant_holder        UPDATE grants SET right_name = 'server_admin' WHERE right_name = 'repo_admin'
 SELECT g.principal_id, g.right_name FROM grants g JOIN principals p ON p.principal_id = g.principal_id
   WHERE p.kind NOT IN ('person', 'service', 'group') OR (g.scope = 'server' AND p.owner_id IS NOT NULL)
-    OR (g.scope <> 'server' AND g.right_name IN ('server_admin', 'principal_admin'));
+    OR (g.scope <> 'server' AND g.right_name IN ('server_admin', 'principal_admin'))
+    OR (g.right_name = 'assume') <> (g.scope LIKE 'service:%');
 -- member_kind         UPDATE principals SET kind = 'agent' WHERE name = 'bob'
 SELECT m.group_id, m.principal_id FROM group_members m JOIN principals g ON g.principal_id = m.group_id
   JOIN principals p ON p.principal_id = m.principal_id WHERE g.kind <> 'group' OR p.kind NOT IN ('person', 'service');
 -- token_chain         UPDATE tokens SET principal_id=(SELECT principal_id FROM principals WHERE name='bob') WHERE parent_id IS NOT NULL
 SELECT t.token_id, p.token_id FROM tokens t JOIN tokens p ON p.token_id = t.parent_id
   JOIN principals a ON a.principal_id = t.principal_id
-  WHERE (t.principal_id <> p.principal_id AND a.owner_id IS DISTINCT FROM p.principal_id) OR t.ssh_key_id IS NOT NULL;
+  WHERE (t.principal_id <> p.principal_id AND a.kind <> 'service' AND a.owner_id IS DISTINCT FROM p.principal_id) OR t.ssh_key_id IS NOT NULL;
 -- one_primary         UPDATE emails SET is_primary = 1
 SELECT principal_id, count(*) FROM emails WHERE is_primary = 1 GROUP BY principal_id HAVING count(*) > 1;
 -- rule_value          UPDATE ref_rules SET on_result = 1 WHERE check_name = ''

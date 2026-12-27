@@ -475,7 +475,7 @@ Each is a `/v1` call and a `tal` subcommand. The rights are defined in `access.m
 
 `ref_list` returns for each ref: `ref`, `changeset_id`, `git_id`, `tag_id?`, `moved_at`, `by`, sorted by name. With `contains`, a revision, it returns only the refs whose history has that changeset (`reading.md`).
 
-`ref_log` returns rows of `ref_moves`, newest first, 100 by default and at most 1,000: `move_no`, `ref`, `old`, `new`, `forced`, `via`, `by`, `acting_for`, `at`. `old` and `new` have the form of a `ref` event. Their `git_id` is `null` when the changeset is deleted. It answers "who moved this branch in March", because `ref_moves` is never cleaned.
+`ref_log` returns rows of `ref_moves`, newest first, 100 by default and at most 1,000: `move_no`, `ref`, `old`, `new`, `forced`, `via`, `by`, `acting_for`, `launched_by?`, `at`. `old` and `new` have the form of a `ref` event. Their `git_id` is `null` when the changeset is deleted. It answers "who moved this branch in March", because `ref_moves` is never cleaned.
 
 ### `ref_set`
 

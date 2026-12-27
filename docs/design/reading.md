@@ -247,11 +247,11 @@ A path that is renamed ends its history. If the oldest item added the file and w
 
 `changeset_id`, `git_id`, `parents[]`, `author`, `committer`, their times, `message`, `signed`, `erased?`, and:
 
-- `origin`: `by`, `acting_for`, `via`, `at`. Only the row of **this** repository. If another fork has the changeset too, its row must not show.
+- `origin`: `by`, `acting_for`, `launched_by?`, `via`, `at`. Only the row of **this** repository. If another fork has the changeset too, its row must not show.
 - `landed[]`: `ref`, `move_no`, `landed_id`, from `landed`, for this repository.
 - `draft`: `expires_at`, if it is one. Its account is `by` in `origin`.
 
-Over MCP the first lines are `== by ana.claude, verified` and `== author Ana Diaz, as the commit claims`. The message is cut at 8 KiB there. The files are not in it; `diff` gives them.
+Over MCP the first lines are `== by ana.claude, verified` and `== author Ana Diaz, as the commit claims`. For a run under a shared identity the first line is `== by acme.reviewer, started by ana, verified`. The message is cut at 8 KiB there. The files are not in it; `diff` gives them.
 
 ### `diff`
 

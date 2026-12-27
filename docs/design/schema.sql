@@ -201,6 +201,7 @@ CREATE TABLE origins (                   -- who brought a changeset, verified; i
   principal_id BYTEA  NOT NULL,
   token_id     BYTEA,
   acting_for   TEXT,                     -- claim of the caller: person, workflow or model
+  launched_by  BYTEA,                    -- verified: who started a run under a shared identity (access.md), else NULL
   via          TEXT   NOT NULL,          -- 'mcp', 'http', 'git', 'land'
   created_at   BIGINT NOT NULL,
   PRIMARY KEY (pool_id, changeset_id, repo_id),
@@ -239,6 +240,7 @@ CREATE TABLE ref_moves (                 -- append only
   principal_id BYTEA  NOT NULL,
   token_id     BYTEA,
   acting_for   TEXT,
+  launched_by  BYTEA,                    -- as in origins
   via          TEXT   NOT NULL,          -- 'land', 'git', 'ref_set', 'import', 'follow', 'fork'
   request_key  TEXT,                     -- of the caller, at most 255 bytes; the same key returns this result
   created_at   BIGINT NOT NULL,
@@ -412,7 +414,7 @@ CREATE INDEX trusts_by_principal ON trusts (principal_id, issuer);
 -- [access.md, step 1] the rights of an account
 CREATE TABLE grants (
   principal_id BYTEA  NOT NULL REFERENCES principals (principal_id), -- person, service or group
-  scope        TEXT   NOT NULL,          -- 'server', 'owner:<hex principal_id>', 'repo:<hex repo_id>'
+  scope        TEXT   NOT NULL,          -- 'server', 'owner:<hex principal_id>', 'repo:<hex repo_id>', 'service:<hex principal_id>'
   right_name   TEXT   NOT NULL,
   pattern      TEXT   NOT NULL,          -- ref for 'land', check name for 'check_report', else ''
   created_by   BYTEA  NOT NULL,
