@@ -38,7 +38,7 @@ A throwaway prototype of this shape works: about 340 lines of Go, with the MCP t
 
 **Nothing waits inside the server.** A refused `land` names the missing checks and marks them requested. The caller waits with `check_list` and lands again. A push, to the branch or to `refs/for/<branch>`, behaves the same: the first is refused, but the server keeps its changesets as drafts and starts the tests; a second push of the same commits lands.
 
-**What a pass means.** It belongs to one changeset and cannot be moved to another. In a stack or a push of several commits only the top one needs it, so those below may be untested. But a land rebases when the branch has moved, so the code that lands may never have been tested as a whole, and two changes that each pass can break the branch together. Proposed answer: after each move of the branch, the server requests the same checks for the new tip, so a break shows. It does not repair it.
+**What a pass means.** It belongs to one changeset and cannot be moved to another. In a stack or a push of several commits only the top one needs it, so those below may be untested. A land also rebases when the branch has moved, so the code that lands may never have been tested as a whole, and two changes that each pass can break the branch together. Proposed answer: after each move of the branch, the server requests the same checks for the new tip, so a break shows. It does not repair it.
 
 **The runner.** The operator starts one per check:
 
@@ -56,7 +56,7 @@ GitHub, GitLab and Gitea can start a workflow through their API with text inputs
 
 Every tested change is hostile code, whoever wrote it.
 
-- **Who may report.** A token lists the check names it may set, and a claimed check can be reported only by the token that claimed it. No agent token has one, so an agent cannot pass its own test. The tested code never sees the token.
+- **Who may report.** A token lists the check names it may set, and a claimed check can be reported only by the token that claimed it. No agent token lists any, so an agent cannot pass its own test. The tested code never sees the token.
 - **Who may ask.** Asking for a check runs code on your machines, so `check_set` with `requested` needs a right of its own, off by default. A refused `land` or push needs only the right to write that branch, and asks only for its checks; so whoever may land can run code there.
 - **One token per runner**, for named repositories and checks, with an expiry. A stolen one can still pass every check it names and read those repositories until it expires. A machine used for one job gets a token good for one claim.
 - **The container is the operator's.** The documentation must give one safe command: no capabilities, no new privileges, not root, a read-only root, limits on memory, processor, processes and disk, and the time limit inside the container as well, because a container outlives a runner that dies.
