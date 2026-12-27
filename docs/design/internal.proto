@@ -1,0 +1,234 @@
+// Calls between tal's own processes. Never served on a public address.
+//
+// Two services, because each is registered on one listener only:
+//   WriteService    in the same process, and over TCP between servers (mutual TLS).
+//   GitHookService  on the unix socket that git's hook programs use.
+//
+// Rules for a change: only add fields and methods, and never reuse a number. Two
+// neighbouring releases must work together (`buf breaking` checks this).
+//
+// Ids are raw bytes: 16 for a row id, 32 for a changeset, tag or content id, 20
+// for a git id. Paths are bytes, because git allows paths that are not valid
+// UTF-8. Ref names are valid UTF-8 (storage.md), except in a PushCommand, which
+// carries what the client sent.
+//
+// A refusal, such as a conflict, is a normal answer with an ErrorDetail. A gRPC
+// error means that the call itself failed, so only gRPC errors are ever retried
+// by the calling server.
+syntax = "proto3";
+
+package talea.internal.v1;
+
+option go_package = "tal/internal/internalpb;internalpb";
+
+// ---------------------------------------------------------------- write path
+
+// The write path. The server itself calls it in its own process. Another server
+// calls it to forward a write to the home of the repository.
+service WriteService {
+  // Stores a draft. Any server can do it; it is never forwarded.
+  rpc CreateChangeset(CreateChangesetRequest) returns (CreateChangesetResponse);
+  // Puts a changeset and those below it on a branch. Runs on the home.
+  rpc Land(LandRequest) returns (LandResponse);
+  // Creates, moves or deletes one branch or tag. Runs on the home.
+  rpc MoveRef(MoveRefRequest) returns (MoveRefResponse);
+}
+
+// Who asked. The receiving server loads the token and its grants again from the
+// database by these ids. It takes no right from this message.
+message Caller {
+  bytes principal_id = 1; // must equal the principal of the token or key
+  bytes token_id = 2; // empty for an SSH key
+  bytes ssh_key_id = 3; // empty for a token
+  Via via = 4;
+  string request_id = 5; // for logs; the same on every server
+  string client_addr = 6; // for logs only
+}
+
+// The interface that the first server received the request on.
+enum Via {
+  VIA_UNSPECIFIED = 0; // refused
+  VIA_MCP = 1;
+  VIA_HTTP = 2;
+  VIA_GIT_HTTPS = 3;
+  VIA_GIT_SSH = 4;
+}
+
+message CreateChangesetRequest {
+  Caller caller = 1;
+  bytes repo_id = 2;
+  repeated bytes parent_ids = 3; // in order; the first is the base of `changes`
+  bytes tail = 4; // the commit from the author line to the end of the message
+  repeated FileChange changes = 5; // sorted by path, no path twice
+}
+
+message FileChange {
+  bytes path = 1;
+  FileMode mode = 2;
+  bytes content_id = 3; // set for regular, executable and symlink
+  bytes submodule_id = 4; // set for submodule only: a git commit id
+  // When set, the first parent must hold exactly these contents at `path`.
+  bytes base_content_id = 5;
+}
+
+// The values are those of changeset_files.mode plus one.
+enum FileMode {
+  FILE_MODE_UNSPECIFIED = 0; // refused
+  FILE_MODE_DELETED = 1;
+  FILE_MODE_REGULAR = 2;
+  FILE_MODE_EXECUTABLE = 3;
+  FILE_MODE_SYMLINK = 4;
+  FILE_MODE_SUBMODULE = 5;
+}
+
+message CreateChangesetResponse {
+  oneof outcome {
+    CreatedChangeset created = 1;
+    ErrorDetail refused = 2;
+  }
+}
+
+message CreatedChangeset {
+  bytes changeset_id = 1;
+  bytes git_commit_id = 2;
+  bool existed = 3; // the same changeset was already a draft here
+}
+
+// The fields are the inputs of the public `land`, with names resolved to ids.
+message LandRequest {
+  Caller caller = 1;
+  bytes repo_id = 2; // the repository of the branch
+  string ref = 3; // full name, refs/heads/...
+  bytes source_id = 4; // the top changeset
+  bytes source_repo_id = 5; // a repository in the same pool; empty means repo_id
+  string how = 6; // empty means rebase
+  string message = 7; // for merge and squash
+  bool dry_run = 8;
+  string request_key = 9; // chosen by the caller; empty means none
+}
+
+message LandResponse {
+  oneof outcome {
+    Landed landed = 1; // also for a dry run that would land
+    ErrorDetail refused = 2; // conflict, checks_missing, denied, ...
+  }
+}
+
+message Landed {
+  string ref = 1;
+  bytes old_id = 2; // empty when the branch was created
+  bytes new_id = 3;
+  bytes new_git_commit_id = 4;
+  int64 move_no = 5; // 0 for a dry run
+  int64 event_no = 6; // 0 for a dry run
+  repeated LandedPair mapping = 7; // from the bottom of the stack to the top
+  repeated bytes merged_files = 8;
+  bool already = 9; // an earlier call did the work
+  bool copy_behind = 10; // the git copy does not have it yet; the event follows
+}
+
+message LandedPair {
+  bytes source_id = 1;
+  bytes landed_id = 2; // equal to source_id when nothing was rebased
+}
+
+// The fields are the inputs of the public `ref_set`.
+message MoveRefRequest {
+  Caller caller = 1;
+  bytes repo_id = 2;
+  string ref = 3; // full name
+  bytes expect_id = 4; // changeset or tag; empty means the ref must not exist
+  bytes to_id = 5; // empty means delete
+  bool force = 6;
+  string tag_message = 7; // not empty: make an annotated tag that names to_id
+  string request_key = 8;
+}
+
+message MoveRefResponse {
+  oneof outcome {
+    MovedRef moved = 1;
+    ErrorDetail refused = 2;
+  }
+}
+
+message MovedRef {
+  bytes old_id = 1;
+  bytes new_id = 2; // the id of the tag when one was made
+  bool forced = 3;
+  int64 move_no = 4; // 0 when the ref already had this value
+  int64 event_no = 5;
+  bool copy_behind = 6;
+}
+
+// ------------------------------------------------------------------ git hooks
+
+// Served on the unix socket only. `run_id` is the secret that names one running
+// `git receive-pack` or `git upload-pack`. The server keeps the caller and the
+// repository of a run itself; a hook cannot choose them.
+service GitHookService {
+  // Git's pre-receive: the new objects are in quarantine. Refusal drops them.
+  rpc PreReceive(PreReceiveRequest) returns (PreReceiveResponse);
+  // Git's proc-receive: the objects are in the copy. Moves the refs.
+  rpc ProcReceive(ProcReceiveRequest) returns (ProcReceiveResponse);
+  // Git's uploadpack.packObjectsHook: gives a pack, from the pack cache if it can.
+  rpc PackObjects(PackObjectsRequest) returns (stream PackObjectsResponse);
+}
+
+message PushCommand {
+  bytes ref = 1; // full name as pushed; may be refs/for/<branch>
+  bytes old_git_id = 2; // 20 zero bytes means create
+  bytes new_git_id = 3; // 20 zero bytes means delete
+}
+
+message PreReceiveRequest {
+  string run_id = 1;
+  repeated PushCommand commands = 2;
+  // Last path element only, e.g. tmp_objdir-incoming-aB3dE5. Empty when the push
+  // only deletes: git makes no quarantine then.
+  string quarantine = 3;
+}
+
+message PreReceiveResponse {
+  bool accepted = 1; // git takes or refuses the whole push here
+  repeated string messages = 2; // lines for the person who pushes
+}
+
+message ProcReceiveRequest {
+  string run_id = 1;
+  repeated PushCommand commands = 2;
+}
+
+message ProcReceiveResponse {
+  repeated ProcResult results = 1; // one for each command, same order
+  repeated string messages = 2;
+}
+
+message ProcResult {
+  bytes ref = 1; // as pushed
+  string refusal = 2; // empty means ok; else the reason after `ng <ref>`
+}
+
+message PackObjectsRequest {
+  string run_id = 1;
+  repeated string args = 2; // everything after `git`
+  bytes input = 3; // the standard input of pack-objects
+}
+
+message PackObjectsResponse {
+  oneof part {
+    bytes data = 1; // at most 256 KiB
+    // Not worth caching, or no room: the hook starts the program itself.
+    bool run_yourself = 2;
+  }
+}
+
+// --------------------------------------------------------------------- errors
+
+// The error object of the public API.
+message ErrorDetail {
+  string code = 1; // not_found, denied, conflict, checks_missing, ...
+  string message = 2;
+  bool retry = 3;
+  int32 retry_after_ms = 4;
+  bytes details_json = 5; // the `details` of the public error, as JSON
+}
