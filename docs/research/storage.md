@@ -35,11 +35,10 @@ This replaces items 2 and 3 of `go-ecosystem.md` and section 3 of `design.md`, w
 | SQLite through `github.com/mattn/go-sqlite3` v1.14.55 | Not chosen: it needs cgo, which ends the static binary. |
 | PostgreSQL only | Not chosen: `tal serve` and every test would need a database server. |
 | PGlite through `github.com/moriyoshi/pglite-go` | Not chosen. README read on 2026-12-26: PostgreSQL 18 compiled to WebAssembly and run in the process. The data sits in a filesystem in memory and is saved on close or on `Sync`, so a crash loses commits. One connection. No `COPY`, `LISTEN` or `NOTIFY`. The default build needs cgo, and the pure-Go build has a cold compile of about 5 minutes. |
-| A real PostgreSQL started as a child process (the `embedded-postgres` kind) | Not a primary store: the server would ship and manage a database binary for each platform. It may serve to test the PostgreSQL backend. Seen in search excerpts only. |
+| A real PostgreSQL started as a child process (the `embedded-postgres` kind) | Not a primary store: the server would ship and manage a database binary for each platform. `github.com/fergusstrange/embedded-postgres` v2, README read on 2026-12-27: "Run real PostgreSQL in your tests". The first start downloads PostgreSQL and a supervisor program; it refuses to run as root without a second account; a data directory of another major version is rejected, so an upgrade needs a migration. **Chosen for our tests** of the PostgreSQL backend: each test gets its own database and no container is needed. |
 | `libpglite`, a native library built from the PostgreSQL source | Announced as "coming next" with PGlite v0.4 in March 2026. Seen in a search excerpt only; its present state was not checked. |
 
 ## Not checked
 
 - No benchmark of any option, and no measurement of SQLite under concurrent writes.
 - Whether the same statements run unchanged on both databases. Placeholders and column types differ.
-- The documentation of the child-process libraries.

@@ -18,7 +18,7 @@ One static binary, `tal`, with subcommands `tal serve`, `tal mcp` and `tal check
 
 ## 1. MCP is the API
 
-- One Go table of typed functions. Each row registers an MCP tool and `POST /v1/<name>`. The command line calls `/v1`, so there is one handler per operation.
+- One Go table of typed functions. Each row registers an MCP tool and `POST /v1/<name>`. The command line calls `/v1`, so there is one handler per operation. Calls between our own processes are gRPC (`interfaces.md`).
 - MCP revision 2026-07-28 has no sessions and no `initialize` handshake, so any replica can answer any call.
 - Serve with `StreamableHTTPOptions{Stateless: true, JSONResponse: true}`.
 - Set `SupportedProtocolVersions: []string{"2026-07-28"}`. For older versions the SDK skips header validation and accepts JSON-RPC batches.
@@ -123,7 +123,7 @@ Not built until measured: a distributed database, regional caches, a node daemon
 
 ## Open questions
 
-- The project goal stated after this design was written is to be a base for forge-like products (see `README.md`). This design does not yet cover what that needs: several repositories per server, events or webhooks on a ref move, a published and versioned protocol, a public Go client package, and multi-user auth with a real token issuer.
+- The project goal stated after this design was written is to be a base for forge-like products (see `README.md`). `repositories.md` and `interfaces.md` (2026-12-27) add most of what this design lacks for that: several repositories per server, events or webhooks on a ref move, a published and versioned protocol, a public Go client package, and multi-user auth with a real token issuer.
 - Decided on 2026-12-26: the native model stays, and a Git compatibility layer is added so that humans keep Git clients, editors and CI. The layer is designed in `git-compat.md`. It changes the changeset format, so those changes must be applied before the encoding is frozen.
 - The encoding and the set of hashed fields are permanent. Whether the committer is inside the id must be settled before the vectors are frozen; this design says it is.
 - Paths are byte strings so that git history imports without loss. A path that is not valid UTF-8 cannot be named in a JSON tool argument. Decide before the git import.
