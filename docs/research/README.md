@@ -2,13 +2,14 @@
 
 Background research for a from-scratch Go implementation of the server-centric version control system that Anthropic describes in [Redesigning source control at Anthropic](https://www.anthropic.com/research/redesigning-source-control) (published 2026-10-13, updated 2026-10-15). The article itself is not copied here.
 
-All of it was gathered on 2026-12-26. Versions, star counts and release dates are as of that day.
+It was gathered on 2026-12-26, and the last six files of the table on 2026-12-27. Versions, star counts and release dates are as of those days.
 
 ## Files
 
 | File | What it holds |
 |---|---|
 | `../proposal.md` | The short proposal for discussion. Start here. |
+| `../proposal-ci.md` | A separate proposal: tests before a land, and a small CI engine. |
 | `design.md` | The chosen design of the native core. |
 | `status.md` | Where Scion stands: not open source, public reimplementations, reactions, criticisms, name collisions. |
 | `naming.md` | Name candidates with collision checks. Recommendation: `talea`, binary `tal`. |
@@ -23,6 +24,12 @@ All of it was gathered on 2026-12-26. Versions, star counts and release dates ar
 | `storage.md` | The storage decision: SQL tables, SQLite through the Go port when embedded, PostgreSQL in production. The options looked at. |
 | `proposal-review.md` | The review of the proposal by four agents, and what was done with each finding. |
 | `git-compat/` | The research, the three candidate designs and the review behind `git-compat.md`. |
+| `improvements-check.md` | Three reviewers on three improvements suggested from Mononoke, with what was changed and dropped. |
+| `merkle.md` | Which structures of the design are Merkle trees, compared with git, Mononoke, Scion and Jujutsu. |
+| `dev-styles.md` | Trunk-based, feature branches, release branches, stacks, queues, forks and tags: what works, from which step, and what is missing. |
+| `gaps.md` | Twelve subjects the proposal does not cover, ranked, with the smallest next action for each. |
+| `ci.md` | The survey of CI engines and runners, the first CI design and its review. |
+| `proposal-ci-review.md` | The review of `../proposal-ci.md` and of the changes of 2026-12-27 to `../proposal.md`. |
 
 ## Goal
 

@@ -36,7 +36,35 @@ To settle before the encoding is frozen:
 
 ## Reads
 
-Clone, fetch, shallow clone, partial clone and fetch by commit id are stock git. Before it starts git, the handler checks the token, compares the git copy's refs with the native ref rows and answers 503 when the copy is behind, and refuses requested ids that no ref reaches.
+Clone, fetch, shallow clone, partial clone and fetch by commit id are stock git. Before it starts git, the handler checks the token, compares the git copy's refs with the native ref rows, and refuses requested ids that no ref reaches. When the copy is behind it waits up to two seconds and then refuses, as described below.
+
+## Keeping the git copy current
+
+Revised on 2026-12-27, after a check of three suggestions (`assessment.md`, last section). It replaces "an exporter updates the copy after each branch move, and a fetch gets 503 when the copy is behind". It is text; nothing is built.
+
+A branch move updates the copy in two phases:
+
+1. Before the ref row commits, the git objects of the new changesets are written into the copy. A push has already put them there.
+2. The ref row commits.
+3. The copy's ref is updated with `git update-ref <ref> <new> <old>`, in the order of the ref rows.
+4. Then the caller gets its answer, and the branch-move event is sent.
+
+What this gives:
+
+- A ref row never reaches a changeset whose git objects are missing from the copy. A fetch by id of a landed commit works even while the copy's ref is behind. A probe on git 2.43.0 confirmed that stock git serves an object by id while the ref still shows the old commit.
+- The push result, the `land` result and the event all come after the ref update, so a clone started from any of them finds the commit by name and by id.
+- The copy's ref is behind only after a fault: a crash between steps 2 and 3, or an exporter stopped on an id mismatch. The server then marks the repository behind and reconciles in the background.
+
+When the copy is behind:
+
+- A read waits up to two seconds, then is refused at `GET info/refs` with `Retry-After`. The status is 429 for a transient state, because git 2.54 and later can retry it, and 503 while a secret is removed or the exporter is stopped.
+- A push is refused at the advertisement, never on the later POST. A push that loses the compare-and-swap waits until the copy holds the winning commit and then answers `ng <ref> fetch first`.
+- A copy that is absent, importing or being rebuilt is not served.
+- The age of the oldest ref row not yet in the copy is a metric with an alarm.
+
+One git copy per repository serves clients. Two servers that each keep their own copy can disagree.
+
+Not measured: the cost of writing git objects inside a land. Step 2 of the proposal measures it. If the copy turns out to lag in normal operation, the option is to serve the older position by branch name for a bounded time, about 30 seconds, and to keep refusing fetches by id that the copy lacks.
 
 ## Writes
 
