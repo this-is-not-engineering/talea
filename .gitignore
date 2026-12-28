@@ -1,0 +1,16 @@
+# credentials
+.env
+.env.*
+*.pem
+*.key
+credentials.json
+
+# local
+.DS_Store
+.claude/settings.local.json
+__pycache__/
+
+# databases of a local server
+*.db
+*.db-shm
+*.db-wal
