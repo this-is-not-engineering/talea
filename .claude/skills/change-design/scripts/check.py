@@ -85,7 +85,7 @@ for op, where in rows.items():
         fault("operation", op, "has several rows:", *where)
 
 # Links lead somewhere, JSON parses, no dashes.
-for path in [ROOT / "README.md", ROOT / "CLAUDE.md", *ROOT.glob("docs/*.md"), ROOT / "docs/research/README.md", *D.glob("*.md")]:
+for path in [ROOT / "README.md", ROOT / "AGENTS.md", *ROOT.glob("docs/*.md"), ROOT / "docs/research/README.md", *D.glob("*.md")]:
     for target in re.findall(r"\]\(([^)#\s]+)[^)]*\)", path.read_text()):
         if not re.match(r"https?:|mailto:", target) and not (path.parent / target).exists():
             fault(path.relative_to(ROOT), "broken link", target)
