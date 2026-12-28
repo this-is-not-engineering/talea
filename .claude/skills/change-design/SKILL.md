@@ -16,7 +16,7 @@ description: Change a decision, table, operation, right or limit in docs/design 
    - anything that a reader of the proposal was told: `docs/proposal.md`. It also exists as a Claude doc: update that in the same turn, or tell the user that it is stale
 3. **Edit** all of them in one go. Leave `docs/research/` as it is.
 4. **Check:** `python3 .claude/skills/change-design/scripts/check.py`. Fix until it ends with `faults: 0`. It does not read prose, so it cannot replace step 2.
-5. **Try it** if the change is a rule or SQL: a small throwaway program, on SQLite and PostgreSQL. Keep it out of the repository.
+5. **Try it** if the change is a rule or SQL: `docs/design/schema-test/run.sh`, on SQLite and PostgreSQL. Add a case there for a new table or rule. For anything else, use a small throwaway program and keep it out of the repository.
 6. **Review with fresh eyes** if the change touches rights, ids, the schema or what a crash leaves behind. Start two read-only sub-agents and give them the diff, not your conclusion:
    - one attacks: gain a right, lose a record, lose data, by a concrete sequence of calls
    - one compares: contradictions with the other files, and what an engineer could not build without asking

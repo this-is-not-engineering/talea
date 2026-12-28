@@ -616,7 +616,7 @@ All on 2026-12-27. Go 1.27.5, git 2.43.0, PostgreSQL 16.16, `modernc.org/sqlite`
 | Backup in both orders, with restore and `verify` | As told above. The probe did not run a collector meanwhile |
 | Split of caddy in one transaction | All 205 refs got the new pool, `verify` silent. 2.3 s on PostgreSQL, 27 s on SQLite. This is why the text above says batches |
 
-**Ran, with the tests of `schema.sql`:** the file loads unchanged on both databases and gives the same tables, keys and indexes. A life of two forks with a removal, the end of a split and a purge, in the order given above: a stale `chain_id`, the block list with its new prints, drafts without an account, a stop at a row in `rewrites`. A purge in batches with the rules of `quality.md` after each one. 500 rows of `checks` given out once each. The plans of 43 queries of all parts with 20,000 changesets, on PostgreSQL without statistics for `pool_id`. The new pool with and without these statistics.
+**Ran, with the tests of `schema.sql`** (`schema-test/run.sh`)**:** the file loads unchanged on both databases and gives the same tables, keys and indexes. A life of two forks with a removal, the end of a split and a purge, in the order given above: a stale `chain_id`, the block list with its new prints, drafts without an account, a stop at a row in `rewrites`. A purge in batches with the rules of `quality.md` after each one. 500 rows of `checks` given out once each. The plans of 43 queries of all parts with 20,000 changesets, on PostgreSQL without statistics for `pool_id`. The new pool with and without these statistics.
 
 **Ran, with small tests on the same schema:**
 
