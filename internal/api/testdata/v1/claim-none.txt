@@ -1,0 +1,11 @@
+POST /v1/claim
+{
+  "name": "test",
+  "minutes": 10
+}
+
+200
+Content-Type: application/json
+{
+  "job": null
+}

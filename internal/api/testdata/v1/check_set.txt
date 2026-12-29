@@ -1,0 +1,15 @@
+POST /v1/check_set
+{
+  "repo": "ana/app",
+  "changeset_id": "<id1>",
+  "name": "test",
+  "state": "requested"
+}
+
+200
+Content-Type: application/json
+{
+  "changeset_id": "<id1>",
+  "name": "test",
+  "state": "requested"
+}

@@ -1,0 +1,20 @@
+POST /v1/check_set
+{
+  "repo": "ana/app",
+  "changeset_id": "<id1>",
+  "name": "test",
+  "state": "pass"
+}
+
+409
+Content-Type: application/json
+{
+  "error": {
+    "code": "conflict",
+    "message": "another runner has test now",
+    "retry": false,
+    "details": {
+      "reason": "claimed"
+    }
+  }
+}

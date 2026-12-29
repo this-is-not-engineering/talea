@@ -49,6 +49,8 @@ type Landing struct {
 	How         string
 	MergedFiles int
 	Pairs       []Pair
+	// Planned is, for a dry run, what the changesets change that are not stored.
+	Planned map[format.ID][]format.Change
 }
 
 // Pair is one entry of the mapping of merging.md.
@@ -74,6 +76,8 @@ type MoveError struct {
 	Code    error // access.ErrDenied, access.ErrConflict or ErrMoved, format.ErrInvalid, ...
 	Message string
 	Details map[string]any
+
+	ask *asking // missing checks that the call asks for after its transaction
 }
 
 func (e *MoveError) Error() string { return e.Code.Error() + ": " + e.Message }
@@ -173,6 +177,9 @@ type mover struct {
 
 	wrote    bool  // an event was written
 	freeHand *bool // see job
+
+	same   map[*Move]bool // see sameAsSources
+	retest []string       // passed on the source only: see testTip
 }
 
 // MoveRefs is the only function that changes refs. An error refuses the whole
@@ -194,9 +201,14 @@ func (s *Store) MoveRefs(ctx context.Context, m MoveCall) ([]Moved, error) {
 		if pool, err = poolOf(ctx, s.db.Read, m.Repo); err != nil {
 			return nil, err
 		}
+		var same map[*Move]bool
+		if same, err = s.sameAsSources(ctx, pool, &m); err != nil {
+			return nil, err
+		}
 		err = s.db.Retry(ctx, func() error {
 			return s.db.Tx(ctx, func(tx *sql.Tx) error {
 				x = s.mover(ctx, tx, &m, pool)
+				x.same = same
 				if err := x.run(); err != nil {
 					return err
 				}
@@ -212,6 +224,15 @@ func (s *Store) MoveRefs(ctx context.Context, m MoveCall) ([]Moved, error) {
 	}
 	if x == nil {
 		return nil, err
+	}
+	if err == nil || isRefusal(err) {
+		for _, moved := range x.out {
+			var refused *MoveError
+			if errors.As(moved.Refused, &refused) && refused.ask != nil {
+				// The move stays refused; a failure to ask shows in not_requested.
+				_ = s.askMissing(ctx, &m, refused)
+			}
+		}
 	}
 	if err != nil {
 		for i := range x.out {
@@ -237,8 +258,13 @@ func (s *Store) CheckMove(ctx context.Context, m MoveCall, planned []access.Step
 	if err != nil {
 		return err
 	}
+	same, err := s.sameAsSources(ctx, pool, &m)
+	if err != nil {
+		return err
+	}
 	return s.view(ctx, func(tx *sql.Tx) error {
 		x := s.mover(ctx, tx, &m, pool)
+		x.same = same
 		if err := x.open(false); err != nil {
 			return err
 		}
@@ -489,7 +515,11 @@ func (x *mover) check(mv *Move, planned []access.Step) (cur, next *refTarget, er
 		}
 	}
 	if err == nil && next != nil {
-		err = x.gate(mv.Ref)
+		head := next.changeset
+		if len(planned) > 0 {
+			head = planned[0].Changeset
+		}
+		err = x.gate(mv, head)
 	}
 	if err != nil {
 		return nil, nil, err
@@ -680,27 +710,6 @@ func (x *mover) steps(old *position, tip position) ([]access.Step, error) {
 	return steps, err
 }
 
-// gate refuses a branch that requires a check.
-//
-// shortcut: nobody can report a check before step 5, so a required check is
-// always missing. checks.md has the gate that replaces this.
-func (x *mover) gate(ref string) error {
-	var missing []string
-	err := each(x.ctx, x.tx, func(rows *sql.Rows) error {
-		var pattern, name string
-		err := rows.Scan(&pattern, &name)
-		if err == nil && access.Match(pattern, ref) {
-			missing = append(missing, name)
-		}
-		return err
-	}, `SELECT pattern, check_name FROM ref_rules WHERE repo_id=$1 AND check_name<>'' ORDER BY check_name`, x.m.Repo[:])
-	if err != nil || missing == nil {
-		return err
-	}
-	missing = slices.Compact(missing)
-	return noMove(ErrChecksMissing, map[string]any{"missing": missing}, "%s requires the checks %s", ref, strings.Join(missing, ", "))
-}
-
 // apply is steps 6 to 11 for a ref that passed the check.
 func (x *mover) apply(mv *Move, cur, next *refTarget, out *Moved) error {
 	ctx, tx, m := x.ctx, x.tx, x.m
@@ -829,6 +838,9 @@ func (x *mover) apply(mv *Move, cur, next *refTarget, out *Moved) error {
 	}
 	x.wrote = true
 	*out = Moved{MoveNo: moveNo, EventNo: eventNo}
+	if mv.Land != nil && next != nil {
+		return x.testTip(cur, next, mv.Land.Source)
+	}
 	return nil
 }
 

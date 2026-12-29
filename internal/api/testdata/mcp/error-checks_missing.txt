@@ -6,5 +6,5 @@ tools/call land
 }
 
 200 isError=false
-== checks_missing: refs/heads/main requires the checks test; wait for them with check_list, then call land again with the same source
-{"candidate":"<id2>","missing":["test"],"on_source":[]}
+== checks_missing: main needs: test; wait for them with check_list, then call land again with the same source
+{"candidate":"<id2>","missing":["test"],"on_source":["test"]}

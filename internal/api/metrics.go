@@ -22,8 +22,8 @@ func (a *api) count(st *request, r *http.Request, lines []line, w *recorder, too
 			op = ""
 		}
 		db.Requests.Add(1, op, via, l.result)
-		// The answer of events is mostly the time that it waited.
-		if op != "events" {
+		// The answers of these are mostly the time that they waited.
+		if op != "events" && op != "check_list" && op != "claim" {
 			db.RequestSeconds.Observe(took.Seconds(), op, via)
 		}
 	}

@@ -324,6 +324,72 @@ Source control server. repo is owner/name. rev is a branch, a tag or a changeset
   "name": "changeset_get"
 }
 {
+  "description": "Show check results and the end of their logs. Can wait for running checks.",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "repo": {
+        "type": "string"
+      },
+      "rev": {
+        "type": "string"
+      },
+      "ref": {
+        "type": "string",
+        "description": "branch: also list its missing checks"
+      },
+      "wait_s": {
+        "type": "integer",
+        "description": "wait up to 25 s for a result"
+      }
+    },
+    "required": [
+      "repo",
+      "rev"
+    ],
+    "additionalProperties": false
+  },
+  "name": "check_list"
+}
+{
+  "description": "Ask for a check such as test on a changeset, or report its result.",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "repo": {
+        "type": "string"
+      },
+      "changeset_id": {
+        "type": "string",
+        "description": "full changeset id or full git id"
+      },
+      "name": {
+        "type": "string"
+      },
+      "state": {
+        "type": "string",
+        "description": "requested, pass or fail"
+      },
+      "output": {
+        "type": "string",
+        "description": "end of the log"
+      },
+      "source_repo": {
+        "type": "string",
+        "description": "the fork that has the changeset, for requested"
+      }
+    },
+    "required": [
+      "repo",
+      "changeset_id",
+      "name",
+      "state"
+    ],
+    "additionalProperties": false
+  },
+  "name": "check_set"
+}
+{
   "description": "Show what a changeset changed, or the difference between two revisions, as a patch.",
   "inputSchema": {
     "type": "object",

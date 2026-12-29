@@ -10,14 +10,16 @@ Content-Type: application/json
 {
   "error": {
     "code": "checks_missing",
-    "message": "refs/heads/main requires the checks test; wait for them with check_list, then call land again with the same source",
+    "message": "main needs: test; wait for them with check_list, then call land again with the same source",
     "retry": false,
     "details": {
       "candidate": "<id2>",
       "missing": [
         "test"
       ],
-      "on_source": []
+      "on_source": [
+        "test"
+      ]
     }
   }
 }

@@ -314,11 +314,18 @@ func TestMoveRefsProtected(t *testing.T) {
 		}}}}
 		refused(t, s, scoped, access.ErrDenied)
 
-		// Nobody can report a check yet, so a required one is missing.
+		// A required check is missing: nothing moves, and the check is asked for,
+		// which is the one thing that a refused call writes.
 		protect(t, s, repo, "refs/heads/m*", "test")
-		why := refused(t, s, callOf(repo, to(main_, after, *scoped.Moves[0].New)), ErrChecksMissing)
-		if !slices.Equal(why.Details["missing"].([]string), []string{"test"}) {
-			t.Errorf("details: %v", why.Details)
+		want := numbers(t, s, repo)
+		want[1]++ // the event of the request
+		_, err := s.MoveRefs(ctx, callOf(repo, to(main_, after, *scoped.Moves[0].New)))
+		var why *MoveError
+		if !errors.As(err, &why) || !errors.Is(err, ErrChecksMissing) || !slices.Equal(why.Details["missing"].([]string), []string{"test"}) {
+			t.Errorf("got %v", err)
+		}
+		if got := numbers(t, s, repo); got != want {
+			t.Errorf("wrote %v, want %v", got, want)
 		}
 		noFaults(t, s)
 	})

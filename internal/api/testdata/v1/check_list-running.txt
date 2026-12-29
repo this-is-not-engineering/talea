@@ -1,0 +1,25 @@
+POST /v1/check_list
+{
+  "repo": "ana/app",
+  "rev": "<id1>",
+  "ref": "main"
+}
+
+200
+Content-Type: application/json
+{
+  "changeset_id": "<id1>",
+  "git_id": "<git1>",
+  "checks": [
+    {
+      "name": "test",
+      "state": "running",
+      "output": "",
+      "requested_at": <micros>,
+      "updated_at": <micros>
+    }
+  ],
+  "missing": [
+    "test"
+  ]
+}

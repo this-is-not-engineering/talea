@@ -147,7 +147,7 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger, listening func(net.
 	jobs, stopJobs := context.WithCancel(run)
 	defer stopJobs()
 	jobsDone, leaseDone := make(chan struct{}), make(chan struct{})
-	go func() { defer close(jobsDone); runJobs(jobs, st, imports.Run, s.leased, log) }()
+	go func() { defer close(jobsDone); defer loseChecks(jobs, st, s.leased, log)(); runJobs(jobs, st, imports.Run, s.leased, log) }()
 	// After the homes are taken: the copies of this server that lack a move.
 	keptDone := make(chan struct{})
 	go func() { defer close(keptDone); copies.KeepCurrent(jobs) }()

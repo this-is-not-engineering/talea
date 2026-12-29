@@ -493,7 +493,8 @@ func TestLandChecks(t *testing.T) {
 			t.Errorf("%d drafts, was %d", e.drafts(), drafts)
 		}
 		// Without new changesets there is no candidate.
-		own := e.refusedLand(e.ana, landIn(e.put(tip, files{"a": "4\n", "b": "2\n"})), store.ErrChecksMissing)
+		// The source itself is asked for, which is the one thing that is written.
+		own := e.notLanded(e.ana, landIn(e.put(tip, files{"a": "4\n", "b": "2\n"})), store.ErrChecksMissing)
 		if own.Details["candidate"] != nil {
 			t.Errorf("details %+v", own.Details)
 		}

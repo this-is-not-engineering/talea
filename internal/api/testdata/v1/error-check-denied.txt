@@ -1,0 +1,17 @@
+POST /v1/check_set
+{
+  "repo": "ana/app",
+  "changeset_id": "<id1>",
+  "name": "test",
+  "state": "pass"
+}
+
+403
+Content-Type: application/json
+{
+  "error": {
+    "code": "denied",
+    "message": "the token does not allow check_report on ana/app test",
+    "retry": false
+  }
+}

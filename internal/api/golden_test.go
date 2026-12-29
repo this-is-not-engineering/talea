@@ -223,6 +223,32 @@ func TestGolden(t *testing.T) {
 		v1("error-checks_missing", e.ana, "land", `{"repo":"ana/app","ref":"main","source":"$next"}`)
 		call("error-checks_missing", e.ana, "land", `{"repo":"ana/app","ref":"main","source":"$next"}`)
 
+		// Required checks. The refused land has asked for "test" already.
+		v1("check_set", e.ana, "check_set", `{"repo":"ana/app","changeset_id":"$next","name":"test","state":"requested"}`)
+		call("check_set", e.ana, "check_set", `{"repo":"ana/app","changeset_id":"$next","name":"test","state":"requested"}`)
+		report := `{"repo":"ana/app","changeset_id":"$next","name":"test","state":"pass"}`
+		v1("error-check-denied", e.ana, "check_set", report)
+		call("error-check-denied", e.ana, "check_set", report)
+		// A runner is an account of its own: no token of an admin reports a check.
+		e.get(e.ana, "principal_create", obj{"kind": "service", "name": "ci", "display": "CI"}, nil)
+		e.get(e.ana, "grant_set", obj{"principal": "ci", "in": "ana/app", "right": "check_report", "pattern": "test"}, nil)
+		var runner, second struct{ Token string }
+		for _, out := range []*struct{ Token string }{&runner, &second} {
+			e.get(e.ana, "token_create", obj{"for": "ci", "label": "runner", "seconds": 600,
+				"scope": []obj{{"in": []string{"ana/app"}, "rights": []string{"check_report"}, "checks": []string{"test"}}}}, out)
+		}
+		v1("claim", runner.Token, "claim", `{"name":"test","minutes":10}`)
+		v1("claim-none", runner.Token, "claim", `{"name":"test","minutes":10}`)
+		v1("error-claim-invalid", runner.Token, "claim", `{"name":"test","minutes":361}`)
+		v1("error-check-claimed", second.Token, "check_set", report)
+		call("error-check-claimed", second.Token, "check_set", report)
+		v1("check_list-running", e.ana, "check_list", `{"repo":"ana/app","rev":"$next","ref":"main"}`)
+		call("check_list-running", e.ana, "check_list", `{"repo":"ana/app","rev":"$next","ref":"main"}`)
+		v1("check_set-fail", runner.Token, "check_set", `{"repo":"ana/app","changeset_id":"$next","name":"test","state":"fail",
+			"output":"--- FAIL: TestNext\n\u001b[31mnext_test.go:7: got 1, want 2\u001b[0m\n"}`)
+		v1("check_list", e.ana, "check_list", `{"repo":"ana/app","rev":"$next","ref":"main"}`)
+		call("check_list", e.ana, "check_list", `{"repo":"ana/app","rev":"$next","ref":"main"}`)
+
 		archive := e.send("GET", "/v1/repos/ana/app/archive/main.tar", e.ana, nil)
 		used["v1/archive.txt"] = true
 		var names []string

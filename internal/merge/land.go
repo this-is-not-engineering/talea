@@ -339,8 +339,10 @@ func (l *lander) attempt(ctx context.Context) error {
 	if l.in.DryRun {
 		var planned []access.Step
 		if len(plan.New) > 0 && !exists {
+			changes := map[format.ID][]format.Change{}
+			move.Moves[0].Land.Planned = changes // the gate compares them with their sources
 			for _, n := range slices.Backward(plan.New) {
-				made[n.ID] = true
+				made[n.ID], changes[n.ID] = true, n.Body.Changes
 				step := access.Step{Changeset: n.ID}
 				for _, c := range n.Body.Changes {
 					step.Paths = append(step.Paths, c.Path)
@@ -686,7 +688,6 @@ func moveRefusal(err error, candidate format.ID) error {
 		if candidate != (format.ID{}) {
 			details["candidate"] = candidate
 		}
-		details["on_source"] = []string{}
 		message += "; wait for them with check_list, then call land again with the same source"
 	}
 	return refuse(refused.Code, details, "%s", message)

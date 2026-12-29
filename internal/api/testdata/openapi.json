@@ -965,6 +965,325 @@
         "summary": "Show one changeset: message, author, who sent it, parents, and where it landed."
       }
     },
+    "/v1/check_list": {
+      "post": {
+        "operationId": "check_list",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "repo": {
+                    "type": "string"
+                  },
+                  "rev": {
+                    "type": "string"
+                  },
+                  "ref": {
+                    "type": "string",
+                    "description": "branch: also list its missing checks"
+                  },
+                  "wait_s": {
+                    "type": "integer",
+                    "description": "wait up to 25 s for a result"
+                  }
+                },
+                "required": [
+                  "repo",
+                  "rev"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "changeset_id": {
+                      "type": "string"
+                    },
+                    "git_id": {
+                      "type": "string"
+                    },
+                    "checks": {
+                      "type": [
+                        "null",
+                        "array"
+                      ],
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "name": {
+                            "type": "string"
+                          },
+                          "state": {
+                            "type": "string"
+                          },
+                          "output": {
+                            "type": "string"
+                          },
+                          "requested_at": {
+                            "type": "integer"
+                          },
+                          "updated_at": {
+                            "type": "integer"
+                          },
+                          "by": {
+                            "type": [
+                              "null",
+                              "object"
+                            ],
+                            "properties": {
+                              "id": {
+                                "type": "string"
+                              },
+                              "name": {
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "id",
+                              "name"
+                            ],
+                            "additionalProperties": false
+                          }
+                        },
+                        "required": [
+                          "name",
+                          "state",
+                          "output",
+                          "requested_at",
+                          "updated_at"
+                        ],
+                        "additionalProperties": false
+                      }
+                    },
+                    "missing": {
+                      "type": [
+                        "null",
+                        "array"
+                      ],
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  },
+                  "required": [
+                    "changeset_id",
+                    "git_id",
+                    "checks"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error object. 401 without a valid credential."
+          }
+        },
+        "summary": "Show check results and the end of their logs. Can wait for running checks."
+      }
+    },
+    "/v1/check_set": {
+      "post": {
+        "operationId": "check_set",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "repo": {
+                    "type": "string"
+                  },
+                  "changeset_id": {
+                    "type": "string",
+                    "description": "full changeset id or full git id"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "state": {
+                    "type": "string",
+                    "description": "requested, pass or fail"
+                  },
+                  "output": {
+                    "type": "string",
+                    "description": "end of the log"
+                  },
+                  "source_repo": {
+                    "type": "string",
+                    "description": "the fork that has the changeset, for requested"
+                  }
+                },
+                "required": [
+                  "repo",
+                  "changeset_id",
+                  "name",
+                  "state"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "changeset_id": {
+                      "type": "string"
+                    },
+                    "name": {
+                      "type": "string"
+                    },
+                    "state": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "changeset_id",
+                    "name",
+                    "state"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error object. 401 without a valid credential."
+          }
+        },
+        "summary": "Ask for a check such as test on a changeset, or report its result."
+      }
+    },
+    "/v1/claim": {
+      "post": {
+        "operationId": "claim",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "minutes": {
+                    "type": "integer"
+                  },
+                  "wait_s": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "name",
+                  "minutes"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "job": {
+                      "type": [
+                        "null",
+                        "object"
+                      ],
+                      "properties": {
+                        "repo": {
+                          "type": "string"
+                        },
+                        "changeset_id": {
+                          "type": "string"
+                        },
+                        "git_id": {
+                          "type": "string"
+                        },
+                        "name": {
+                          "type": "string"
+                        },
+                        "attempt": {
+                          "type": "integer"
+                        },
+                        "lease_until": {
+                          "type": "integer"
+                        },
+                        "tree": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "repo",
+                        "changeset_id",
+                        "git_id",
+                        "name",
+                        "attempt",
+                        "lease_until",
+                        "tree"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": [
+                    "job"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error object. 401 without a valid credential."
+          }
+        }
+      }
+    },
     "/v1/diff": {
       "post": {
         "operationId": "diff",

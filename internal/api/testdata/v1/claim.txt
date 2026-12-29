@@ -1,0 +1,19 @@
+POST /v1/claim
+{
+  "name": "test",
+  "minutes": 10
+}
+
+200
+Content-Type: application/json
+{
+  "job": {
+    "repo": "ana/app",
+    "changeset_id": "<id1>",
+    "git_id": "<git1>",
+    "name": "test",
+    "attempt": 1,
+    "lease_until": <micros>,
+    "tree": "/v1/repos/ana/app/archive/<id1>.tar?lfs=true"
+  }
+}

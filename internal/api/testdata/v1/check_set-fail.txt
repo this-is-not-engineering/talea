@@ -1,0 +1,16 @@
+POST /v1/check_set
+{
+  "repo": "ana/app",
+  "changeset_id": "<id1>",
+  "name": "test",
+  "state": "fail",
+  "output": "--- FAIL: TestNext\n\u001b[31mnext_test.go:7: got 1, want 2\u001b[0m\n"
+}
+
+200
+Content-Type: application/json
+{
+  "changeset_id": "<id1>",
+  "name": "test",
+  "state": "fail"
+}
