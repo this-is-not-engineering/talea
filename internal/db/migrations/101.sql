@@ -562,7 +562,7 @@ CREATE TABLE rewrites (                  -- the server made this changeset from 
   onto_id      BYTEA  NOT NULL,          -- the changeset that the call named as the target
   principal_id BYTEA  NOT NULL,
   merged_files BIGINT NOT NULL,          -- files in it whose contents the server merged
-  resolved_files BIGINT NOT NULL,        -- files in it that the caller sent in `resolve`
+  resolved_files BIGINT NOT NULL,        -- files that the caller sent in `resolve`; at least 1 if work of from_id is left out
   created_at   BIGINT NOT NULL,
   PRIMARY KEY (pool_id, changeset_id, repo_id, from_id),
   FOREIGN KEY (repo_id, pool_id)      REFERENCES repos (repo_id, pool_id) ON UPDATE CASCADE,

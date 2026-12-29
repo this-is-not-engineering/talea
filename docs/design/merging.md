@@ -182,7 +182,7 @@ CREATE TABLE rewrites (                  -- the server made this changeset from 
   onto_id      BYTEA  NOT NULL,          -- the changeset that the call named as the target
   principal_id BYTEA  NOT NULL,
   merged_files BIGINT NOT NULL,          -- files in it whose contents the server merged
-  resolved_files BIGINT NOT NULL,        -- files in it that the caller sent in `resolve`
+  resolved_files BIGINT NOT NULL,        -- files that the caller sent in `resolve`; at least 1 if work of from_id is left out
   created_at   BIGINT NOT NULL,
   PRIMARY KEY (pool_id, changeset_id, repo_id, from_id),
   FOREIGN KEY (repo_id, pool_id)      REFERENCES repos (repo_id, pool_id) ON UPDATE CASCADE,
@@ -415,7 +415,7 @@ One function runs for every new draft of the tool API, in its transaction. It al
 3. **The commit names itself.** The label is the value of `Change-Id:` in the last paragraph of the message, else of a `change-id` header; at most 100 visible ASCII characters. If an open change has this label and the same target branch, add a version. Not for `pick`, `revert` and `merge`.
 4. Else insert a new change with version 1, with the label if there is one.
 
-Every move of a branch that puts a version of an open change on it closes the change: a `land`, a `ref_set` or a push. It does so only if `changes.target` is that branch, or if `target` is empty and the branch is the default one. A `land` also closes the changes of the earlier versions that step 9 follows. A version that the move reaches only through a second parent, and that another branch had already, stays open.
+Every move of a branch that puts a version of an open change on it closes the change: a `land`, a `ref_set` or a push. It does so only if `changes.target` is that branch, or if `target` is empty and the branch is the default one. A `land` also closes the changes of the earlier versions that step 9 follows. A version counts if the new value of the branch reaches it, over any parent, and the old value did not, also if another branch had it already. What a merge with a resolution brought in stays open, because its work may be missing ("Security"), unless it is on the first-parent chain of the branch. Such a change closes when a new version of it lands.
 
 A forced push that drops the landed result does not open the change again.
 

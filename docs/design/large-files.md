@@ -234,7 +234,7 @@ From step 5 on, `tal import <url>` brings the objects as well. Before that, its 
 4. Check size and hash, store, and add the row. Eight downloads run at once. The bytes count for the account that started the import. A redirect to another host gets no header at all. When `upload_bytes_per_day` is reached or the disk is nearly full, the run fails.
 5. An object that the source does not have, or that a removal keeps out, is reported and does not stop the import. A changeset that names it is stored as it is. The report has `lfs`: `pointers`, `fetched` and `missing`, at most 1,000 oids.
 
-A repeated import and each run of a follow try the missing ones again, also when no ref has moved. So a repository imported before LFS support existed needs only one more `tal import`.
+A repeated import and each run of a follow try the missing ones again, also when no ref has moved. Before the download they ask the block list, so a removed object costs nothing. After a body that is wrong or cut, a follow leaves that object alone for one hour, because the bytes were counted. The server keeps this in memory. So a repository imported before LFS support existed needs only one more `tal import`.
 
 - From a directory or a bundle: `tal import` uploads the objects it finds in `.git/lfs/objects` through the batch API, and then the history.
 - With `git push --mirror`: `git lfs push --all <remote>` first. The pointer rule says this if someone forgets.
