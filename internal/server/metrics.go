@@ -103,6 +103,9 @@ func (s *instance) measure(ctx context.Context) error {
 		age = now.Sub(time.UnixMicro(oldest.Int64)).Seconds()
 	}
 	db.RemovalOldest.Set(age)
+	if err := s.measureFollows(ctx, now); err != nil {
+		return err
+	}
 
 	rows, err := s.db.Read.QueryContext(ctx,
 		`SELECT kind, min(run_after) FROM jobs WHERE run_after < $1 AND lease_until < $1 GROUP BY kind`, now.UnixMicro())
@@ -118,6 +121,35 @@ func (s *instance) measure(ctx context.Context) error {
 			return err
 		}
 		db.JobLateSeconds.Set(now.Sub(time.UnixMicro(due)).Seconds(), kind)
+	}
+	return rows.Err()
+}
+
+// measureFollows is tal_follows and tal_follow_oldest_seconds. A follow that a
+// person has to look at is in the first by its state, not in the second.
+func (s *instance) measureFollows(ctx context.Context, now time.Time) error {
+	rows, err := s.db.Read.QueryContext(ctx, `SELECT direction, state, count(*), min(coalesce(last_ok_at, created_at))
+		FROM follows GROUP BY direction, state`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	db.Follows.Reset()
+	db.FollowOldest.Reset()
+	oldest := map[string]int64{}
+	for rows.Next() {
+		var direction, state string
+		var n, since int64
+		if err := rows.Scan(&direction, &state, &n, &since); err != nil {
+			return err
+		}
+		db.Follows.Set(float64(n), direction, state)
+		if at, ok := oldest[direction]; (state == "running" || state == "failing") && (!ok || since < at) {
+			oldest[direction] = since
+		}
+	}
+	for direction, since := range oldest {
+		db.FollowOldest.Set(now.Sub(time.UnixMicro(since)).Seconds(), direction)
 	}
 	return rows.Err()
 }

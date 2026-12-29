@@ -50,6 +50,11 @@ With TAL_SERVER, and TAL_TOKEN or a sign-in:
   import <url|directory|bundle> <repo> [--json]
   import --follow <url> <repo> [--json]
   import --stop <repo>
+  follow start <repo> in|out <url> [--json]
+  follow get <repo> [--json]
+  follow run <repo> [--overwrite <ref>=<found>]... [--json]
+  follow switch <repo> in|out [--json]
+  follow stop <repo> [--json]
   removal create [<repo>] [--literals-file <file|->] [--file <path>[@<rev>]]... [--changeset <id>]...
       [--tag <name>]... [--whole-repo] [--all-pools] [--from <removal id>] --reason <text>
   removal get <removal id>
@@ -155,7 +160,7 @@ func run(ctx context.Context, args []string) error {
 		return errUsage
 	}
 	name, rest := args[0], args[1:]
-	if (name == "admin" || name == "db" || name == "changeset" || name == "ssh-key" || name == "check" || name == "repo" || name == "member" || name == "principal" || name == "grant" || name == "agent" || name == "trust" || name == "removal") && len(rest) > 0 {
+	if (name == "admin" || name == "db" || name == "changeset" || name == "ssh-key" || name == "check" || name == "repo" || name == "follow" || name == "member" || name == "principal" || name == "grant" || name == "agent" || name == "trust" || name == "removal") && len(rest) > 0 {
 		name, rest = name+" "+rest[0], rest[1:]
 	}
 	switch name {
@@ -187,6 +192,8 @@ func run(ctx context.Context, args []string) error {
 		return removalOne(ctx, name, rest)
 	case "git-id-lookup":
 		return gitIDLookup(ctx, rest)
+	case "follow start", "follow get", "follow run", "follow switch", "follow stop":
+		return followCommand(ctx, name, rest)
 	case "ssh-key add":
 		return sshKeyAdd(ctx, rest)
 	case "ssh-key list":

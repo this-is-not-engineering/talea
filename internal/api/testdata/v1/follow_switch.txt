@@ -1,0 +1,21 @@
+POST /v1/follow_switch
+{
+  "repo": "ana/followed",
+  "direction": "in"
+}
+
+200
+Content-Type: application/json
+{
+  "direction": "out",
+  "url": "https://example.com/team/app.git",
+  "state": "switching",
+  "problem": null,
+  "skipped": [],
+  "failures": 0,
+  "last_try_at": 0,
+  "last_ok_at": null,
+  "created_at": <micros>,
+  "principal_id": "<row1>",
+  "hook_url": "https://tal.example/hooks/follow/<hook>"
+}
