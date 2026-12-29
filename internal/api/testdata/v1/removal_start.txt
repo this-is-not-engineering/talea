@@ -1,0 +1,18 @@
+POST /v1/removal_start
+{
+  "removal_id": "<row1>",
+  "plan_id": "<id1>"
+}
+
+200
+Content-Type: application/json
+{
+  "removal_id": "<row1>",
+  "case_id": "<row2>",
+  "state": "running",
+  "phase": "rewrite",
+  "plan_id": "<id1>",
+  "reason": "ticket 1",
+  "created_at": <micros>,
+  "started_at": <micros>
+}

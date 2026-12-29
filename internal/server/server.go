@@ -104,6 +104,11 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger, listening func(net.
 	if err := st.StartJobs(ctx); err != nil {
 		return err
 	}
+	// Before a request is answered: a database from before a removal brings
+	// the removed text back (removal.md, "Snapshots, backups and restore").
+	if err := st.RemovalRestore(ctx); err != nil {
+		return err
+	}
 	limiter := access.NewLimiter()
 	// run ends when the server cannot go on; jobs, git and the lease outlive ctx.
 	run, fail := context.WithCancelCause(context.WithoutCancel(ctx))
@@ -162,12 +167,13 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger, listening func(net.
 	go func() {
 		defer close(jobsDone)
 		defer loseChecks(jobs, st, s.leased, log)()
-		runJobs(jobs, st, imports.Run, map[string]work{"repack": copies.Repack, "purge_repo": copies.Purge,
+		runJobs(jobs, st, imports.Run, copies.Removal, map[string]work{"repack": copies.Repack, "purge_repo": copies.Purge,
 			"base": copies.Base, "git_copy": copies.ForkCopy, "unborrow": copies.Unborrow}, s.leased, log)
 	}()
 	// After the homes are taken: the copies of this server that lack a move.
 	keptDone := make(chan struct{})
 	go func() { defer close(keptDone); copies.KeepCurrent(jobs) }()
+	go st.WatchRemovals(run)
 	go func() { defer close(leaseDone); s.keepLease(run, fail) }()
 	served := make(chan error, 2)
 	var overSSH *sshServer

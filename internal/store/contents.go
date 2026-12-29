@@ -104,6 +104,13 @@ func (s *Store) WriteContent(ctx context.Context, repo format.RowID, r io.Reader
 	if err != nil {
 		return nil, disk(err)
 	}
+	// A text that was removed does not stay on disk until the sweep.
+	if err := s.refuseBytes(ctx, repo, c); err != nil {
+		if used, e := named(ctx, s.db.Read, c); e == nil && !used {
+			removeFiles([]string{s.contentPath(c)})
+		}
+		return nil, err
+	}
 	return c, nil
 }
 

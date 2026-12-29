@@ -3069,6 +3069,93 @@
         }
       }
     },
+    "/v1/git_id_lookup": {
+      "post": {
+        "operationId": "git_id_lookup",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "repo": {
+                    "type": "string"
+                  },
+                  "ids": {
+                    "type": [
+                      "null",
+                      "array"
+                    ],
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "at most 1,000 old or present git ids"
+                  }
+                },
+                "required": [
+                  "repo",
+                  "ids"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ids": {
+                      "type": [
+                        "null",
+                        "array"
+                      ],
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "new_id": {
+                            "type": [
+                              "null",
+                              "string"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "id"
+                        ],
+                        "additionalProperties": false
+                      }
+                    }
+                  },
+                  "required": [
+                    "ids"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error object. 401 without a valid credential."
+          }
+        }
+      }
+    },
     "/v1/grant_list": {
       "post": {
         "operationId": "grant_list",
@@ -4826,6 +4913,747 @@
           }
         },
         "summary": "Create, move or delete a branch, or create a tag."
+      }
+    },
+    "/v1/removal_cancel": {
+      "post": {
+        "operationId": "removal_cancel",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "removal_id": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "removal_id"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "removal_id": {
+                      "type": "string"
+                    },
+                    "case_id": {
+                      "type": "string"
+                    },
+                    "repo_id": {
+                      "type": [
+                        "null",
+                        "string"
+                      ]
+                    },
+                    "state": {
+                      "type": "string"
+                    },
+                    "phase": {
+                      "type": "string"
+                    },
+                    "whole_repo": {
+                      "type": "boolean"
+                    },
+                    "plan_id": {
+                      "type": [
+                        "null",
+                        "string"
+                      ]
+                    },
+                    "reason": {
+                      "type": "string"
+                    },
+                    "created_at": {
+                      "type": "integer"
+                    },
+                    "started_at": {
+                      "type": "integer"
+                    },
+                    "finished_at": {
+                      "type": "integer"
+                    },
+                    "last_error": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "removal_id",
+                    "case_id",
+                    "state",
+                    "created_at"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error object. 401 without a valid credential."
+          }
+        }
+      }
+    },
+    "/v1/removal_create": {
+      "post": {
+        "operationId": "removal_create",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "repo": {
+                    "type": "string"
+                  },
+                  "from": {
+                    "type": [
+                      "null",
+                      "string"
+                    ],
+                    "description": "an open block whose request this one takes over"
+                  },
+                  "literals": {
+                    "type": [
+                      "null",
+                      "array"
+                    ],
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "find": {
+                          "type": "string"
+                        },
+                        "mask": {
+                          "type": [
+                            "null",
+                            "string"
+                          ],
+                          "description": "what stands there afterwards; default ***REMOVED***"
+                        },
+                        "keep_out": {
+                          "type": [
+                            "null",
+                            "boolean"
+                          ],
+                          "description": "refuse the text in future; default from 20 bytes on"
+                        }
+                      },
+                      "required": [
+                        "find"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "files": {
+                    "type": [
+                      "null",
+                      "array"
+                    ],
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "path": {
+                          "type": "string"
+                        },
+                        "rev": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "path"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "changesets": {
+                    "type": [
+                      "null",
+                      "array"
+                    ],
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "tags": {
+                    "type": [
+                      "null",
+                      "array"
+                    ],
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "whole_repo": {
+                    "type": "boolean"
+                  },
+                  "all_pools": {
+                    "type": "boolean"
+                  },
+                  "reason": {
+                    "type": "string"
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "removal_id": {
+                      "type": "string"
+                    },
+                    "blocked": {
+                      "type": [
+                        "null",
+                        "array"
+                      ],
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "removal_id": {
+                            "type": "string"
+                          },
+                          "repositories": {
+                            "type": [
+                              "null",
+                              "array"
+                            ],
+                            "items": {
+                              "type": "string"
+                            }
+                          }
+                        },
+                        "required": [
+                          "removal_id",
+                          "repositories"
+                        ],
+                        "additionalProperties": false
+                      }
+                    },
+                    "note": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "removal_id",
+                    "blocked"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error object. 401 without a valid credential."
+          }
+        }
+      }
+    },
+    "/v1/removal_get": {
+      "post": {
+        "operationId": "removal_get",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "removal_id": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "removal_id"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "removal_id": {
+                      "type": "string"
+                    },
+                    "case_id": {
+                      "type": "string"
+                    },
+                    "repo_id": {
+                      "type": [
+                        "null",
+                        "string"
+                      ]
+                    },
+                    "state": {
+                      "type": "string"
+                    },
+                    "phase": {
+                      "type": "string"
+                    },
+                    "whole_repo": {
+                      "type": "boolean"
+                    },
+                    "plan_id": {
+                      "type": [
+                        "null",
+                        "string"
+                      ]
+                    },
+                    "reason": {
+                      "type": "string"
+                    },
+                    "created_at": {
+                      "type": "integer"
+                    },
+                    "started_at": {
+                      "type": "integer"
+                    },
+                    "finished_at": {
+                      "type": "integer"
+                    },
+                    "last_error": {
+                      "type": "string"
+                    },
+                    "plan": {
+                      "type": [
+                        "null",
+                        "object"
+                      ],
+                      "properties": {
+                        "paths": {
+                          "type": [
+                            "null",
+                            "array"
+                          ],
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "path": {
+                                "type": "string"
+                              },
+                              "versions": {
+                                "type": "integer"
+                              },
+                              "still_in": {
+                                "type": [
+                                  "null",
+                                  "array"
+                                ],
+                                "items": {
+                                  "type": "string"
+                                }
+                              },
+                              "repos": {
+                                "type": [
+                                  "null",
+                                  "array"
+                                ],
+                                "items": {
+                                  "type": "string"
+                                }
+                              }
+                            },
+                            "required": [
+                              "path",
+                              "versions",
+                              "repos"
+                            ],
+                            "additionalProperties": false
+                          }
+                        },
+                        "first": {
+                          "type": [
+                            "null",
+                            "object"
+                          ],
+                          "properties": {
+                            "changeset_id": {
+                              "type": "string"
+                            },
+                            "committed_at": {
+                              "type": "integer"
+                            },
+                            "author": {
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "changeset_id",
+                            "committed_at",
+                            "author"
+                          ],
+                          "additionalProperties": false
+                        },
+                        "messages": {
+                          "type": [
+                            "null",
+                            "array"
+                          ],
+                          "items": {
+                            "type": "string"
+                          }
+                        },
+                        "tags": {
+                          "type": "integer"
+                        },
+                        "names": {
+                          "type": "integer"
+                        },
+                        "lfs_objects": {
+                          "type": "integer"
+                        },
+                        "places": {
+                          "type": [
+                            "null",
+                            "array"
+                          ],
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "kind": {
+                                "type": "string"
+                              },
+                              "repo": {
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "kind"
+                            ],
+                            "additionalProperties": false
+                          }
+                        },
+                        "drafts": {
+                          "type": "integer"
+                        },
+                        "repositories": {
+                          "type": [
+                            "null",
+                            "array"
+                          ],
+                          "items": {
+                            "type": "string"
+                          }
+                        },
+                        "git_ids": {
+                          "type": "integer"
+                        },
+                        "signatures_lost": {
+                          "type": "integer"
+                        },
+                        "old_ids_in_messages": {
+                          "type": [
+                            "null",
+                            "array"
+                          ],
+                          "items": {
+                            "type": "string"
+                          }
+                        },
+                        "estimated_seconds": {
+                          "type": "integer"
+                        },
+                        "warnings": {
+                          "type": [
+                            "null",
+                            "array"
+                          ],
+                          "items": {
+                            "type": "string"
+                          }
+                        }
+                      },
+                      "required": [
+                        "repositories",
+                        "git_ids",
+                        "estimated_seconds"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": [
+                    "removal_id",
+                    "case_id",
+                    "state",
+                    "created_at"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error object. 401 without a valid credential."
+          }
+        }
+      }
+    },
+    "/v1/removal_list": {
+      "post": {
+        "operationId": "removal_list",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "repo": {
+                    "type": "string"
+                  },
+                  "limit": {
+                    "type": "integer"
+                  },
+                  "cursor": {
+                    "type": "string"
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "removals": {
+                      "type": [
+                        "null",
+                        "array"
+                      ],
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "removal_id": {
+                            "type": "string"
+                          },
+                          "case_id": {
+                            "type": "string"
+                          },
+                          "repo_id": {
+                            "type": [
+                              "null",
+                              "string"
+                            ]
+                          },
+                          "state": {
+                            "type": "string"
+                          },
+                          "phase": {
+                            "type": "string"
+                          },
+                          "whole_repo": {
+                            "type": "boolean"
+                          },
+                          "plan_id": {
+                            "type": [
+                              "null",
+                              "string"
+                            ]
+                          },
+                          "reason": {
+                            "type": "string"
+                          },
+                          "created_at": {
+                            "type": "integer"
+                          },
+                          "started_at": {
+                            "type": "integer"
+                          },
+                          "finished_at": {
+                            "type": "integer"
+                          },
+                          "last_error": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "removal_id",
+                          "case_id",
+                          "state",
+                          "created_at"
+                        ],
+                        "additionalProperties": false
+                      }
+                    },
+                    "cursor": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "removals"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error object. 401 without a valid credential."
+          }
+        }
+      }
+    },
+    "/v1/removal_start": {
+      "post": {
+        "operationId": "removal_start",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "removal_id": {
+                    "type": "string"
+                  },
+                  "plan_id": {
+                    "type": "string",
+                    "description": "the plan_id of removal_get"
+                  }
+                },
+                "required": [
+                  "removal_id",
+                  "plan_id"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "removal_id": {
+                      "type": "string"
+                    },
+                    "case_id": {
+                      "type": "string"
+                    },
+                    "repo_id": {
+                      "type": [
+                        "null",
+                        "string"
+                      ]
+                    },
+                    "state": {
+                      "type": "string"
+                    },
+                    "phase": {
+                      "type": "string"
+                    },
+                    "whole_repo": {
+                      "type": "boolean"
+                    },
+                    "plan_id": {
+                      "type": [
+                        "null",
+                        "string"
+                      ]
+                    },
+                    "reason": {
+                      "type": "string"
+                    },
+                    "created_at": {
+                      "type": "integer"
+                    },
+                    "started_at": {
+                      "type": "integer"
+                    },
+                    "finished_at": {
+                      "type": "integer"
+                    },
+                    "last_error": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "removal_id",
+                    "case_id",
+                    "state",
+                    "created_at"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error object. 401 without a valid credential."
+          }
+        }
       }
     },
     "/v1/repo_create": {

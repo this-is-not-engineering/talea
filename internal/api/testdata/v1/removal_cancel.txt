@@ -1,0 +1,14 @@
+POST /v1/removal_cancel
+{
+  "removal_id": "<row1>"
+}
+
+409
+Content-Type: application/json
+{
+  "error": {
+    "code": "conflict",
+    "message": "the removal is running",
+    "retry": false
+  }
+}

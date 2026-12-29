@@ -1,0 +1,76 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+
+	"github.com/this-is-not-engineering/talea/internal/access"
+	"github.com/this-is-not-engineering/talea/internal/store"
+)
+
+// The operations of a removal (removal.md, "Operations"). None is a tool: an
+// agent would put the secret into its context.
+
+// unmasked are the operations that give no stored text of the repository.
+func unmasked(name string) bool {
+	switch name {
+	case "removal_create", "removal_list", "git_id_lookup", "repo_get", "whoami":
+		return true
+	}
+	return false
+}
+
+// masked is an answer about a repository with an open removal.
+type masked struct {
+	out  any
+	mask *store.Mask
+}
+
+func (m masked) MarshalJSON() ([]byte, error) {
+	b, err := json.Marshal(m.out)
+	return m.mask.JSON(b), err
+}
+
+func (m masked) Text() string {
+	return string(m.mask.Text([]byte(m.out.(interface{ Text() string }).Text())))
+}
+
+func removalCalls() []*operation {
+	ref := func(f func(*store.Store, context.Context, *access.Caller, store.RemovalRef) (store.Removal, error)) func(context.Context, *api, *access.Caller, store.RemovalRef) (store.Removal, error) {
+		return func(ctx context.Context, a *api, c *access.Caller, in store.RemovalRef) (store.Removal, error) {
+			return f(a.Store, ctx, c, in)
+		}
+	}
+	return []*operation{
+		op("removal_create", func(in store.RemovalCreateInput) (string, []string) { return in.Repo, nil },
+			func(ctx context.Context, a *api, c *access.Caller, in store.RemovalCreateInput) (store.RemovalCreated, error) {
+				return a.Store.RemovalCreate(ctx, c, in)
+			}),
+		op("removal_get", nil, func(ctx context.Context, a *api, c *access.Caller, in store.RemovalRef) (store.RemovalGetOutput, error) {
+			return a.Store.RemovalGet(ctx, c, in)
+		}),
+		op("removal_list", func(in store.RemovalListInput) (string, []string) { return in.Repo, nil },
+			func(ctx context.Context, a *api, c *access.Caller, in store.RemovalListInput) (store.RemovalListOutput, error) {
+				return a.Store.RemovalList(ctx, c, in)
+			}),
+		op("removal_start", nil, func(ctx context.Context, a *api, c *access.Caller, in store.RemovalStartInput) (store.Removal, error) {
+			return a.Store.RemovalStart(ctx, c, in)
+		}),
+		op("removal_cancel", nil, ref((*store.Store).RemovalCancel)),
+		op("git_id_lookup", func(in store.GitIDLookupInput) (string, []string) { return in.Repo, nil },
+			func(ctx context.Context, a *api, c *access.Caller, in store.GitIDLookupInput) (store.GitIDLookupOutput, error) {
+				if c == nil {
+					return a.Store.GitIDLookup(ctx, c, in) // which refuses it
+				}
+				var out store.GitIDLookupOutput
+				budgets, err := a.mayAskIDs(ctx, state(ctx))
+				if err != nil {
+					return out, err
+				}
+				if out, err = a.Store.GitIDLookup(ctx, c, in); err != nil || out.Unknown == 0 {
+					return out, err
+				}
+				return out, a.countUnknown(budgets, out.Unknown)
+			}).read(),
+	}
+}

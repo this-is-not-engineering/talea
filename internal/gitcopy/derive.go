@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 
@@ -169,6 +170,8 @@ type deriver struct {
 	done       map[format.GitID]bool          // trees and blobs written
 	how        presence
 	add        Add // of the pack that is being written
+	// The rows with the new values of a removal, for the copy that it builds.
+	view *store.RemovalView
 }
 
 // derive writes into the copy at dir what it lacks of the objects that the
@@ -276,7 +279,13 @@ func (d *deriver) row(id format.ID) (*store.GitCommit, error) {
 	if c := d.commits[id]; c != nil {
 		return c, nil
 	}
-	c, err := d.c.Store.GitCommit(d.ctx, d.pool, id)
+	read := d.c.Store.GitCommit
+	if d.view != nil {
+		read = func(ctx context.Context, _ format.RowID, id format.ID) (*store.GitCommit, error) {
+			return d.view.Commit(ctx, id)
+		}
+	}
+	c, err := read(d.ctx, d.pool, id)
 	if err == nil {
 		d.commits[id] = c
 	}
@@ -390,7 +399,13 @@ func (d *deriver) commit(c *store.GitCommit) error {
 			return err
 		}
 	}
-	tail, err := d.c.Store.ReadTail(d.ctx, d.repo, d.pool, c.ID)
+	var tail []byte
+	var err error
+	if d.view != nil {
+		tail, err = d.view.Tail(d.ctx, c.ID, false)
+	} else {
+		tail, err = d.c.Store.ReadTail(d.ctx, d.repo, d.pool, c.ID)
+	}
 	if err != nil {
 		return err
 	}
@@ -494,7 +509,14 @@ func (d *deriver) blob(id format.ID, git format.GitID) error {
 	if d.done[git] {
 		return nil
 	}
-	r, size, err := d.c.Store.OpenContent(d.ctx, d.repo, d.pool, id)
+	var r io.ReadCloser
+	var size int64
+	var err error
+	if d.view != nil {
+		r, size, err = d.view.Blob(d.ctx, id)
+	} else {
+		r, size, err = d.c.Store.OpenContent(d.ctx, d.repo, d.pool, id)
+	}
 	if err != nil {
 		return err
 	}
@@ -508,7 +530,13 @@ func (d *deriver) blob(id format.ID, git format.GitID) error {
 }
 
 func (d *deriver) tag(t tagOf) error {
-	tail, err := d.c.Store.ReadTag(d.ctx, d.repo, d.pool, t.id)
+	var tail []byte
+	var err error
+	if d.view != nil {
+		tail, err = d.view.Tail(d.ctx, t.id, true)
+	} else {
+		tail, err = d.c.Store.ReadTag(d.ctx, d.repo, d.pool, t.id)
+	}
 	if err != nil {
 		return err
 	}

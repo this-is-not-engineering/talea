@@ -84,6 +84,12 @@ var inputs = map[string]string{
 	"lfs_missing":        `{"repo":"$R"}`,
 	"ssh_key_list":       `{}`,
 	"ssh_key_revoke":     `{"key_id":"00000000000000000000000000000001"}`,
+	"removal_create":     `{"repo":"$R","literals":[{"find":"not-a-real-text"}]}`,
+	"removal_get":        `{"removal_id":"00000000000000000000000000000001"}`,
+	"removal_list":       `{"repo":"$R"}`,
+	"removal_start":      `{"removal_id":"00000000000000000000000000000001","plan_id":"0000000000000000000000000000000000000000000000000000000000000000"}`,
+	"removal_cancel":     `{"removal_id":"00000000000000000000000000000001"}`,
+	"git_id_lookup":      `{"repo":"$R","ids":[]}`,
 }
 
 func input(t testing.TB, o *operation, repo string) string {

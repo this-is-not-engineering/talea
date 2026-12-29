@@ -11,11 +11,12 @@ import (
 	"time"
 
 	"github.com/this-is-not-engineering/talea/internal/db"
+	"github.com/this-is-not-engineering/talea/internal/gitcopy"
 	"github.com/this-is-not-engineering/talea/internal/store"
 )
 
 // jobRunners is the five goroutines of storage.md, "Jobs", without the one for
-// removal_* jobs, which come with step 5. None of today's kinds is long.
+// removal_* jobs, which has its own.
 const jobRunners = 4
 
 // importRunners is how many imports and follows run at once (import.md,
@@ -29,11 +30,13 @@ const (
 
 // runJobs takes and runs jobs until stop ends, which ends the running ones too.
 // may says whether a job may start.
-func runJobs(stop context.Context, s *store.Store, imports work, copies map[string]work, may func() bool, log *slog.Logger) {
+func runJobs(stop context.Context, s *store.Store, imports, removals work, copies map[string]work, may func() bool, log *slog.Logger) {
 	var wait sync.WaitGroup
-	for i := range jobRunners + importRunners + repackRunners {
+	for i := range jobRunners + 1 + importRunners + repackRunners {
 		kinds, run := store.StoreJobs, work(s.Work)
 		switch {
+		case i == jobRunners+importRunners+repackRunners:
+			kinds, run = gitcopy.RemovalKinds, removals
 		case i >= jobRunners+importRunners:
 			kinds, run = slices.Sorted(maps.Keys(copies)), byKind(copies)
 		case i >= jobRunners:

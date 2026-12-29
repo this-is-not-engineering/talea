@@ -519,10 +519,27 @@ func (a *api) invoke(ctx context.Context, st *request, o *operation, input func(
 				return err
 			}
 		}
-		return a.guarded(ctx, st, repo, revs, func() (err error) {
+		// A removal hides or masks what an operation reads of the repository.
+		var mask *store.Mask
+		if repo != "" && !unmasked(o.name) {
+			if mask, err = a.Store.MaskOf(ctx, st.caller, repo); err != nil {
+				return err
+			}
+			if mask != nil && mask.Hidden != nil && o.reads {
+				return mask.Hidden
+			}
+		}
+		err = a.guarded(ctx, st, repo, revs, func() (err error) {
 			out, err = o.run(ctx, a, st.caller, in)
 			return err
 		})
+		if err == nil && mask != nil {
+			if c, ok := out.(interface{ Cleanup() }); ok {
+				st.later(c.Cleanup)
+			}
+			out = masked{out, mask}
+		}
+		return err
 	}()
 	if err != nil {
 		return nil, a.toError(st, err)
@@ -548,22 +565,13 @@ func (a *api) guarded(ctx context.Context, st *request, repo string, revs []stri
 	if len(ids) == 0 {
 		return run()
 	}
-	const name = "unknown_ids_per_day"
-	budgets, err := a.budgets(ctx, st, name)
+	budgets, err := a.mayAskIDs(ctx, st)
 	if err != nil {
 		return err
 	}
-	a.mu.Lock()
-	var wait time.Duration
-	for _, b := range budgets {
-		wait = max(wait, time.Until(a.blocked[b.Key]))
-	}
-	a.mu.Unlock()
-	if wait > 0 {
-		return limited(name, budgets, wait)
-	}
 	failed := run()
-	if !errors.Is(failed, access.ErrNotFound) {
+	var replaced *store.ReplacedError
+	if !errors.Is(failed, access.ErrNotFound) || errors.As(failed, &replaced) {
 		return failed
 	}
 	found, err := a.Store.OpenRepo(ctx, st.caller, repo, "read")
@@ -574,19 +582,48 @@ func (a *api) guarded(ctx context.Context, st *request, repo string, revs []stri
 		if _, err := a.Store.Resolve(ctx, found, id); !errors.Is(err, access.ErrNotFound) {
 			continue
 		}
-		if wait, ok := a.Limiter.Take(name, budgets, 1); !ok {
-			a.mu.Lock()
-			if len(a.blocked) >= 100_000 {
-				clear(a.blocked)
-			}
-			for _, b := range budgets {
-				a.blocked[b.Key] = time.Now().Add(wait)
-			}
-			a.mu.Unlock()
-			return limited(name, budgets, wait)
+		if err := a.countUnknown(budgets, 1); err != nil {
+			return err
 		}
 	}
 	return failed
+}
+
+const unknownIDs = "unknown_ids_per_day"
+
+// mayAskIDs gives the budgets of unknown_ids_per_day, or says that they are
+// used up.
+func (a *api) mayAskIDs(ctx context.Context, st *request) ([]access.Budget, error) {
+	budgets, err := a.budgets(ctx, st, unknownIDs)
+	if err != nil {
+		return nil, err
+	}
+	a.mu.Lock()
+	var wait time.Duration
+	for _, b := range budgets {
+		wait = max(wait, time.Until(a.blocked[b.Key]))
+	}
+	a.mu.Unlock()
+	if wait > 0 {
+		return nil, limited(unknownIDs, budgets, wait)
+	}
+	return budgets, nil
+}
+
+func (a *api) countUnknown(budgets []access.Budget, n int) error {
+	wait, ok := a.Limiter.Take(unknownIDs, budgets, int64(n))
+	if ok {
+		return nil
+	}
+	a.mu.Lock()
+	if len(a.blocked) >= 100_000 {
+		clear(a.blocked)
+	}
+	for _, b := range budgets {
+		a.blocked[b.Key] = time.Now().Add(wait)
+	}
+	a.mu.Unlock()
+	return limited(unknownIDs, budgets, wait)
 }
 
 // call is POST /v1/<operation>.
