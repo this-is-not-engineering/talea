@@ -1,0 +1,136 @@
+package gitcopy
+
+// large-files.md, "Tests that prove it" 9: an import from a source whose LFS
+// server lacks one object and sends another to an address that is not allowed.
+
+import (
+	"crypto/sha256"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/this-is-not-engineering/talea/internal/format"
+	"github.com/this-is-not-engineering/talea/internal/taltest"
+)
+
+func TestImportLFS(t *testing.T) {
+	eachServed(t, func(t *testing.T, e *served) {
+		const direct, lacking, away, moved = "kept at the source", "not there at first", "sent to a private address", "behind a redirect"
+		var mu sync.Mutex
+		var other []http.Header // what the second host got
+		second := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
+			mu.Lock()
+			other = append(other, q.Header.Clone())
+			mu.Unlock()
+			w.Write([]byte(moved))
+		}))
+		t.Cleanup(second.Close)
+
+		r := newRemote(t)
+		r.password = oidOf("any password")
+		git := r.Config.Handler
+		have := map[string]string{oidOf(direct): direct, oidOf(away): away, oidOf(moved): moved}
+		r.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case strings.HasSuffix(q.URL.Path, "/info/lfs/objects/batch"):
+				if user, password, ok := q.BasicAuth(); !ok || user != "ana" || password != r.password {
+					w.WriteHeader(401)
+					return
+				}
+				var in struct{ Objects []lfsObject }
+				json.NewDecoder(q.Body).Decode(&in)
+				var out []lfsAnswer
+				for _, o := range in.Objects {
+					a := lfsAnswer{lfsObject: o}
+					switch data, ok := have[o.OID]; {
+					case !ok:
+						a.Error = &lfsFault{404, "no"}
+					case data == away:
+						a.Actions = map[string]lfsAction{"download": {Href: "https://127.0.0.2/x"}}
+					default:
+						a.Actions = map[string]lfsAction{"download": {Href: r.URL + "/object/" + o.OID, Header: map[string]string{"X-Link": "for this host"}}}
+					}
+					out = append(out, a)
+				}
+				json.NewEncoder(w).Encode(map[string]any{"objects": out})
+			case strings.HasPrefix(q.URL.Path, "/object/"):
+				switch data := have[strings.TrimPrefix(q.URL.Path, "/object/")]; {
+				case q.Header.Get("X-Link") == "" || q.Header.Get("Authorization") == "":
+					w.WriteHeader(401)
+				case data == moved:
+					http.Redirect(w, q, second.URL+"/elsewhere", http.StatusFound)
+				default:
+					w.Write([]byte(data))
+				}
+			default:
+				git.ServeHTTP(w, q)
+			}
+		})
+
+		source := t.TempDir()
+		taltest.Git(t, source, "init", "-q", "-b", "main")
+		for i, data := range []string{direct, lacking, away, moved} {
+			if err := os.WriteFile(filepath.Join(source, string(rune('a'+i))), []byte(pointerFor(data)), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		taltest.Git(t, source, "add", "-A")
+		taltest.Git(t, source, "commit", "-q", "-m", "pointers")
+		r.add(t, "app.git", source)
+
+		repo := e.repo("ana/app")
+		im := e.importer(r.host(), second.Listener.Addr().String())
+		held := func(data string) bool {
+			t.Helper()
+			_, ok, err := e.s.ObjectReadable(bg, repo, format.ID(sha256.Sum256([]byte(data))))
+			e.must(err)
+			return ok
+		}
+		e.start("ana/app", r.URL+"/app.git", r.password)
+		report := e.wantDone(im, "ana/app")
+		missing := []string{oidOf(away), oidOf(lacking)}
+		slices.Sort(missing)
+		slices.Sort(report.LFS.Missing)
+		if report.LFS.Pointers != 4 || report.LFS.Fetched != 2 || !slices.Equal(report.LFS.Missing, missing) {
+			t.Errorf("report: %+v", report.LFS)
+		}
+		if !held(direct) || !held(moved) || held(lacking) || held(away) {
+			t.Error("objects:", held(direct), held(moved), held(lacking), held(away))
+		}
+		if len(other) != 1 || other[0].Get("Authorization") != "" || other[0].Get("X-Link") != "" {
+			t.Errorf("the second host got %v", other)
+		}
+
+		// A second run gets what was missing.
+		mu.Lock()
+		have[oidOf(lacking)] = lacking
+		mu.Unlock()
+		e.start("ana/app", r.URL+"/app.git", r.password)
+		report = e.wantDone(im, "ana/app")
+		if report.LFS.Fetched != 1 || !slices.Equal(report.LFS.Missing, []string{oidOf(away)}) || !held(lacking) {
+			t.Errorf("second run: %+v", report.LFS)
+		}
+
+		// .lfsconfig names another server: the objects stay there.
+		if err := os.WriteFile(filepath.Join(source, ".lfsconfig"), []byte("[lfs]\n\turl = https://lfs.example.com/a\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		taltest.Git(t, source, "add", "-A")
+		taltest.Git(t, source, "commit", "-q", "-m", "elsewhere")
+		r.add(t, "moved.git", source)
+		e.repo("ana/elsewhere")
+		e.start("ana/elsewhere", r.URL+"/moved.git", r.password)
+		report = e.wantDone(im, "ana/elsewhere")
+		if report.LFS.Fetched != 0 || len(report.LFS.Missing) != 0 || report.LFS.Pointers != 4 {
+			t.Errorf("elsewhere: %+v", report.LFS)
+		}
+	})
+}

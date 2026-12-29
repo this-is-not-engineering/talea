@@ -92,6 +92,22 @@ func TestLFSEndToEnd(t *testing.T) {
 		taltest.Git(t, bare, "commit", "--quiet", "-m", "both")
 		f.push(bare, "origin", "HEAD:side")
 
+		// tal import of a directory sends the large files before the history.
+		local := filepath.Join(t.TempDir(), "local")
+		taltest.Git(t, t.TempDir(), "init", "--quiet", "--initial-branch=main", local)
+		run(local, "lfs", "install", "--local")
+		run(local, "lfs", "track", "*.bin")
+		other := strings.Repeat("\x00imported ", 50_000)
+		f.commit(local, "large", "asset.bin", other)
+		out := ok(t, []string{"TAL_SERVER=" + f.p.url, "TAL_TOKEN=" + f.admin}, "import", local, "ana/imported")
+		if !strings.Contains(out, "1 LFS pointers") {
+			t.Error(out)
+		}
+		imported := f.clone(f.admin, "ana/imported")
+		run(imported, "lfs", "install", "--local")
+		run(imported, "lfs", "pull")
+		sameFiles(t, imported, map[string]string{"asset.bin": other})
+
 		verify(t, f.in.config)
 	})
 }

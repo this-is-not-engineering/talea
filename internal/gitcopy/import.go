@@ -512,6 +512,10 @@ func (x *importRun) run(ctx context.Context) (err error) {
 		return failure("too_many_skipped", "%d refs cannot be held here", len(x.report.Skipped))
 	}
 
+	if err := x.objects(ctx, take); err != nil {
+		return err
+	}
+
 	started = time.Now()
 	if err := x.move(ctx, take, ids); err != nil {
 		return err

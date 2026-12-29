@@ -98,12 +98,12 @@ func TestObjectRules(t *testing.T) {
 		if missing(repo, format.RowID{}, wanted) {
 			t.Fatal("a reached pointer was refused")
 		}
-		list, err := s.MissingObjects(ctx, repo, nil, 10)
+		list, err := s.MissingObjects(ctx, repo, nil, 10, false)
 		must(t, err)
 		if len(list) != 1 || list[0].OID != oid || list[0].Path != "big.bin" || list[0].ChangesetID != first {
 			t.Fatalf("missing objects: %+v", list)
 		}
-		if list, err = s.MissingObjects(ctx, repo, oid[:], 10); err != nil || len(list) != 0 {
+		if list, err = s.MissingObjects(ctx, repo, oid[:], 10, false); err != nil || len(list) != 0 {
 			t.Fatalf("after the last: %+v %v", list, err)
 		}
 
