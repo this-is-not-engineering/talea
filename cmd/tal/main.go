@@ -31,7 +31,12 @@ On the machine of the server, each with [--config file]:
   verify [--rebuild]
   db restored
 
-With TAL_SERVER and TAL_TOKEN:
+Sign in at the identity provider of a server (or set TAL_TOKEN):
+  login [<url>] [--device] [--issuer <url>]
+  logout [<url>]
+  credential <get|store|erase>    for git, set up by login
+
+With TAL_SERVER, and TAL_TOKEN or a sign-in:
   upload <repo> <file>
   cat <repo> <path> [--rev <rev>]
   ls <repo> [<path>] [--rev <rev>] [--glob <glob>] [--json]
@@ -50,6 +55,7 @@ With TAL_SERVER and TAL_TOKEN:
   ssh-key revoke <key id>
   check list <repo> <rev> [--ref <branch>] [--wait] [--json]
   check set <repo> <changeset> <name> <requested|pass|fail> [--output <file|->] [--source-repo <fork>]
+  runner <name> <minutes> <command> [argument...]
   repo create <owner/name> [--public] [--default-branch <branch>]
   repo fork <repo> <owner/name>
   repo rename <repo> <owner/name>
@@ -57,12 +63,16 @@ With TAL_SERVER and TAL_TOKEN:
   repo delete <repo>
   repo restore <repo>
   member set <group> <account> [--remove]
+  trust add <service> --issuer <url> --claim <name=value>... --in <place> --right <right>...
+      [--ref <pattern>]... [--path <path>]... [--check <pattern>]...
+  trust remove <service> --issuer <url> --claim <name=value>...
+  trust list <service> [--json]
   principal create <person|agent|service|group> <name> [--display <text>]
   grant set <account> --in <place> --right <right> [--ref <pattern>|--check <pattern>]
       [--expires <time>] [--remove]
   agent token (<agent>|--as <service>) --in <place> --right <right>... [--ref <pattern>]...
       [--path <path>]... [--check <pattern>]... [--hours <n>] [--label <text>]
-  mcp
+  mcp    with TAL_TOKEN only
 `
 
 func main() {
@@ -138,7 +148,7 @@ func run(ctx context.Context, args []string) error {
 		return errUsage
 	}
 	name, rest := args[0], args[1:]
-	if (name == "admin" || name == "db" || name == "changeset" || name == "ssh-key" || name == "check" || name == "repo" || name == "member" || name == "principal" || name == "grant" || name == "agent") && len(rest) > 0 {
+	if (name == "admin" || name == "db" || name == "changeset" || name == "ssh-key" || name == "check" || name == "repo" || name == "member" || name == "principal" || name == "grant" || name == "agent" || name == "trust") && len(rest) > 0 {
 		name, rest = name+" "+rest[0], rest[1:]
 	}
 	switch name {
@@ -172,6 +182,8 @@ func run(ctx context.Context, args []string) error {
 		return checkList(ctx, rest)
 	case "check set":
 		return checkSet(ctx, rest)
+	case "runner":
+		return runner(ctx, rest)
 	case "repo create":
 		return repoCreate(ctx, rest)
 	case "principal create":
@@ -180,6 +192,16 @@ func run(ctx context.Context, args []string) error {
 		return grantSet(ctx, rest)
 	case "agent token":
 		return agentToken(ctx, rest)
+	case "login":
+		return login(ctx, rest)
+	case "logout":
+		return logout(ctx, rest)
+	case "credential":
+		return gitCredential(ctx, rest)
+	case "trust add", "trust remove":
+		return trustSet(ctx, name, rest)
+	case "trust list":
+		return trustList(ctx, rest)
 	case "repo fork":
 		return repoFork(ctx, rest)
 	case "repo rename":

@@ -420,7 +420,7 @@ func (x *importRun) followMoves(ctx context.Context, repo *store.Repo, moves []s
 		if err != nil {
 			return err
 		}
-		call := store.MoveCall{Repo: x.j.Repo, Caller: caller, Epoch: x.epoch, Via: "follow", Moves: part, JustStored: just}
+		call := store.MoveCall{Repo: x.j.Repo, Caller: caller, Epoch: x.epoch, Via: "follow", Moves: part, JustStored: just, Still: x.still(ctx)}
 		if i == len(parts)-1 {
 			call.DefaultBranch = branch
 		}

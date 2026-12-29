@@ -88,7 +88,11 @@ func (x *importRun) lfsSource(ctx context.Context, take []sourceRef) (*lfsSource
 	}
 	if head != "" {
 		var config bytes.Buffer
-		err := Run(ctx, Command{GitDir: x.dir, Args: []string{"cat-file", "blob", head + ":.lfsconfig"},
+		dir := x.dir
+		if x.loaded {
+			dir = x.staging // the copy has the commit only with the lock
+		}
+		err := Run(ctx, Command{GitDir: dir, Args: []string{"cat-file", "blob", head + ":.lfsconfig"},
 			Stdout: &config, MaxOutput: maxAttributeFiles})
 		if err == nil {
 			there, err := lfsURL(ctx, config.Bytes())

@@ -21,6 +21,7 @@ import (
 
 	"github.com/this-is-not-engineering/talea/internal/access"
 	"github.com/this-is-not-engineering/talea/internal/db"
+	"github.com/this-is-not-engineering/talea/internal/format"
 	"github.com/this-is-not-engineering/talea/internal/gitcopy"
 )
 
@@ -34,7 +35,12 @@ const (
 // Variables only for the tests.
 var (
 	loginTime = 30 * time.Second
-	aliveTime = 30 * time.Second // between two questions whether the client is there
+	aliveTime = 30 * time.Second // between two questions: is the client there, and may its key still be used
+	idleTime  = 10 * time.Minute // of a connection on which no command runs
+	// Connections that have logged in. The first counts for an account and, so
+	// that agents do not multiply it, for those of its agents. Guesses.
+	connectionsEach = 20
+	connections     = 500
 )
 
 // gitCommand is the whole of what a client may run; nothing goes to a shell.
@@ -53,9 +59,16 @@ type sshServer struct {
 
 	mu       sync.Mutex
 	closing  bool
-	conns    map[net.Conn]int // the commands that run on each
+	conns    map[net.Conn]*sshConn
 	waiting  map[netip.Addr]int
 	unlogged int
+	logged   int
+	accounts map[format.RowID]int // connections that have logged in
+}
+
+type sshConn struct {
+	running int         // commands
+	idle    *time.Timer // nil before the login
 }
 
 // listenSSH starts to take connections on addr, with the host key in PEM.
@@ -64,7 +77,8 @@ func listenSSH(addr string, hostPEM []byte, d *db.DB, copies *gitcopy.Copies, lo
 	if err != nil || key.PublicKey().Type() != ssh.KeyAlgoED25519 {
 		return nil, errors.New("keys/" + hostKey + " is not an Ed25519 key in the form of OpenSSH")
 	}
-	s := &sshServer{db: d, copies: copies, log: log, conns: map[net.Conn]int{}, waiting: map[netip.Addr]int{}}
+	s := &sshServer{db: d, copies: copies, log: log, conns: map[net.Conn]*sshConn{},
+		waiting: map[netip.Addr]int{}, accounts: map[format.RowID]int{}}
 	// The default lists of the library still take a SHA-1 key exchange.
 	algorithms := ssh.SupportedAlgorithms()
 	s.config = ssh.ServerConfig{
@@ -134,7 +148,7 @@ func (s *sshServer) serve() error {
 		if !full {
 			s.unlogged++
 			s.waiting[from]++
-			s.conns[c] = 0
+			s.conns[c] = &sshConn{}
 		}
 		s.mu.Unlock()
 		if full {
@@ -172,10 +186,44 @@ func (s *sshServer) handle(c net.Conn, from netip.Addr) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	// Again: the key may have ended since it was offered.
+	caller, err := s.resolve(ctx, print)
+	if err != nil {
+		return
+	}
+	done, ok := s.admit(c, caller.For)
+	if !ok {
+		s.log.Warn("ssh: too many connections", "account", caller.For.String(), "address", from.String())
+		return
+	}
+	defer done()
 	s.touch(ctx, print)
 	go ssh.DiscardRequests(requests) // no port forwarding
-	go keepAlive(ctx, conn)
+	go s.watch(ctx, c, conn, print, aliveTime)
 	s.channels(ctx, c, from, print, channels)
+}
+
+// admit counts a connection that has logged in and starts its idle time. done
+// ends both.
+func (s *sshServer) admit(c net.Conn, account format.RowID) (done func(), ok bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.logged >= connections || s.accounts[account] >= connectionsEach {
+		return nil, false
+	}
+	s.logged++
+	s.accounts[account]++
+	idle := time.AfterFunc(idleTime, func() { c.Close() })
+	s.conns[c].idle = idle
+	return func() {
+		idle.Stop()
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.logged--
+		if s.accounts[account]--; s.accounts[account] == 0 {
+			delete(s.accounts, account)
+		}
+	}, true
 }
 
 // channels runs the sessions of one connection until the client is gone.
@@ -214,9 +262,10 @@ func (s *sshServer) channels(ctx context.Context, c net.Conn, from netip.Addr, p
 	open.Wait()
 }
 
-// keepAlive cuts a client that misses three questions.
-func keepAlive(ctx context.Context, conn *ssh.ServerConn) {
-	tick := time.NewTicker(aliveTime)
+// watch cuts a client that misses three questions, and one whose key is no
+// longer valid: revoked, expired, or of a disabled account.
+func (s *sshServer) watch(ctx context.Context, c net.Conn, conn *ssh.ServerConn, print []byte, every time.Duration) {
+	tick := time.NewTicker(every)
 	defer tick.Stop()
 	for {
 		select {
@@ -224,7 +273,12 @@ func keepAlive(ctx context.Context, conn *ssh.ServerConn) {
 			return
 		case <-tick.C:
 		}
-		cut := time.AfterFunc(3*aliveTime, func() { conn.Close() })
+		// A database that cannot answer ends nothing.
+		if _, err := s.resolve(ctx, print); errors.Is(err, access.ErrToken) {
+			c.Close()
+			return
+		}
+		cut := time.AfterFunc(3*every, func() { conn.Close() })
 		_, _, err := conn.SendRequest("keepalive@openssh.com", true, nil)
 		cut.Stop()
 		if err != nil {
@@ -288,7 +342,13 @@ func (s *sshServer) busy(c net.Conn, n int) bool {
 	if n > 0 && s.closing {
 		return false
 	}
-	s.conns[c] += n
+	conn := s.conns[c]
+	switch conn.running += n; {
+	case conn.running == 0:
+		conn.idle.Reset(idleTime)
+	case n > 0:
+		conn.idle.Stop()
+	}
 	s.sessions.Add(n)
 	return true
 }
@@ -340,8 +400,8 @@ func (s *sshServer) close(ctx context.Context) {
 	s.mu.Lock()
 	s.closing = true
 	s.listener.Close()
-	for c, running := range s.conns {
-		if running == 0 {
+	for c, conn := range s.conns {
+		if conn.running == 0 {
 			c.Close()
 		}
 	}

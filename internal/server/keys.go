@@ -90,6 +90,13 @@ func allowedSigners(ctx context.Context, d *db.DB, host string) (string, error) 
 // signingKeys is GET /v1/signing_keys, which needs no token. It counts as a call
 // without one.
 func signingKeys(d *db.DB, limiter *access.Limiter, host string, log *slog.Logger) http.HandlerFunc {
+	return public(d, limiter, log, "signing_keys", "text/plain; charset=utf-8",
+		func(ctx context.Context) (string, error) { return allowedSigners(ctx, d, host) })
+}
+
+// public answers a GET that needs no credential. It counts for the address.
+func public(d *db.DB, limiter *access.Limiter, log *slog.Logger, name, contentType string,
+	answer func(context.Context) (string, error)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
 		from, _ := netip.ParseAddrPort(r.RemoteAddr)
@@ -110,15 +117,15 @@ func signingKeys(d *db.DB, limiter *access.Limiter, host string, log *slog.Logge
 				status = http.StatusTooManyRequests
 				return nil
 			}
-			text, err = allowedSigners(ctx, d, host)
+			text, err = answer(ctx)
 			return err
 		}()
 		if err != nil {
-			log.ErrorContext(ctx, "signing keys", "cause", err.Error())
+			log.ErrorContext(ctx, name, "cause", err.Error())
 			status = http.StatusServiceUnavailable
 		}
-		log.InfoContext(ctx, "request", "operation", "signing_keys", "status", status, "address", from.Addr().String())
-		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		log.InfoContext(ctx, "request", "operation", name, "status", status, "address", from.Addr().String())
+		w.Header().Set("Content-Type", contentType)
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.WriteHeader(status)
 		w.Write([]byte(text))

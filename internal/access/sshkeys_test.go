@@ -18,6 +18,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/this-is-not-engineering/talea/internal/format"
+	"github.com/this-is-not-engineering/talea/internal/taltest"
 )
 
 func line(t *testing.T, public any) (string, ssh.PublicKey) {
@@ -31,11 +32,28 @@ func line(t *testing.T, public any) (string, ssh.PublicKey) {
 
 func newKey(t *testing.T) (string, ssh.PublicKey) {
 	t.Helper()
-	public, _, err := ed25519.GenerateKey(rand.Reader)
+	text, signer := newSigner(t)
+	return text, signer.PublicKey()
+}
+
+func newSigner(t *testing.T) (string, ssh.Signer) {
+	t.Helper()
+	_, private, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return line(t, public)
+	signer, err := ssh.NewSignerFromSigner(private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(ssh.MarshalAuthorizedKey(signer.PublicKey())), signer
+}
+
+// prove is the proof of the account that registers the key.
+func (e *env) prove(c *Caller, signer ssh.Signer) string {
+	e.t.Helper()
+	name := get(e, func(tx *sql.Tx) (string, error) { return AccountName(ctx, tx, c.Principal) })
+	return taltest.SSHSign(e.t, signer, KeyNamespace, KeyProofMessage(name, Host))
 }
 
 // wire makes the line of a key from its parts; Go cannot make security keys.
@@ -116,11 +134,10 @@ func TestPublicKeys(t *testing.T) {
 
 func (e *env) addKey(c *Caller, scope []ScopeItem) (SSHKeyAdded, ssh.PublicKey) {
 	e.t.Helper()
-	text, key := newKey(e.t)
-	added := get(e, func(tx *sql.Tx) (SSHKeyAdded, error) {
-		return SSHKeyAdd(ctx, tx, c, SSHKeyAddInput{PublicKey: text, Scope: scope, Label: "laptop", Seconds: 3600 * 24})
-	})
-	return added, key
+	text, signer := newSigner(e.t)
+	in := SSHKeyAddInput{PublicKey: text, Scope: scope, Label: "laptop", Seconds: 3600 * 24, Proof: e.prove(c, signer)}
+	added := get(e, func(tx *sql.Tx) (SSHKeyAdded, error) { return SSHKeyAdd(ctx, tx, c, in) })
+	return added, signer.PublicKey()
 }
 
 func (e *env) byKey(key ssh.PublicKey) (c *Caller, err error) {
@@ -305,8 +322,9 @@ func TestSSHKeyOperations(t *testing.T) {
 		e.account("person", "ana")
 		e.account("person", "bob")
 		ana, bob := e.caller(e.login("ana")), e.caller(e.login("bob"))
-		text, key := newKey(t)
-		good := SSHKeyAddInput{PublicKey: text, Label: "laptop", Seconds: 366 * 24 * 3600}
+		text, signer := newSigner(t)
+		key := signer.PublicKey()
+		good := SSHKeyAddInput{PublicKey: text, Label: "laptop", Seconds: 366 * 24 * 3600, Proof: e.prove(ana, signer)}
 		add := func(what string, kind error, c *Caller, in SSHKeyAddInput) {
 			t.Helper()
 			e.refused(what, kind, func(tx *sql.Tx) error { _, err := SSHKeyAdd(ctx, tx, c, in); return err })
@@ -336,9 +354,25 @@ func TestSSHKeyOperations(t *testing.T) {
 		bad.Scope = []ScopeItem{item("*", "everything")}
 		add("scope", format.ErrInvalid, ana, bad)
 
+		// The proof is by this key, of this account and for this purpose.
+		_, other2 := newSigner(t)
+		for what, proof := range map[string]string{
+			"no proof":        "",
+			"by another key":  e.prove(ana, other2),
+			"of another":      e.prove(bob, signer),
+			"another message": taltest.SSHSign(t, signer, KeyNamespace, KeyProofMessage("ana", "elsewhere.example")),
+			"of a commit":     taltest.SSHSign(t, signer, "git", KeyProofMessage("ana", Host)),
+			"not a signature": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQ==\n-----END SSH SIGNATURE-----\n",
+		} {
+			bad = good
+			bad.Proof = proof
+			add(what, format.ErrInvalid, ana, bad)
+		}
 		added := get(e, func(tx *sql.Tx) (SSHKeyAdded, error) { return SSHKeyAdd(ctx, tx, ana, good) })
 		add("twice", ErrConflict, ana, good)
-		add("of another account", ErrConflict, bob, good)
+		theirs := good
+		theirs.Proof = e.prove(bob, signer)
+		add("of another account", ErrConflict, bob, theirs)
 		c := e.connect(key)
 		add("with a key", ErrDenied, c, good)
 

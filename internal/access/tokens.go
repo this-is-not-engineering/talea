@@ -37,6 +37,8 @@ type NewToken struct {
 	ID      format.RowID `json:"id"`
 	Account string       `json:"account"`
 	Expires time.Time    `json:"expires"`
+	// Of token_exchange, for the request log: the call came without a token.
+	Principal format.RowID `json:"-"`
 }
 
 func insertToken(ctx context.Context, tx *sql.Tx, principal, parent format.RowID, scope []ScopeItem, label string, by format.RowID, expires time.Time) (NewToken, error) {
@@ -505,7 +507,7 @@ func TokenRevoke(ctx context.Context, tx *sql.Tx, c *Caller, in TokenRevokeInput
 
 // left lists the live tokens of services that a person, or an agent of theirs,
 // made and that have no parent. Disabling the person does not stop them.
-// Trusts come with sign-in. With org, only the services of that owner.
+// With org, only the services of that owner.
 func left(ctx context.Context, tx *sql.Tx, person, org format.RowID) ([]TokenInfo, error) {
 	args, of := []any{person[:], now()}, ""
 	if org != none {

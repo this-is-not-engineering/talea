@@ -1,7 +1,8 @@
 POST /v1/ssh_key_add
 {
-  "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIC",
   "label": "laptop",
+  "proof": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAggTl3Dqh9F19Wo1Rmw0x+\nzMuNipG07jeiXfYPW4/Js5QAAAANdGFsZWEtc3NoLWtleQAAAAAAAAAGc2hhNTEy\nAAAAUwAAAAtzc2gtZWQyNTUxOQAAAECxWdsVt51rwdIAVKNmv+GyglRu6yBvhdwv\nlJEmVHPRJuGRwZj0pDlUL9Z+yTAjZhl1zgMhst1iW2CQpXxFAZsA\n-----END SSH SIGNATURE-----\n",
+  "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIE5dw6ofRdfVqNUZsNMfszLjYqRtO43ol32D1uPybOU",
   "seconds": 3600
 }
 
@@ -9,5 +10,5 @@ POST /v1/ssh_key_add
 Content-Type: application/json
 {
   "key_id": "<row1>",
-  "fingerprint": "SHA256:baqJQcVDEweKmw1OiZxGooCG2MGxYtwsQQzzOstxmiA"
+  "fingerprint": "SHA256:4A9jyZBOhnKZvcGQ6TRFbf5Gymb41AfYvYaVmWHD+G4"
 }

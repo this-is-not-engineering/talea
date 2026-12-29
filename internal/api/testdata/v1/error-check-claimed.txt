@@ -11,7 +11,7 @@ Content-Type: application/json
 {
   "error": {
     "code": "conflict",
-    "message": "another runner has test now",
+    "message": "another runner took test after you",
     "retry": false,
     "details": {
       "reason": "claimed"

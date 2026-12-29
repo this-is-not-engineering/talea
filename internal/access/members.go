@@ -19,6 +19,7 @@ type MemberSetOutput struct {
 	Group     string      `json:"group"`
 	Principal string      `json:"principal"`
 	Left      []TokenInfo `json:"left,omitempty"`
+	Trusts    []Trust     `json:"left_trusts,omitempty"`
 }
 
 // MemberSet is the operation member_set.
@@ -58,6 +59,9 @@ func MemberSet(ctx context.Context, tx *sql.Tx, c *Caller, in MemberSetInput) (M
 			org = g.id
 		}
 		if out.Left, err = left(ctx, tx, a.id, org); err != nil {
+			return out, err
+		}
+		if out.Trusts, err = leftTrusts(ctx, tx, a.id, org); err != nil {
 			return out, err
 		}
 	} else if err := exec(ctx, tx, `INSERT INTO group_members (group_id, principal_id, created_by, created_at)

@@ -32,8 +32,12 @@ import (
 	"github.com/this-is-not-engineering/talea/internal/store"
 )
 
-// maxBody is the limit of a JSON request (writing.md, "Limits").
-const maxBody = 4 << 20
+// maxBody is the limit of a JSON request (writing.md, "Limits"), maxExchange
+// that of token_exchange, which needs no credential (access.md).
+const (
+	maxBody     = 4 << 20
+	maxExchange = 16 << 10
+)
 
 // sendIdle ends an answer of which the caller takes nothing. Only the tests
 // change it.
@@ -57,6 +61,8 @@ type Config struct {
 	// public_url without a slash at its end, for the address of the hook.
 	Probe     func(context.Context, *access.Caller, string, *store.ImportCredential) (string, error)
 	PublicURL string
+	// The identity providers for sign-in; nil: none.
+	Issuers *access.Issuers
 }
 
 type api struct {
@@ -107,6 +113,7 @@ type request struct {
 	caller *access.Caller
 	addr   netip.Addr
 	body   []byte
+	oauth  *access.OAuthToken // of the identity provider, on /mcp
 
 	mu    sync.Mutex // the tool calls of one request may run at once
 	lines []line     // one for each operation, for the log
@@ -213,10 +220,19 @@ func (a *api) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 		a.count(st, r, lines, w, time.Since(start))
 	}()
 	if err := a.admit(w, r, st); err != nil {
-		a.fail(w, st, a.toError(st, err))
+		a.fail(w, st, a.challengeMCP(r, a.toError(st, err)))
 		return
 	}
 	a.mux.ServeHTTP(w, r)
+}
+
+// challengeMCP makes a 401 of /mcp name the metadata, so that a client that
+// speaks OAuth finds the identity provider.
+func (a *api) challengeMCP(r *http.Request, e *apiError) *apiError {
+	if r.URL.Path == "/mcp" && e.status == http.StatusUnauthorized && len(a.Issuers.MCPServers()) > 0 {
+		e.challenge = fmt.Sprintf(`Bearer resource_metadata=%q, scope="read"`, a.PublicURL+access.ResourceMetadataPath)
+	}
+	return e
 }
 
 // admit finds the caller and reads a JSON body.
@@ -235,7 +251,14 @@ func (a *api) admit(w http.ResponseWriter, r *http.Request, st *request) error {
 	if tokenInText.MatchString(r.URL.Path) || tokenInText.MatchString(r.URL.RawQuery) {
 		return unauthorized("a token in a URL is refused: send Authorization: Bearer")
 	}
-	if err := a.authenticate(r, st, via); err != nil {
+	// An operation that needs no credential ignores one that is sent, and counts
+	// for the address.
+	o := a.ops[strings.TrimPrefix(r.URL.Path, "/v1/")]
+	open := o != nil && o.open && r.URL.Path == "/v1/"+o.name
+	limit := int64(maxBody)
+	if open {
+		st.caller, limit = &access.Caller{Anonymous: true, Via: via}, maxExchange
+	} else if err := a.authenticate(r, st, via); err != nil {
 		return err
 	}
 	// A name that was rebound to this server makes Origin and Host agree, so the
@@ -246,12 +269,12 @@ func (a *api) admit(w http.ResponseWriter, r *http.Request, st *request) error {
 	if r.Method != http.MethodPost {
 		return nil
 	}
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
 	var large *http.MaxBytesError
 	switch {
 	case errors.As(err, &large):
-		return &apiError{Code: "too_large", Message: fmt.Sprintf("the request body is over %d bytes", maxBody),
-			Details: map[string]any{"limit": "body_bytes", "max": maxBody}, status: http.StatusRequestEntityTooLarge}
+		return &apiError{Code: "too_large", Message: fmt.Sprintf("the request body is over %d bytes", limit),
+			Details: map[string]any{"limit": "body_bytes", "max": limit}, status: http.StatusRequestEntityTooLarge}
 	case err != nil:
 		return invalidError("the request body cannot be read")
 	// Go's decoder would turn a bad byte into U+FFFD and report nothing (writing.md).
@@ -271,7 +294,37 @@ func (a *api) admit(w http.ResponseWriter, r *http.Request, st *request) error {
 	if mcp && bytes.HasPrefix(bytes.TrimLeft(body, " \t\r\n"), []byte("[")) {
 		return invalidError("send one message: a batch is refused")
 	}
+	if st.oauth != nil {
+		if err := a.stepUp(r, st.oauth.Scopes, body); err != nil {
+			return a.refuse(r.Context(), st, err)
+		}
+	}
 	return nil
+}
+
+// stepUp tells a client whose access token lacks the scope of a tool to ask for
+// it. Only a missing scope: for a missing right a new token would not help, and
+// the tool says denied. What passes here is still limited by the scopes, which
+// are the token's one layer.
+func (a *api) stepUp(r *http.Request, scopes []string, body []byte) error {
+	o := a.ops[r.Header.Get("Mcp-Name")]
+	if o == nil || o.text == "" { // a client of an older revision sends no header
+		var m struct {
+			Method string `json:"method"`
+			Params struct {
+				Name string `json:"name"`
+			} `json:"params"`
+		}
+		if json.Unmarshal(body, &m) != nil || m.Method != "tools/call" {
+			return nil
+		}
+		o = a.ops[m.Params.Name]
+	}
+	if o == nil || o.text == "" || access.OAuthAllows(scopes, o.scope) {
+		return nil
+	}
+	return &apiError{Code: "denied", Message: "the access token lacks the scope " + o.scope, status: http.StatusForbidden,
+		challenge: fmt.Sprintf(`Bearer error="insufficient_scope", scope=%q, resource_metadata=%q`, o.scope, a.PublicURL+access.ResourceMetadataPath)}
 }
 
 // ownOrigin tells whether a browser may send this Origin without a token: none,
@@ -304,14 +357,23 @@ func (a *api) authenticate(r *http.Request, st *request, via string) error {
 		refusal = unauthorized(access.ErrToken.Error())
 		scheme, token, _ := strings.Cut(header[0], " ")
 		if len(header) == 1 && strings.EqualFold(scheme, "Bearer") && token != "" {
-			err := a.view(ctx, func(tx *sql.Tx) (err error) {
-				st.caller, err = access.Resolve(ctx, tx, access.Credential{Token: token}, via)
-				return err
-			})
+			cred, err := access.Credential{Token: token}, error(nil)
+			if via == "mcp" && !strings.HasPrefix(token, "tal_") && len(a.Issuers.MCPServers()) > 0 {
+				st.oauth, err = a.Issuers.AccessToken(ctx, a.DB, token)
+				cred = access.Credential{OAuth: st.oauth}
+			}
+			if err == nil {
+				err = a.view(ctx, func(tx *sql.Tx) (err error) {
+					st.caller, err = access.Resolve(ctx, tx, cred, via)
+					return err
+				})
+			}
 			var refused *access.Refused
 			switch {
 			case err == nil:
-				a.touch(ctx, st.caller.TokenID)
+				if st.oauth == nil { // else there is no row
+					a.touch(ctx, st.caller.TokenID)
+				}
 				return nil
 			case errors.As(err, &refused):
 				reason = refused.Reason
@@ -452,7 +514,7 @@ func (a *api) invoke(ctx context.Context, st *request, o *operation, input func(
 			repo, revs = o.at(in)
 		}
 		l.repo, l.rev = repo, strings.Join(revs, " ")
-		if st.caller.Anonymous {
+		if st.caller.Anonymous && !o.open {
 			if err := a.anonymous(ctx, st.caller, o.reads, repo); err != nil {
 				return err
 			}

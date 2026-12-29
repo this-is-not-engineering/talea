@@ -1,0 +1,15 @@
+POST /v1/token_exchange
+{
+  "token": "a.b.c"
+}
+
+401
+Content-Type: application/json
+WWW-Authenticate: Bearer
+{
+  "error": {
+    "code": "denied",
+    "message": "token is not valid",
+    "retry": false
+  }
+}

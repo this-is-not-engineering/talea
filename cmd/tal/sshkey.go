@@ -1,10 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"fmt"
+	"net/url"
 	"os"
+	"os/exec"
 	"strings"
 	"time"
 
@@ -39,8 +42,12 @@ func sshKeyAdd(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	proof, err := c.proveKey(ctx, f.arg(0))
+	if err != nil {
+		return err
+	}
 	var out access.SSHKeyAdded
-	body, err := c.call(ctx, "ssh_key_add", access.SSHKeyAddInput{PublicKey: line, Label: *label, Seconds: *days * 24 * 3600}, &out)
+	body, err := c.call(ctx, "ssh_key_add", access.SSHKeyAddInput{PublicKey: line, Label: *label, Seconds: *days * 24 * 3600, Proof: proof}, &out)
 	if err != nil {
 		return err
 	}
@@ -50,6 +57,34 @@ func sshKeyAdd(ctx context.Context, args []string) error {
 	}
 	_, err = fmt.Printf("%s  %s\n", out.ID, out.Fingerprint)
 	return err
+}
+
+// proveKey signs, with ssh-keygen, the proof that whoever registers the key of
+// file holds its private half: the file beside it, or the one in ssh-agent. The
+// message names the account and this server, so that the signature serves only
+// here.
+func (c *client) proveKey(ctx context.Context, file string) (string, error) {
+	var me access.Whoami
+	if _, err := c.call(ctx, "whoami", access.WhoamiInput{}, &me); err != nil {
+		return "", err
+	}
+	u, err := url.Parse(c.base)
+	if err != nil {
+		return "", err
+	}
+	if private, ok := strings.CutSuffix(file, ".pub"); ok {
+		if _, err := os.Stat(private); err == nil {
+			file = private
+		}
+	}
+	cmd := exec.CommandContext(ctx, "ssh-keygen", "-Y", "sign", "-n", access.KeyNamespace, "-f", file)
+	cmd.Stdin = bytes.NewReader(access.KeyProofMessage(me.Account, u.Hostname()))
+	var out bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, os.Stderr // it asks for a passphrase on the terminal
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("ssh-keygen could not sign with %s: %w", file, err)
+	}
+	return out.String(), nil
 }
 
 func sshKeyList(ctx context.Context, args []string) error {

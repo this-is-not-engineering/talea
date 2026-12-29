@@ -4,6 +4,7 @@ package gitcopy
 // server lacks one object and sends another to an address that is not allowed.
 
 import (
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
@@ -15,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/this-is-not-engineering/talea/internal/format"
 	"github.com/this-is-not-engineering/talea/internal/taltest"
@@ -24,7 +26,8 @@ func TestImportLFS(t *testing.T) {
 	eachServed(t, func(t *testing.T, e *served) {
 		const direct, lacking, away, moved = "kept at the source", "not there at first", "sent to a private address", "behind a redirect"
 		var mu sync.Mutex
-		var other []http.Header // what the second host got
+		var other []http.Header  // what the second host got
+		var loading format.RowID // the repository of the run that asks
 		second := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
 			mu.Lock()
 			other = append(other, q.Header.Clone())
@@ -45,6 +48,14 @@ func TestImportLFS(t *testing.T) {
 				if user, password, ok := q.BasicAuth(); !ok || user != "ana" || password != r.password {
 					w.WriteHeader(401)
 					return
+				}
+				// Maintenance does not wait for the downloads.
+				ctx, cancel := context.WithTimeout(q.Context(), 5*time.Second)
+				defer cancel()
+				if release, err := e.c.Maintenance(ctx, loading); err != nil {
+					t.Error("the maintenance lock is held during the downloads:", err)
+				} else {
+					release()
 				}
 				var in struct{ Objects []lfsObject }
 				json.NewDecoder(q.Body).Decode(&in)
@@ -88,6 +99,7 @@ func TestImportLFS(t *testing.T) {
 		r.add(t, "app.git", source)
 
 		repo := e.repo("ana/app")
+		loading = repo
 		im := e.importer(r.host(), second.Listener.Addr().String())
 		held := func(data string) bool {
 			t.Helper()
@@ -131,6 +143,7 @@ func TestImportLFS(t *testing.T) {
 		taltest.Git(t, source2, "commit", "-q", "-m", "late")
 		r.add(t, "late.git", source2)
 		following := e.repo("ana/following")
+		loading = following
 		e.followStart("ana/following", r.URL+"/late.git", r.password)
 		wantFollow(t, e.followed(im, "ana/following"), "running", "")
 		mu.Lock()
@@ -148,7 +161,7 @@ func TestImportLFS(t *testing.T) {
 		taltest.Git(t, source, "add", "-A")
 		taltest.Git(t, source, "commit", "-q", "-m", "elsewhere")
 		r.add(t, "moved.git", source)
-		e.repo("ana/elsewhere")
+		loading = e.repo("ana/elsewhere")
 		e.start("ana/elsewhere", r.URL+"/moved.git", r.password)
 		report = e.wantDone(im, "ana/elsewhere")
 		if report.LFS.Fetched != 0 || len(report.LFS.Missing) != 0 || report.LFS.Pointers != 4 {

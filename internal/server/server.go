@@ -136,9 +136,12 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger, listening func(net.
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { answer(w, true) })
 	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) { answer(w, s.ready(r.Context())) })
 	mux.HandleFunc("GET /v1/signing_keys", signingKeys(d, limiter, cfg.Host(), log))
+	publicURL := strings.TrimSuffix(cfg.PublicURL, "/")
+	issuers := access.NewIssuers(cfg.Issuers, publicURL, nil)
+	signInRoutes(mux, d, limiter, issuers, publicURL, log)
 	mux.Handle("/", api.New(api.Config{DB: d, Store: st, Limiter: limiter, Key: key, Server: s.id, DataDir: cfg.DataDir, Log: log,
 		Copies: copies, CredentialKey: credentials, Importer: imports, Probe: imports.Probe,
-		PublicURL: strings.TrimSuffix(cfg.PublicURL, "/")}))
+		PublicURL: publicURL, Issuers: issuers}))
 	web := &http.Server{Handler: cfg.withCallerAddr(withFollowHook(mux, followHook(d, st, limiter, log))), ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout: time.Minute, // an upload moves it with each read
 		IdleTimeout: 2 * time.Minute, ErrorLog: slog.NewLogLogger(log.Handler(), slog.LevelWarn)}
