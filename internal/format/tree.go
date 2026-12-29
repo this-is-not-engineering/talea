@@ -193,6 +193,7 @@ func (a *applier) dir(n *Node, changes []Change, off int) (*Node, error) {
 	type todo struct {
 		here  *Change
 		below []Change
+		first int // of below
 	}
 	names := map[string]*todo{}
 	for i := range changes {
@@ -203,7 +204,12 @@ func (a *applier) dir(n *Node, changes []Change, off int) (*Node, error) {
 			names[string(name)] = t
 		}
 		if deeper {
-			t.below = append(t.below, changes[i])
+			// In plain order all below one name stand together, so a part of
+			// the list does: a copy at each depth would take memory for each.
+			if t.below == nil {
+				t.first = i
+			}
+			t.below = changes[t.first : i+1]
 		} else {
 			t.here = &changes[i]
 		}

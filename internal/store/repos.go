@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
+	"errors"
+	"fmt"
 
 	"github.com/this-is-not-engineering/talea/internal/access"
 	"github.com/this-is-not-engineering/talea/internal/format"
@@ -32,7 +34,8 @@ type RepoRow struct {
 	Server        format.RowID // its home; zero: nobody
 }
 
-// InsertRepo writes a repository and its home, with epoch 1.
+// InsertRepo writes a repository and its home, with epoch 1. For repo_create
+// the caller holds the row of the owner FOR KEY SHARE (ForkRepo does it itself).
 func InsertRepo(ctx context.Context, tx *sql.Tx, r RepoRow) (format.RowID, error) {
 	repo := newRowID()
 	if _, err := tx.ExecContext(ctx, `INSERT INTO repos
@@ -67,6 +70,17 @@ func (s *Store) ForkRepo(ctx context.Context, tx *sql.Tx, c *access.Caller, sour
 	}
 	r.Pool, r.ForkedFrom = pool, source
 	if err := tx.QueryRowContext(ctx, read, source[:]).Scan(&r.Visibility, &r.DefaultBranch); err != nil {
+		return none, err
+	}
+	// A rename of the owner must not pass between (access.md).
+	owner := `SELECT 1 FROM principals WHERE name=$1 AND kind IN ('person','group') AND owner_id IS NULL`
+	if s.db.Postgres() {
+		owner += ` FOR KEY SHARE`
+	}
+	var one int
+	if err := tx.QueryRowContext(ctx, owner, r.Owner).Scan(&one); errors.Is(err, sql.ErrNoRows) {
+		return none, fmt.Errorf("%w: no such owner", access.ErrNotFound)
+	} else if err != nil {
 		return none, err
 	}
 	fork, err := InsertRepo(ctx, tx, r)

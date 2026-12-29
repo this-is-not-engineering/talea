@@ -146,7 +146,7 @@ func effective(changes []format.Change, root *format.Node, load func(format.ID) 
 		}
 		var nothing bool
 		switch {
-		case format.CheckPath(c.Path, c.Mode) != nil:
+		case c.Mode > format.ModeSubmodule || format.CheckPath(c.Path, c.Mode) != nil:
 		case c.Mode == format.ModeDeleted:
 			nothing = e == nil
 		case e == nil || e.Mode != c.Mode:

@@ -175,8 +175,8 @@ func rebuild(ctx context.Context, tx *sql.Tx, pool, repo format.RowID) ([]span, 
 	err = each(ctx, tx, func(rows *sql.Rows) error {
 		var id, parent []byte
 		err := rows.Scan(&id, &parent)
-		if err == nil {
-			c := all[format.ID(id)]
+		// nil: a create committed after the first read. No ref reaches it.
+		if c := all[format.ID(id)]; err == nil && c != nil {
 			c.parents = append(c.parents, format.ID(parent))
 		}
 		return err
