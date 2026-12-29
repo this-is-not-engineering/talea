@@ -40,11 +40,12 @@ type splitWork struct {
 }
 
 // poolRemovals says how many removals the old pool has had that concern repo,
-// and whether one of them is still open.
+// and whether one of them is still open. A cancelled one counts: the run that
+// threw the new pool away for it may have failed after its files went.
 func poolRemovals(ctx context.Context, q querier, pool, repo format.RowID) (all int, open bool, err error) {
 	var n int
 	err = q.QueryRowContext(ctx, `SELECT count(*), count(CASE WHEN state IN ('blocked','running') THEN 1 END)
-		FROM removals WHERE pool_id=$1 AND state<>'cancelled' AND (repo_id IS NULL OR repo_id=$2)`, pool[:], repo[:]).Scan(&all, &n)
+		FROM removals WHERE pool_id=$1 AND (repo_id IS NULL OR repo_id=$2)`, pool[:], repo[:]).Scan(&all, &n)
 	return all, n > 0, err
 }
 
@@ -358,17 +359,22 @@ func (p *splitter) copy(ctx context.Context, tx *sql.Tx, batch int) (more bool, 
 func (p *splitter) contents(ctx context.Context, tx *sql.Tx, selected string, arg []byte) error {
 	where := ` FROM contents WHERE pool_id=$1 AND content_id IN (` + selected + `)
 		AND content_id NOT IN (SELECT content_id FROM contents WHERE pool_id=$2)`
-	var names []string
+	type file struct {
+		id   []byte
+		name string
+	}
+	var files []file
 	if err := each(ctx, tx, func(rows *sql.Rows) error {
-		var name string
-		err := rows.Scan(&name)
-		names = append(names, name)
+		var f file
+		err := rows.Scan(&f.id, &f.name)
+		files = append(files, f)
 		return err
-	}, `SELECT file_name`+where, p.from[:], p.to[:], arg); err != nil {
+	}, `SELECT content_id, file_name`+where, p.from[:], p.to[:], arg); err != nil {
 		return err
 	}
 	dirs := map[string]bool{}
-	for _, name := range names {
+	for _, f := range files {
+		name := f.name
 		old, path := p.s.contentPath(&Content{pool: p.from, name: name}), p.s.contentPath(&Content{pool: p.to, name: name})
 		t := time.Now()
 		if err := errors.Join(os.Chtimes(old, t, t), p.s.mkdir(filepath.Dir(path))); err != nil {
@@ -384,14 +390,25 @@ func (p *splitter) contents(ctx context.Context, tx *sql.Tx, selected string, ar
 			return disk(err)
 		}
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO contents (pool_id, content_id, git_id, size, file_name, stored_size, created_at)
-		SELECT $2, content_id, git_id, size, file_name, stored_size, created_at`+where, p.from[:], p.to[:], arg); err != nil {
-		return err
+	// Rows only for the files that are linked: under READ COMMITTED a second
+	// look also sees what was committed meanwhile.
+	for _, f := range files {
+		n, err := affected(ctx, tx, `INSERT INTO contents (pool_id, content_id, git_id, size, file_name, stored_size, created_at)
+			SELECT $2, content_id, git_id, size, file_name, stored_size, created_at FROM contents
+			WHERE pool_id=$1 AND content_id=$3 AND file_name=$4`, p.from[:], p.to[:], f.id, f.name)
+		if err != nil {
+			return err
+		}
+		if n == 0 { // it went meanwhile
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO lfs_pointers (pool_id, content_id, oid, size)
+			SELECT $2, content_id, oid, size FROM lfs_pointers WHERE pool_id=$1 AND content_id=$3`,
+			p.from[:], p.to[:], f.id); err != nil {
+			return err
+		}
 	}
-	_, err := tx.ExecContext(ctx, `INSERT INTO lfs_pointers (pool_id, content_id, oid, size)
-		SELECT $2, content_id, oid, size FROM lfs_pointers WHERE pool_id=$1 AND content_id IN (`+selected+`)
-		ON CONFLICT (pool_id, content_id) DO NOTHING`, p.from[:], p.to[:], arg)
-	return err
+	return nil
 }
 
 // changeset copies one changeset whose parents are in the new pool, and what it

@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/this-is-not-engineering/talea/internal/access"
 	"github.com/this-is-not-engineering/talea/internal/db"
@@ -245,6 +246,90 @@ func TestSplitRemovalAndWriters(t *testing.T) {
 		if len(faults) > 0 {
 			t.Error(faults)
 		}
+	})
+}
+
+// An upload that commits while a batch copies the contents waits for the next
+// look, which links its file: a row without one would lose the object.
+func TestSplitUploadDuringCopy(t *testing.T) {
+	eachStore(t, func(t *testing.T, s *Store) {
+		if !s.db.Postgres() {
+			return // SQLite has one writer
+		}
+		f := newForks(t, s)
+		put := func(data string) format.ID {
+			t.Helper()
+			oid, _ := pointerTo(data)
+			cleanup, err := s.PutObject(ctx, f.app, ana.Principal, oid, strings.NewReader(data), int64(len(data)))
+			must(t, err)
+			cleanup()
+			return oid
+		}
+		p := began(t, s, f)
+		put("there before the batch")
+		late, err := s.WriteContent(ctx, f.app, strings.NewReader("sent during the batch"), 21, MaxObject)
+		must(t, err)
+
+		// The copy stops at its first row, with its files linked.
+		block, err := s.db.Write.BeginTx(ctx, nil)
+		must(t, err)
+		defer block.Rollback()
+		_, err = block.ExecContext(ctx, `LOCK TABLE contents IN SHARE ROW EXCLUSIVE MODE`)
+		must(t, err)
+		copied := make(chan error, 1)
+		go func() {
+			copied <- p.tx(ctx, func(tx *sql.Tx) error {
+				_, err := p.copy(ctx, tx, 500)
+				return err
+			})
+		}()
+		for one[int](t, s, `SELECT count(*) FROM pg_locks WHERE relation='contents'::regclass AND NOT granted`) == 0 {
+			select {
+			case err := <-copied:
+				t.Fatal("the copy did not wait:", err)
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+		_, err = s.insertContent(ctx, block, p.from, late)
+		must(t, err)
+		must(t, insertObject(ctx, block, f.app, p.from, ana.Principal, late.ID))
+		must(t, block.Commit())
+		must(t, <-copied)
+		switched(t, s, p)
+		if _, ok, err := s.OpenContent(ctx, f.app, p.to, late.ID); err != nil {
+			t.Error("the late object:", ok, err)
+		}
+	})
+}
+
+// A removal that was cancelled after the new pool went, and whose transaction
+// failed, leaves rows without files: the pool is made again.
+func TestSplitCancelledRemovalAfterThrowAway(t *testing.T) {
+	eachStore(t, func(t *testing.T, s *Store) {
+		f := newForks(t, s)
+		old := poolID(t, s, f.app)
+		p := began(t, s, f)
+		exec(t, s, `INSERT INTO removals (removal_id, case_id, pool_id, state, phase, whole_repo, reason, created_by, created_at)
+			VALUES ($1,$1,$2,'blocked','scan',0,'test',$3,1)`, f.app[:], old[:], ana.Principal[:])
+		lost := errors.New("the commit does not happen")
+		if err := p.tx(ctx, func(tx *sql.Tx) error {
+			if gone, err := p.removal(ctx, tx); err != nil || !gone {
+				t.Error("removal:", gone, err)
+			}
+			return lost
+		}); !errors.Is(err, lost) {
+			t.Fatal(err)
+		}
+		exec(t, s, `UPDATE removals SET state='cancelled'`)
+		exec(t, s, `UPDATE jobs SET lease_until=0, run_after=0 WHERE job_key=$1`, p.j.Key)
+		runJobs(t, s, "split_pool")
+		exec(t, s, `UPDATE jobs SET lease_until=0, run_after=0 WHERE kind='split_pool'`)
+		runJobs(t, s, "split_pool")
+		if poolID(t, s, f.app) == old {
+			t.Fatal("no switch")
+		}
+		runJobs(t, s, "collect")
+		soundButTags(t, s)
 	})
 }
 
