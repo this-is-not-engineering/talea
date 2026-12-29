@@ -509,6 +509,10 @@ Source control server. repo is owner/name. rev is a branch, a tag or a changeset
         },
         "description": "1 to 20"
       },
+      "lfs": {
+        "type": "boolean",
+        "description": "read the object behind an LFS pointer"
+      },
       "max_bytes": {
         "type": "integer",
         "description": "default 24576, up to 262144"
@@ -580,7 +584,7 @@ Source control server. repo is owner/name. rev is a branch, a tag or a changeset
       },
       "how": {
         "type": "string",
-        "description": "rebase (default) or exact"
+        "description": "rebase (default), merge, squash or exact"
       },
       "message": {
         "type": "string"

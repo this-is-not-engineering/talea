@@ -153,7 +153,7 @@ func (a *api) raw(w http.ResponseWriter, r *http.Request) {
 	}
 	if err == nil {
 		err = a.guarded(ctx, st, name, []string{rev}, func() (err error) {
-			file, err = a.read.Raw(ctx, st.caller, name, rev, []byte(r.PathValue("path")))
+			file, err = a.read.Raw(ctx, st.caller, name, rev, []byte(r.PathValue("path")), r.URL.Query().Get("lfs") == "true")
 			return err
 		})
 	}

@@ -40,7 +40,8 @@ With TAL_SERVER and TAL_TOKEN:
       [--put <path>[=<file>]]... [--delete <path>]... [--input <file.json|->] [--json]
   log <repo> [<rev>] [--path <p>] [--base <rev>] [--first-parent] [-n <n>] [--json]
   diff <repo> <rev> [--base <rev>] [--merge-base] [--glob <glob>] [--stat] [--json]
-  land <repo> <changeset> [--to <branch>] [--how rebase|exact] [--dry-run] [--json] [--source-repo <fork>]
+  land <repo> <changeset> [--to <branch>] [--how rebase|merge|squash|exact] [-m <text>]
+      [--dry-run] [--json] [--source-repo <fork>]
   import <url|directory|bundle> <repo> [--json]
   import --follow <url> <repo> [--json]
   import --stop <repo>

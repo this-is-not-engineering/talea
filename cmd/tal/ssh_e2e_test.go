@@ -319,7 +319,7 @@ func (f *sshForge) refusals(key, main, secret string) {
 	for command, want := range map[string]int{
 		"id": 127, "git-upload-pack 'ana/shop.git'; id": 127, "git-upload-pack '../../etc/passwd'": 127,
 		"git-upload-archive 'ana/shop'": 127, "git-lfs-transfer ana/shop upload": 127,
-		"git-lfs-authenticate ana/shop upload": 127,
+		"git-lfs-authenticate ana/shop upload": 1, "git-lfs-authenticate ana/shop delete": 127,
 	} {
 		var exit *ssh.ExitError
 		if err := open().Run(command); !errors.As(err, &exit) || exit.ExitStatus() != want {

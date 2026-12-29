@@ -574,7 +574,7 @@ func TestHiddenIsMissing(t *testing.T) {
 			_, a := x.r.FileRead(ctx, c, FileRead{Repo: repo, Rev: rev, Files: []FileReq{{Path: "a"}}})
 			_, b := x.r.DirList(ctx, c, DirList{Repo: repo, Rev: rev})
 			_, d := x.r.ChangesetGet(ctx, c, ChangesetGet{Repo: repo, Rev: cmpOr(rev, "main")})
-			_, e := x.r.Raw(ctx, c, repo, rev, []byte("a"))
+			_, e := x.r.Raw(ctx, c, repo, rev, []byte("a"), false)
 			_, f := x.r.DraftList(ctx, c, DraftList{Repo: repo})
 			return []error{a, b, d, e, f}
 		}
@@ -632,7 +632,7 @@ func TestRawAndFailures(t *testing.T) {
 			"ln": {data: "ok", mode: format.ModeLink}, "d/f": text("f")})
 		x.branch(x.repo, "refs/heads/main", tip)
 		for path, isText := range map[string]bool{"text": true, "bin": false, "latin": false, "ln": true} {
-			f, err := x.r.Raw(ctx, x.ana, "ana/app", "main", []byte(path))
+			f, err := x.r.Raw(ctx, x.ana, "ana/app", "main", []byte(path), false)
 			must(t, err)
 			got, err := f.IsText()
 			must(t, err)
@@ -644,7 +644,7 @@ func TestRawAndFailures(t *testing.T) {
 			must(t, f.Close())
 		}
 		for path, want := range map[string]error{"d": format.ErrInvalid, "": format.ErrInvalid, "../x": format.ErrInvalid, "none": access.ErrNotFound} {
-			if _, err := x.r.Raw(ctx, x.ana, "ana/app", "main", []byte(path)); !errors.Is(err, want) {
+			if _, err := x.r.Raw(ctx, x.ana, "ana/app", "main", []byte(path), false); !errors.Is(err, want) {
 				t.Errorf("raw %q: %v", path, err)
 			}
 		}
@@ -667,7 +667,7 @@ func TestRawAndFailures(t *testing.T) {
 		if out.Files[0].Omitted != "blocked" || out.Files[1].Text != "ok\n" || !strings.Contains(out.Text(), "== text  omitted: blocked") {
 			t.Errorf("blocked: %+v", out.Files)
 		}
-		if _, err := x.r.Raw(ctx, x.ana, "ana/app", "main", []byte("text")); !errors.Is(err, store.ErrBlocked) {
+		if _, err := x.r.Raw(ctx, x.ana, "ana/app", "main", []byte("text"), false); !errors.Is(err, store.ErrBlocked) {
 			t.Errorf("raw of a blocked file: %v", err)
 		}
 		must(t, os.RemoveAll(x.dir))

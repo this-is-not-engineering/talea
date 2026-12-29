@@ -20,11 +20,12 @@ type Archive struct {
 	r    *Reader
 	at   *store.Readable
 	time time.Time
+	lfs  bool // objects in place of pointers
 }
 
 // Archive opens a revision. Nothing is written yet, so the caller can still
 // answer with an error or with 304.
-func (r *Reader) Archive(ctx context.Context, c *access.Caller, repo, rev string) (_ *Archive, err error) {
+func (r *Reader) Archive(ctx context.Context, c *access.Caller, repo, rev string, lfs bool) (_ *Archive, err error) {
 	ctx, done := timed(ctx, &err)
 	defer done()
 	_, at, err := r.open(ctx, c, repo, rev)
@@ -40,8 +41,12 @@ func (r *Reader) Archive(ctx context.Context, c *access.Caller, repo, rev string
 		return nil, err
 	}
 	// The number is needed because a removal changes bytes under the same id.
-	return &Archive{ChangesetID: at.ID(), ETag: fmt.Sprintf("tar1-%s-%d", at.ID(), removals),
-		r: r, at: at, time: time.UnixMicro(item.CommittedAt).UTC()}, nil
+	a := &Archive{ChangesetID: at.ID(), ETag: fmt.Sprintf("tar1-%s-%d", at.ID(), removals),
+		r: r, at: at, time: time.UnixMicro(item.CommittedAt).UTC(), lfs: lfs}
+	if lfs {
+		a.ETag = "" // an object that was missing can arrive later
+	}
+	return a, nil
 }
 
 // Write streams a tar of all files in path order. After an error the tar has no
@@ -58,7 +63,17 @@ func (a *Archive) Write(ctx context.Context, w io.Writer) error {
 			h.Name, h.Mode, h.Typeflag = h.Name+"/", 0o755, tar.TypeDir
 			return out.WriteHeader(h)
 		}
-		content, size, err := a.r.store.OpenContent(ctx, a.at.Repo(), a.at.Pool(), e.ID)
+		id := e.ID
+		if a.lfs {
+			p, err := a.r.pointer(ctx, a.at, e)
+			if err != nil {
+				return err
+			}
+			if p != nil && p.Available {
+				id = p.OID
+			}
+		}
+		content, size, err := a.r.store.OpenContent(ctx, a.at.Repo(), a.at.Pool(), id)
 		if err != nil {
 			return err
 		}

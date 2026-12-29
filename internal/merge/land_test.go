@@ -1,6 +1,7 @@
 package merge
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -548,7 +549,8 @@ func TestLandRefused(t *testing.T) {
 			"ref name":    func(l *Land) { l.Ref = "a..b" },
 			"source":      func(l *Land) { l.Source = "" },
 			"short":       func(l *Land) { l.Source = l.Source[:12] },
-			"how":         func(l *Land) { l.How = "squash" },
+			"how":         func(l *Land) { l.How = "pick" },
+			"no message":  func(l *Land) { l.How = "squash" },
 			"message":     func(l *Land) { l.Message = "m" },
 			"request_key": func(l *Land) { l.RequestKey = strings.Repeat("k", 256) },
 		} {
@@ -1009,6 +1011,130 @@ func TestLandFalseBelow(t *testing.T) {
 			t.Errorf("already, but the work of the lower one is missing: %+v", on)
 		}
 		e.wantTree(e.tip("main"), files{"f": lines(3, map[int]string{2: "branch"}), "g": "g\n", "h": "h\n", "i": "i\n", "o": "o\n"})
+	})
+}
+
+// merging.md, "Four ways to land": merge gives a commit with the tip first,
+// squash one commit with the message of the call.
+func TestLandMergeSquash(t *testing.T) {
+	each(t, func(t *testing.T, e *env) {
+		e.copies()
+		base := e.put(root, files{"f": lines(3, nil), "g": "g\n"})
+		call := landIn(base)
+		call.How = "merge"
+		e.refusedLand(e.ana, call, format.ErrInvalid) // the first land
+		e.land(landIn(base))
+		parents := func(id format.ID) (out []format.ID) {
+			h, err := e.s.Header(ctx, e.readable("ana/shop", id))
+			e.must(err)
+			for _, p := range h.Parents {
+				out = append(out, p.ID)
+			}
+			return out
+		}
+
+		// merge, also when the branch could be fast-forwarded.
+		one := e.put(base, files{"f": lines(3, map[int]string{2: "one"}), "g": "g\n"})
+		call = landIn(one)
+		call.How = "merge"
+		out := e.land(call)
+		if p := parents(out.New); !slices.Equal(p, []format.ID{base, one}) || !slices.Equal(out.Mapping, pairs(one, out.New)) {
+			t.Errorf("parents %v, mapping %+v", p, out.Mapping)
+		}
+		if again := e.land(call); !again.Already || again.New != out.New {
+			t.Errorf("%+v", again)
+		}
+
+		// squash of a stack, from before the merge.
+		low := e.put(base, files{"f": lines(3, nil), "g": "g\n", "h": "h\n"})
+		top := e.put(low, files{"f": lines(3, nil), "g": "g\n", "h": "h\n", "i": "i\n"})
+		call = landIn(top)
+		call.How, call.Message = "squash", "h and i"
+		tip := out.New
+		dry := call
+		dry.DryRun = true
+		e.land(dry)
+		squashed := e.land(call)
+		if p := parents(squashed.New); !slices.Equal(p, []format.ID{tip}) || len(squashed.Mapping) != 2 {
+			t.Errorf("parents %v, mapping %+v", p, squashed.Mapping)
+		}
+		for _, source := range []format.ID{low, top} {
+			if again := e.land(landIn(source)); !again.Already || again.New != squashed.New {
+				t.Errorf("land of a squashed one: %+v", again)
+			}
+		}
+		h, err := e.s.Header(ctx, e.readable("ana/shop", squashed.New))
+		e.must(err)
+		if !bytes.HasSuffix(h.Tail, []byte("\n\nh and i\n")) {
+			t.Errorf("%q", h.Tail)
+		}
+		e.wantTree(squashed.New, files{"f": lines(3, map[int]string{2: "one"}), "g": "g\n", "h": "h\n", "i": "i\n"})
+
+		// A clash: the call that goes on has the message and the way.
+		clash := e.put(base, files{"f": lines(3, map[int]string{2: "other"}), "g": "g\n"})
+		call = landIn(clash)
+		call.How, call.Message = "squash", "mine"
+		_, err = e.tryLand(e.ana, call)
+		var r *Error
+		if !errors.As(err, &r) {
+			t.Fatal(err)
+		}
+		next := r.Details["next"].(Next).Arguments
+		if next.How != "squash" || next.Message != "mine" || next.Since != "" {
+			t.Errorf("%+v", next)
+		}
+		answer := "both\n"
+		next.Resolve = []Resolve{{Path: "f", Text: &answer}}
+		resolved, err := e.run(e.ana, next)
+		e.must(err)
+		e.land(landIn(resolved.Head))
+		// A result with a resolution is not the source.
+		e.refusedLandAfterDrafts(landIn(clash))
+	})
+}
+
+// source_repo: a changeset of a fork lands in the source repository.
+func TestLandFromFork(t *testing.T) {
+	each(t, func(t *testing.T, e *env) {
+		e.copies()
+		base := e.put(root, files{"f": "f\n"})
+		e.land(landIn(base))
+		e.tx(func(tx *sql.Tx) error {
+			_, err := e.s.ForkRepo(ctx, tx, e.ana, e.repo.ID, store.RepoRow{Owner: "ana", Name: "fork"})
+			return err
+		})
+		for _, how := range []string{"exact", "rebase", "merge", "squash"} {
+			c := in(base, text(how, how+"\n")) // exact goes first: it needs the tip below
+			c.Repo = "ana/fork"
+			theirs := e.create(c).ChangesetID
+			e.refusedLand(e.ana, landIn(theirs), access.ErrNotFound)
+			call := landIn(theirs)
+			call.SourceRepo, call.How = "ana/fork", how
+			if how == "squash" {
+				call.Message = "theirs"
+			}
+			out := e.land(call)
+			if e.tip("main") != out.New || e.tree(out.New)[how] != how+"\n" {
+				t.Errorf("%s: %+v", how, out)
+			}
+			if again := e.land(call); !again.Already {
+				t.Errorf("%s again: %+v", how, again)
+			}
+		}
+		// combine brings it as a draft too.
+		c := in(base, text("x", "x\n"))
+		c.Repo = "ana/fork"
+		theirs := e.create(c).ChangesetID
+		for _, how := range []string{"pick", "merge"} {
+			out, err := e.run(e.ana, Combine{Repo: "ana/shop", How: how, Source: theirs.String(), SourceRepo: "ana/fork", Onto: "main"})
+			e.must(err)
+			if e.tree(out.Head)["x"] != "x\n" {
+				t.Errorf("%s: %+v", how, out)
+			}
+		}
+		bad := landIn(theirs)
+		bad.SourceRepo = "ana/none"
+		e.refusedLand(e.ana, bad, access.ErrNotFound)
 	})
 }
 

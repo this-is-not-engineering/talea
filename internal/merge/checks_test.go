@@ -105,3 +105,30 @@ func TestLandCheckOfSource(t *testing.T) {
 		}
 	})
 }
+
+// The candidate of a squash is used again, and a squash with another message is
+// another one.
+func TestLandSquashAfterChecks(t *testing.T) {
+	each(t, func(t *testing.T, e *env) {
+		e.copies()
+		base := e.put(root, files{"a": "1\n"})
+		e.land(landIn(base))
+		_, err := e.s.RuleSet(ctx, e.ana, store.RuleSetInput{Repo: "ana/shop",
+			BranchRule: store.BranchRule{Ref: "refs/heads/main", Check: "test", OnResult: true}})
+		e.must(err)
+		run := e.runner()
+		source := e.put(base, files{"a": "1\n", "c": "3\n"})
+		call := landIn(source)
+		call.How, call.Message = "squash", "one"
+		candidate := e.notLanded(e.ana, call, store.ErrChecksMissing).Details["candidate"].(format.ID)
+		other := call
+		other.Message = "two"
+		if e.notLanded(e.ana, other, store.ErrChecksMissing).Details["candidate"].(format.ID) == candidate {
+			t.Error("another message, the same candidate")
+		}
+		e.passNext(run, candidate)
+		if out := e.land(call); out.New != candidate {
+			t.Errorf("landed %s, tested %s", out.New, candidate)
+		}
+	})
+}
