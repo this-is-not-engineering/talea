@@ -377,6 +377,26 @@ func TestPushForBranchEndToEnd(t *testing.T) {
 		if got.Target != "refs/heads/main" || len(got.Versions) != 2 {
 			t.Errorf("the change of the trailer: %+v of %+v", got, open)
 		}
+		// Its drafts are fetched by name and listed nowhere.
+		for _, c := range open.Changes {
+			if c.Label != "Ie2e" {
+				continue
+			}
+			taltest.Git(t, other, "fetch", "--quiet", "origin", "refs/changes/"+c.ID+"/2")
+			if got := f.head(other, "FETCH_HEAD"); got != f.head(merger, "HEAD") {
+				t.Errorf("fetched %s, pushed %s", got, f.head(merger, "HEAD"))
+			}
+			taltest.Git(t, other, "fetch", "--quiet", "origin", "refs/changes/"+c.ID+"/*:refs/remotes/named/*")
+			if got := f.head(other, "named/2"); got != f.head(merger, "HEAD") {
+				t.Errorf("named/2 is %s", got)
+			}
+			f.head(other, "named/1")
+		}
+		for _, ask := range [][]string{{"ls-remote", "origin"}, {"ls-remote", "origin", "refs/changes/*"}} {
+			if out := taltest.Git(t, other, ask...); strings.Contains(out, "refs/changes") {
+				t.Errorf("%v lists a draft:\n%s", ask, out)
+			}
+		}
 		verify(t, f.in.config)
 	})
 }

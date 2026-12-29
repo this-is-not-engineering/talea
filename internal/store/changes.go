@@ -219,3 +219,37 @@ func (s *Store) ChangeList(ctx context.Context, c *access.Caller, in ChangeListI
 	})
 	return out, err
 }
+
+// ChangeRefs gives the git ids of the versions of a change that the repository
+// may show, for refs/changes/<change_id>/<version>.
+func (s *Store) ChangeRefs(ctx context.Context, repo format.RowID, change []byte) (map[int64]format.GitID, error) {
+	var versions []int64
+	var ids []format.GitID
+	if err := s.view(ctx, func(tx *sql.Tx) error {
+		versions, ids = nil, nil
+		return each(ctx, tx, func(rows *sql.Rows) error {
+			var v int64
+			var git []byte
+			err := rows.Scan(&v, &git)
+			if err == nil {
+				versions, ids = append(versions, v), append(ids, format.GitID(git))
+			}
+			return err
+		}, `SELECT v.version, c.git_id FROM change_versions v
+			JOIN changesets c ON c.pool_id=v.pool_id AND c.changeset_id=v.changeset_id
+			WHERE v.repo_id=$1 AND v.change_id=$2`, repo[:], change)
+	}); err != nil {
+		return nil, err
+	}
+	may, err := s.Reachable(ctx, repo, ids)
+	if err != nil {
+		return nil, err
+	}
+	out := map[int64]format.GitID{}
+	for i, v := range versions {
+		if may[i] {
+			out[v] = ids[i]
+		}
+	}
+	return out, nil
+}
