@@ -145,7 +145,7 @@ type lander struct {
 	in     Land // Ref is the full name
 	how    How
 	repo   *store.Repo
-	from   *store.Repo // of source
+	from   *store.Repo // where source is read; repo, unless source_repo names another
 	source *store.Readable
 	o      Options
 	left   time.Duration // of combineTime, for all plans together
@@ -194,7 +194,6 @@ func (m *Merger) Land(ctx context.Context, c *access.Caller, in Land) (out LandO
 		if l.from, err = m.forkOf(ctx, c, l.repo, in.SourceRepo); err != nil {
 			return out, err
 		}
-		l.o.From = l.from
 	}
 	if l.source, err = m.store.ResolveParent(ctx, l.from, in.Source); err != nil {
 		return out, revisionError(err, "source", "")
@@ -323,6 +322,18 @@ func (l *lander) attempt(ctx context.Context) error {
 		return err
 	}
 
+	var fork *format.RowID
+	if l.from != repo {
+		l.o.From, fork = l.from, &l.from.Access.ID
+		// The LFS objects go first: every changeset stored or landed below needs them.
+		// A merge has source as a parent, so source must be a draft of repo.
+		if !l.in.DryRun {
+			if err := l.m.store.BringFork(ctx, l.c, repo.Pool, repo.Access.ID, *fork, l.source.ID(), l.how == Merge); err != nil {
+				return err
+			}
+		}
+	}
+
 	var onto format.ID // zero: the branch is created
 	var plan *Plan
 	exists := false // the new changesets of the plan are stored already
@@ -350,14 +361,11 @@ func (l *lander) attempt(ctx context.Context) error {
 	move := store.MoveCall{Repo: repo.Access.ID, Caller: l.c, Epoch: epoch, Via: "land",
 		RequestKey: l.in.RequestKey, Atomic: true,
 		Moves: []store.Move{{Ref: ref, Old: tip, New: &head, Land: &store.Landing{
-			Source: l.source.ID(), How: string(l.how), MergedFiles: len(plan.Merged), Pairs: plan.Mapping}}}}
+			Source: l.source.ID(), SourceRepo: fork, How: string(l.how), MergedFiles: len(plan.Merged), Pairs: plan.Mapping}}}}
 	for _, n := range plan.New {
 		move.JustStored = append(move.JustStored, n.ID)
 	}
 	made := map[format.ID]bool{} // changesets that only this plan knows
-	if l.from != repo {
-		move.Moves[0].Land.SourceRepo = &l.from.Access.ID
-	}
 	if l.in.DryRun {
 		var planned []access.Step
 		if len(plan.New) > 0 && !exists {
@@ -387,12 +395,6 @@ func (l *lander) attempt(ctx context.Context) error {
 			}
 		}
 	} else {
-		if l.from != repo {
-			// A merge has source as a parent, so source must be of repo too.
-			if err := l.m.store.BringFork(ctx, l.c, repo.Pool, repo.Access.ID, l.from.Access.ID, l.source.ID(), l.how == Merge); err != nil {
-				return err
-			}
-		}
 		if len(plan.New) > 0 {
 			cleanup, err := l.m.storePlan(ctx, l.c, repo, l.how, onto, plan, "land", func(tx *sql.Tx) error {
 				_, err := landable(ctx, tx, l.c, repo.Access.ID.String(), ref)
@@ -528,11 +530,6 @@ func (l *lander) conflict(ctx context.Context, plan *Plan, conflict *Conflict, o
 		Onto: onto.String(), Message: l.in.Message}
 	var done []store.Pair
 	if !l.in.DryRun {
-		if l.from != l.repo && len(plan.New) > 0 {
-			if err := l.m.store.BringFork(ctx, l.c, l.repo.Pool, l.repo.Access.ID, l.from.Access.ID, l.source.ID(), false); err != nil {
-				return err
-			}
-		}
 		cleanup, err := l.m.storePlan(ctx, l.c, l.repo, l.how, onto, plan, "land", func(tx *sql.Tx) error {
 			_, err := landable(ctx, tx, l.c, l.repo.Access.ID.String(), l.in.Ref)
 			return err
@@ -547,11 +544,7 @@ func (l *lander) conflict(ctx context.Context, plan *Plan, conflict *Conflict, o
 	// Nothing is stored: next is the whole range, and it cannot be paged.
 	next = nextAfter(next, conflict, &Plan{}, onto)
 	if len(plan.Mapping) > 0 {
-		at, err := l.m.store.Resolve(ctx, l.from, plan.Mapping[0].From.String())
-		if err != nil {
-			return err
-		}
-		h, err := l.m.store.Header(ctx, at)
+		h, err := l.header(ctx, plan.Mapping[0].From)
 		if err != nil {
 			return err
 		}
@@ -708,6 +701,9 @@ func (l *lander) newIs(ctx context.Context, id format.ID) error {
 
 func (l *lander) header(ctx context.Context, id format.ID) (*store.Header, error) {
 	at, err := l.m.store.Resolve(ctx, l.repo, id.String())
+	if errors.Is(err, access.ErrNotFound) && l.from != l.repo {
+		at, err = l.m.store.Resolve(ctx, l.from, id.String())
+	}
 	if err != nil {
 		return nil, err
 	}

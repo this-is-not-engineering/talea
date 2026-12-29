@@ -126,6 +126,10 @@ Talea is built on ideas from three systems:
 
 Talea is a separate project, not affiliated with any of them.
 
+## Take part
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) and the [code of conduct](CODE_OF_CONDUCT.md). Report security faults in private, as [SECURITY.md](SECURITY.md) says.
+
 ## License
 
 [Apache License 2.0](LICENSE).

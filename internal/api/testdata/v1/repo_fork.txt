@@ -1,0 +1,18 @@
+POST /v1/repo_fork
+{
+  "repo": "ana/app",
+  "to": "ana/app-fork"
+}
+
+200
+Content-Type: application/json
+{
+  "repo_id": "<row1>",
+  "repo": "ana/app-fork",
+  "visibility": "private",
+  "default_branch": "refs/heads/main",
+  "mode": "normal",
+  "created_at": <micros>,
+  "event_no": 1,
+  "forked_from": "ana/app"
+}

@@ -374,6 +374,13 @@ func (x *mover) run() error {
 			}
 			continue
 		}
+		// The LFS objects of what lands from a fork with its own ids: after the
+		// path rules, before the ref makes it readable here.
+		if mv.Land != nil && mv.Land.SourceRepo != nil && next != nil {
+			if err := giveObjects(x.ctx, x.tx, x.m.Caller, x.pool, x.m.Repo, *mv.Land.SourceRepo, next.changeset); err != nil {
+				return err
+			}
+		}
 		if err := x.apply(mv, cur, next, &x.out[i]); err != nil { // steps 6 to 11
 			return err
 		}

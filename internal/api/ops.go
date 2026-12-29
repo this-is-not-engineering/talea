@@ -187,6 +187,10 @@ func operations() []*operation {
 			func(ctx context.Context, a *api, c *access.Caller, in store.RepoGetInput) (store.Repository, error) {
 				return a.Store.RepoGet(ctx, c, in)
 			}).read(),
+		op("repo_fork", func(in store.RepoForkInput) (string, []string) { return in.Repo, nil },
+			func(ctx context.Context, a *api, c *access.Caller, in store.RepoForkInput) (store.Repository, error) {
+				return a.Store.RepoFork(ctx, c, a.Server, in)
+			}),
 		op("repo_rename", func(in store.RepoRenameInput) (string, []string) { return in.Repo, nil },
 			func(ctx context.Context, a *api, c *access.Caller, in store.RepoRenameInput) (store.Repository, error) {
 				return a.Store.RepoRename(ctx, c, in)

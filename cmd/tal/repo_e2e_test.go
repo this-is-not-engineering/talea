@@ -27,6 +27,7 @@ func TestRepoCommandsEndToEnd(t *testing.T) {
 			{"The old name ana/app works no more", []string{"repo", "rename", "ana/app", "ana/site"}},
 			{"ana/site private archived refs/heads/trunk", []string{"repo", "set", "ana/site", "--default-branch", "refs/heads/trunk", "--archive"}},
 			{"ana/site private normal", []string{"repo", "set", "ana/site", "--unarchive"}},
+			{"ana/copy private normal", []string{"repo", "fork", "ana/site", "ana/copy"}},
 			{"brings it back until", []string{"repo", "delete", "ana/site"}},
 			{"ana/site private normal", []string{"repo", "restore", "ana/site"}},
 			{"", []string{"member", "set", "team", "ana"}},

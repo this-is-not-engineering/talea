@@ -35,7 +35,7 @@ func TestConvertedBytesAreShared(t *testing.T) {
 		}
 		repo, err := e.s.OpenRepo(ctx, e.ana, "ana/shop", "write")
 		e.must(err)
-		k := &call{m: e.m, repo: repo, byPath: map[string]*change{}, pointer: map[format.ID]bool{}}
+		k := &call{m: e.m, repo: repo, byPath: map[string]*change{}, pointer: map[format.ID]*format.Pointer{}}
 		e.must(k.collect(ctx, e.ana, changes))
 		first := k.changes[1].data
 		for _, c := range k.changes[1:] {

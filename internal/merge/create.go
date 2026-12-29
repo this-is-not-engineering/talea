@@ -105,6 +105,7 @@ type ChangesetCreateOutput struct {
 	Existed         bool         `json:"existed"`
 	ExpiresAt       int64        `json:"expires_at"` // of the draft, in microseconds
 	NormalizedPaths []string     `json:"normalized_paths,omitempty"`
+	LFSPaths        []string     `json:"lfs_paths,omitempty"` // stored as pointers
 
 	changed []string // paths, for Text
 	cleanup func()
@@ -127,6 +128,9 @@ func (o ChangesetCreateOutput) Text() string {
 	fmt.Fprintf(&b, "== draft %s, git %s\n== %d %s changed: %s\n", o.ChangesetID, o.GitID, len(o.changed), files, shown(o.changed))
 	if len(o.NormalizedPaths) > 0 {
 		fmt.Fprintf(&b, "== line ends changed to LF by .gitattributes: %s\n", shown(o.NormalizedPaths))
+	}
+	if len(o.LFSPaths) > 0 {
+		fmt.Fprintf(&b, "== stored in Git LFS by .gitattributes: %s\n", shown(o.LFSPaths))
 	}
 	fmt.Fprintf(&b, "== it is on no branch and expires %s\n", time.UnixMicro(o.ExpiresAt).UTC().Format(time.DateOnly))
 	return b.String()
@@ -193,6 +197,7 @@ type change struct {
 	id     format.ID
 	link   format.GitID // of a submodule
 	data   []byte       // new bytes that this call brings; nil: none
+	object *object      // the LFS object that data is the pointer of
 	faults []Fault
 	// normalized: .gitattributes changed the bytes. same: nothing changes.
 	normalized, same bool
@@ -207,10 +212,36 @@ func (c *change) refuse(reason string) { c.fault(Fault{Reason: reason}) }
 
 func (c *change) ok() bool { return len(c.faults) == 0 }
 
+// sentBytes is the size of the text or the edited file of c.
+func (c *change) sentBytes() int64 {
+	if c.object != nil {
+		return int64(len(c.object.data))
+	}
+	return int64(len(c.data))
+}
+
 // written: c brings a new entry that would be stored.
 func (c *change) written() bool { return c.ok() && !c.same && c.mode != format.ModeDeleted }
 
 func (c *change) regular() bool { return c.mode == format.ModeFile || c.mode == format.ModeExecutable }
+
+// object is the large file of a change on an LFS path: history gets its pointer,
+// and the repository its bytes.
+type object struct {
+	id   format.ID
+	data []byte // nil: an upload of the caller
+}
+
+// stored writes the bytes that came with the call, for store.NewChangeset.
+func (m *Merger) stored(ctx context.Context, repo format.RowID, o *object) (store.Object, *store.Content, error) {
+	out := store.Object{ID: o.id}
+	if o.data == nil {
+		return out, nil, nil
+	}
+	content, err := m.store.WriteContent(ctx, repo, bytes.NewReader(o.data), int64(len(o.data)), store.MaxContent)
+	out.Content = content
+	return out, content, err
+}
 
 // call is one run of Create.
 type call struct {
@@ -221,7 +252,7 @@ type call struct {
 	byPath  map[string]*change
 	// pointer remembers which contents are Git LFS pointers: to read a
 	// compressed one costs all of it.
-	pointer map[format.ID]bool
+	pointer map[format.ID]*format.Pointer
 }
 
 // Create stores the changes against parent_id as one draft. It moves no branch.
@@ -237,7 +268,7 @@ func (m *Merger) Create(ctx context.Context, c *access.Caller, in ChangesetCreat
 		cancel()
 	}()
 
-	k := &call{m: m, byPath: map[string]*change{}, pointer: map[format.ID]bool{}}
+	k := &call{m: m, byPath: map[string]*change{}, pointer: map[format.ID]*format.Pointer{}}
 	var name, email string
 	if err := m.view(ctx, func(tx *sql.Tx) (err error) {
 		if k.repo, err = writable(ctx, tx, c, in.Repo); err != nil {
@@ -277,7 +308,7 @@ func (m *Merger) Create(ctx context.Context, c *access.Caller, in ChangesetCreat
 		changes = append(changes, format.Change{Path: ch.path, Mode: ch.mode, Blob: ch.id, Link: ch.link})
 		if ch.data != nil && (ch.in.Text != nil || ch.in.Edits != nil) && !charged[ch.id] {
 			charged[ch.id] = true
-			charge += max(int64(len(ch.data)), minCharge)
+			charge += max(ch.sentBytes(), minCharge)
 		}
 	}
 	if len(changes) == 0 {
@@ -288,7 +319,8 @@ func (m *Merger) Create(ctx context.Context, c *access.Caller, in ChangesetCreat
 	}
 
 	var contents []*store.Content
-	written := map[format.ID]bool{}
+	var objects []store.Object
+	written, given := map[format.ID]bool{}, map[format.ID]bool{}
 	for _, ch := range k.changes {
 		if ch.same {
 			continue
@@ -296,6 +328,16 @@ func (m *Merger) Create(ctx context.Context, c *access.Caller, in ChangesetCreat
 		out.changed = append(out.changed, ch.in.Path)
 		if ch.normalized {
 			out.NormalizedPaths = append(out.NormalizedPaths, ch.in.Path)
+		}
+		if o := ch.object; o != nil {
+			out.LFSPaths = append(out.LFSPaths, ch.in.Path)
+			if !given[o.id] {
+				stored, _, err := m.stored(ctx, k.repo.Access.ID, o)
+				if err != nil {
+					return out, err
+				}
+				objects, given[o.id] = append(objects, stored), true
+			}
 		}
 		if ch.data == nil || written[ch.id] {
 			continue
@@ -313,7 +355,7 @@ func (m *Merger) Create(ctx context.Context, c *access.Caller, in ChangesetCreat
 		return out, err
 	}
 	stored, err := m.store.StoreChangeset(ctx, store.NewChangeset{
-		Repo: k.repo.Access.ID, Caller: c, Via: c.Via, Parents: parents, Tail: tail, Changes: changes, Contents: contents,
+		Repo: k.repo.Access.ID, Caller: c, Via: c.Via, Parents: parents, Tail: tail, Changes: changes, Contents: contents, Objects: objects,
 		Sign: func(commit []byte) ([]byte, error) { return access.Sign(m.key, commit) },
 		Check: func(tx *sql.Tx) error {
 			_, err := writable(ctx, tx, c, k.repo.Access.ID.String())
@@ -353,10 +395,14 @@ func (m *Merger) Create(ctx context.Context, c *access.Caller, in ChangesetCreat
 func (k *call) ended(ctx context.Context, c *access.Caller, in ChangesetCreate, err error) error {
 	gone := false
 	for _, ch := range k.changes {
-		if ch.in.ContentID == "" || ch.data != nil || ch.same {
+		id := ch.id
+		if ch.object != nil {
+			id = ch.object.id
+		}
+		if ch.in.ContentID == "" || ch.data != nil && ch.object == nil || ch.same {
 			continue
 		}
-		ok, failed := k.m.store.Uploaded(ctx, k.repo.Access.ID, c.Principal, ch.id)
+		ok, failed := k.m.store.Uploaded(ctx, k.repo.Access.ID, c.Principal, id)
 		if failed != nil {
 			return failed
 		}
@@ -509,6 +555,9 @@ func (k *call) collect(ctx context.Context, c *access.Caller, in []Change) error
 		}
 	}
 	if err := k.names(ctx); err != nil {
+		return err
+	}
+	if err := k.pointers(ctx); err != nil {
 		return err
 	}
 	return k.strict(ctx)
@@ -807,8 +856,10 @@ func (k *call) convert(ctx context.Context) (slow bool, err error) {
 	}
 	for i, c := range converted {
 		a := attributes[i]
-		if a["filter"] == "lfs" { // large files come with step 5
-			c.refuse("lfs_path")
+		if a["filter"] == "lfs" { // the filter stops the line ends too
+			if err := k.toLFS(ctx, c); err != nil {
+				return false, err
+			}
 			continue
 		}
 		if a["text"] == "unspecified" && a["crlf"] == "unspecified" && a["eol"] == "unspecified" {
@@ -837,6 +888,42 @@ func (k *call) convert(ctx context.Context) (slow bool, err error) {
 	}
 	return false, nil
 }
+
+// toLFS makes the change of an LFS path: the caller sent the large file, history
+// gets its pointer. A pointer that was sent stays, and an empty file is its own.
+func (k *call) toLFS(ctx context.Context, c *change) error {
+	if c.in.Edits != nil {
+		c.refuse("lfs_edits")
+		return nil
+	}
+	if c.data == nil { // content_id
+		blob, err := k.m.store.Blob(ctx, k.repo.Pool, c.id)
+		if err != nil || blob.Size == 0 {
+			return err
+		}
+		if blob.Size <= maxPointer {
+			b, err := k.current(ctx, c, maxPointer)
+			if err != nil {
+				return err
+			}
+			if _, is := format.ParsePointer(b); is {
+				return nil
+			}
+		}
+		c.object = &object{id: c.id}
+		c.data = format.FormatPointer(format.Pointer{OID: c.id, Size: int64(blob.Size)})
+		return nil
+	}
+	if _, is := format.ParsePointer(c.data); is || len(c.data) == 0 {
+		return nil
+	}
+	id, _ := format.HashContent(c.data)
+	c.object = &object{id: id, data: c.data}
+	c.data = format.FormatPointer(format.Pointer{OID: id, Size: int64(len(c.data))})
+	return nil
+}
+
+const maxPointer = 1023 // a pointer file is under 1024 bytes
 
 const attributesName = ".gitattributes"
 
@@ -950,21 +1037,15 @@ func (k *call) compare(ctx context.Context, c *change) error {
 	}
 	in := c.in
 	changed := old == nil || c.mode == format.ModeSubmodule || c.id != old.ID
-	// Large files come with step 5: until then no repository has an object, so
-	// no call may bring a new pointer.
-	if changed && c.regular() && in.From == nil {
-		is, seen := k.pointer[c.id]
-		if !seen {
-			b, err := k.current(ctx, c, 1023)
-			if err != nil {
-				return err
-			}
-			_, is = format.ParsePointer(b)
-			k.pointer[c.id] = is
+	// What an import or a push brought may be larger; an upload may not.
+	if changed && in.ContentID != "" && c.data == nil && c.mode != format.ModeSubmodule {
+		blob, err := k.m.store.Blob(ctx, k.repo.Pool, c.id)
+		if err != nil {
+			return err
 		}
-		if is {
-			c.refuse("lfs_object_missing")
-			return nil
+		if size := int64(blob.Size); size > store.MaxContent {
+			return refuse(format.ErrTooLarge, map[string]any{"limit": "content_bytes", "max": store.MaxContent, "value": size, "path": in.Path},
+				"%s: a file that is not in LFS has at most %d bytes: track the path with Git LFS in .gitattributes", in.Path, store.MaxContent)
 		}
 	}
 	replaces := in.Text != nil || in.ContentID != "" || in.From != nil
@@ -972,6 +1053,77 @@ func (k *call) compare(ctx context.Context, c *change) error {
 		c.refuse("base_needed")
 	}
 	return nil
+}
+
+// pointers is the pointer rule (large-files.md): a new pointer needs its object
+// here, or a .lfsconfig that names another server.
+func (k *call) pointers(ctx context.Context) error {
+	var wanted []store.NewPointer
+	var of []*change
+	for _, c := range k.changes {
+		// The object of a pointer that this call made comes with the call.
+		if !c.written() || !c.regular() || c.object != nil {
+			continue
+		}
+		p, seen := k.pointer[c.id]
+		if !seen {
+			b, err := k.current(ctx, c, maxPointer)
+			if err != nil {
+				return err
+			}
+			if parsed, is := format.ParsePointer(b); is {
+				p = &parsed
+			}
+			k.pointer[c.id] = p
+		}
+		if p != nil {
+			wanted, of = append(wanted, store.NewPointer{Path: c.path, Content: c.id, Pointer: *p}), append(of, c)
+		}
+	}
+	if len(wanted) == 0 {
+		return nil
+	}
+	missing, err := k.m.store.MissingPointers(ctx, k.repo.Access.ID, format.RowID{}, wanted)
+	if err != nil || len(missing) == 0 {
+		return err
+	}
+	if elsewhere, err := k.lfsElsewhere(ctx); err != nil || elsewhere {
+		return err
+	}
+	for i, c := range of {
+		if slices.ContainsFunc(missing, func(m store.NewPointer) bool { return bytes.Equal(m.Path, wanted[i].Path) }) {
+			c.refuse("lfs_object_missing")
+		}
+	}
+	return nil
+}
+
+const lfsConfigName = ".lfsconfig"
+
+// lfsElsewhere reads .lfsconfig of the new tree.
+func (k *call) lfsElsewhere(ctx context.Context) (bool, error) {
+	var b []byte
+	if c := k.byPath[lfsConfigName]; c != nil && c.ok() {
+		if !c.regular() {
+			return false, nil
+		}
+		var err error
+		if b, err = k.current(ctx, c, maxAttributes); err != nil {
+			return false, err
+		}
+	} else {
+		e, err := k.at(ctx, k.parent, []byte(lfsConfigName))
+		if err != nil || e == nil || e.Mode > format.ModeExecutable {
+			return false, err
+		}
+		if b, err = k.bytesOf(ctx, e.ID, maxAttributes); err != nil {
+			return false, err
+		}
+	}
+	if b == nil {
+		return false, nil
+	}
+	return gitcopy.LFSElsewhere(ctx, b)
 }
 
 // walk visits what is in a directory of the parent, one level or all.
@@ -1217,7 +1369,7 @@ var reasons = map[string]string{
 	"base_not_utf8":         "the file is not UTF-8, so a whole text would damage it; upload it and send content_id",
 	"not_uploaded":          "this account has not uploaded these bytes here in the last 24 hours",
 	"no_source":             "from names no file, link or submodule",
-	"lfs_path":              ".gitattributes makes this a large file, which this server cannot store yet",
+	"lfs_edits":             "this is a large file and the parent has only its pointer: read it with lfs: true and send the whole file",
 	"lfs_object_missing":    "this is a Git LFS pointer, and the repository does not have its object",
 	"attributes_slow":       "a pattern in .gitattributes takes too long for this path",
 	"git_check":             "git refuses this file",

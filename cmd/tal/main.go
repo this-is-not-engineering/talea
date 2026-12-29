@@ -41,7 +41,7 @@ With TAL_SERVER and TAL_TOKEN:
   log <repo> [<rev>] [--path <p>] [--base <rev>] [--first-parent] [-n <n>] [--json]
   diff <repo> <rev> [--base <rev>] [--merge-base] [--glob <glob>] [--stat] [--json]
   land <repo> <changeset> [--to <branch>] [--how rebase|merge|squash|exact] [-m <text>]
-      [--dry-run] [--json]
+      [--dry-run] [--json] [--source-repo <fork>]
   import <url|directory|bundle> <repo> [--json]
   import --follow <url> <repo> [--json]
   import --stop <repo>
@@ -50,6 +50,7 @@ With TAL_SERVER and TAL_TOKEN:
   ssh-key revoke <key id>
   check list <repo> <rev> [--ref <branch>] [--wait] [--json]
   check set <repo> <changeset> <name> <requested|pass|fail> [--output <file|->] [--source-repo <fork>]
+  repo fork <repo> <owner/name>
   repo rename <repo> <owner/name>
   repo set <repo> [--default-branch <branch>] [--archive|--unarchive] [--unfork]
   repo delete <repo>
@@ -165,6 +166,8 @@ func run(ctx context.Context, args []string) error {
 		return checkList(ctx, rest)
 	case "check set":
 		return checkSet(ctx, rest)
+	case "repo fork":
+		return repoFork(ctx, rest)
 	case "repo rename":
 		return repoRename(ctx, rest)
 	case "repo set":

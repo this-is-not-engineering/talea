@@ -170,6 +170,9 @@ func (c *Copies) takeObjects(ctx context.Context, run *pushRun, name string, kep
 	if err := c.checkAuthors(ctx, run, stage, brought, fresh); err != nil {
 		return err
 	}
+	if err := c.pushPointers(ctx, repo, stage, fresh); err != nil {
+		return err
+	}
 	ids, report, err := Convert(ctx, c.Store, repo, stage, sent, tips, ConvertOptions{Workers: 1, Batch: pushBatch})
 	if err != nil {
 		return err

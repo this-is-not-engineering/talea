@@ -20,6 +20,14 @@ func send(ctx context.Context, op string, in, out any) error {
 	return err
 }
 
+func repoFork(ctx context.Context, args []string) error {
+	f := newCommand("repo fork")
+	if err := f.parse(args, 2, 2); err != nil {
+		return err
+	}
+	return repoShown(ctx, "repo_fork", store.RepoForkInput{Repo: f.arg(0), To: f.arg(1)})
+}
+
 func repoRename(ctx context.Context, args []string) error {
 	f := newCommand("repo rename")
 	if err := f.parse(args, 2, 2); err != nil {

@@ -4,6 +4,7 @@ package gitcopy
 // to get or put each object, and moves the bytes. The door is that of git.
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/base64"
@@ -13,6 +14,8 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"os"
+	"os/exec"
 	"slices"
 	"strconv"
 	"strings"
@@ -450,4 +453,140 @@ func (c *Copies) sshAuthenticate(ctx context.Context, s *sshRun) int {
 		"expires_in": int(time.Until(token.Expires).Round(time.Minute).Seconds()),
 	})
 	return 0
+}
+
+// LFSElsewhere tells whether this .lfsconfig file names another LFS server
+// (large-files.md, "The pointer rule"). git reads it, as git-lfs does.
+func LFSElsewhere(ctx context.Context, config []byte) (bool, error) {
+	f, err := os.CreateTemp("", "tal-lfsconfig-*")
+	if err != nil {
+		return false, unavailable(err)
+	}
+	defer os.Remove(f.Name())
+	_, err = f.Write(config)
+	if err = errors.Join(err, f.Close()); err != nil {
+		return false, unavailable(err)
+	}
+	var out bytes.Buffer
+	err = Run(ctx, Command{Plain: true, Args: []string{"config", "--file", f.Name(), "--get", "lfs.url"},
+		Stdout: &out, MaxOutput: 1 << 20, Timeout: 10 * time.Second})
+	var exit *exec.ExitError // no key, or no configuration that git can read
+	if errors.As(err, &exit) && ctx.Err() == nil {
+		return false, nil
+	}
+	return err == nil && len(bytes.TrimSpace(out.Bytes())) > 0, err
+}
+
+// pushPointers is the pointer rule for a push: each pointer file that a new
+// commit adds or changes needs its object here, or a .lfsconfig in the tree of
+// that commit that names another server.
+func (c *Copies) pushPointers(ctx context.Context, repo format.RowID, stage string, fresh []format.GitID) error {
+	if len(fresh) == 0 {
+		return nil
+	}
+	git := func(out *bytes.Buffer, in string, args ...string) error {
+		return Run(ctx, Command{GitDir: stage, Args: args, Env: []string{"GIT_NO_REPLACE_OBJECTS=1"},
+			Stdin: strings.NewReader(in), Stdout: out})
+	}
+	var ask strings.Builder
+	for _, id := range fresh {
+		ask.WriteString(id.String() + "\n")
+	}
+	var diff bytes.Buffer
+	// -m: a merge shows what differs from each parent.
+	if err := git(&diff, ask.String(), "diff-tree", "--stdin", "-r", "-m", "--root", "-z", "--no-renames", "--diff-filter=AMT"); err != nil {
+		return err
+	}
+	type file struct{ commit, blob, path string }
+	var files []file
+	var commit string
+	seen := map[[2]string]bool{}
+	for tokens := strings.Split(diff.String(), "\x00"); len(tokens) > 0; tokens = tokens[1:] {
+		meta := strings.Fields(tokens[0])
+		switch {
+		case len(meta) == 0:
+		case !strings.HasPrefix(meta[0], ":"):
+			commit = meta[0]
+		case len(meta) == 5 && len(tokens) > 1:
+			tokens = tokens[1:]
+			if f := (file{commit, meta[3], tokens[0]}); strings.HasPrefix(meta[1], "100") && !seen[[2]string{f.blob, f.path}] {
+				seen[[2]string{f.blob, f.path}] = true
+				files = append(files, f)
+			}
+		}
+	}
+	if len(files) == 0 {
+		return nil
+	}
+	ask.Reset()
+	for _, f := range files {
+		ask.WriteString(f.blob + "\n")
+	}
+	var sizes bytes.Buffer
+	if err := git(&sizes, ask.String(), "cat-file", "--batch-check"); err != nil {
+		return err
+	}
+	read, err := openObjects(ctx, stage)
+	if err != nil {
+		return err
+	}
+	defer read.close()
+	var wanted []store.NewPointer
+	var in []string // the commit of each
+	for i, line := range strings.Split(strings.TrimSuffix(sizes.String(), "\n"), "\n") {
+		answer := strings.Fields(line)
+		if len(answer) != 3 || i >= len(files) {
+			continue
+		}
+		if size, err := strconv.Atoi(answer[2]); err != nil || size >= 1024 {
+			continue
+		}
+		var blob format.GitID
+		if err := blob.UnmarshalText([]byte(files[i].blob)); err != nil {
+			return err
+		}
+		_, data, err := read.read(blob, "blob", 1024)
+		if err != nil {
+			return err
+		}
+		if p, is := format.ParsePointer(data); is {
+			content, _ := format.HashContent(data)
+			wanted = append(wanted, store.NewPointer{Path: []byte(files[i].path), Content: content, Pointer: p})
+			in = append(in, files[i].commit)
+		}
+	}
+	if len(wanted) == 0 {
+		return nil
+	}
+	missing, err := c.Store.MissingPointers(ctx, repo, format.RowID{}, wanted)
+	if err != nil {
+		return err
+	}
+	elsewhere := map[string]bool{} // by commit
+	for _, m := range missing {
+		for i, w := range wanted {
+			if w.Content != m.Content || !bytes.Equal(w.Path, m.Path) {
+				continue
+			}
+			other, known := elsewhere[in[i]]
+			if !known {
+				var config bytes.Buffer
+				// A tree without the file is the common case.
+				if err := git(&config, "", "show", in[i]+":"+".lfsconfig"); err == nil && config.Len() <= 1<<20 {
+					if other, err = LFSElsewhere(ctx, config.Bytes()); err != nil {
+						return err
+					}
+				} else if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				elsewhere[in[i]] = other
+			}
+			if !other {
+				no := refused("%s is a Git LFS pointer, but this repository does not have the object.", w.Path)
+				no.More = []string{"Run: git lfs push --all <remote>"}
+				return no
+			}
+		}
+	}
+	return nil
 }

@@ -1137,3 +1137,63 @@ func TestLandFromFork(t *testing.T) {
 		e.refusedLand(e.ana, bad, access.ErrNotFound)
 	})
 }
+
+// A fork lands in its source, and a source in its fork: with the ids kept where
+// they can be, else rebased. What the caller cannot read is not found.
+func TestLandFork(t *testing.T) {
+	each(t, func(t *testing.T, e *env) {
+		e.copies()
+		base := e.put(root, files{"a": "1\n"})
+		e.land(landIn(base))
+		_, err := e.s.RepoFork(ctx, e.ana, format.RowID{}, store.RepoForkInput{Repo: "ana/shop", To: "ana/fork"})
+		e.must(err)
+		forked := func(parent format.ID, f files) format.ID {
+			call := in(parent, text("fork-"+fmt.Sprint(len(f)), "x\n"))
+			call.Repo = "ana/fork"
+			return e.create(call).ChangesetID
+		}
+
+		// A draft of the fork, on the tip: it lands with its own id.
+		own := forked(base, files{"a": ""})
+		call := landIn(own)
+		e.refusedLand(e.ana, call, access.ErrNotFound)
+		call.SourceRepo = "ana/fork"
+		dry := call
+		dry.DryRun = true
+		if out, err := e.tryLand(e.ana, dry); err != nil || out.New != own {
+			t.Fatalf("dry run: %+v %v", out, err)
+		}
+		if out := e.land(call); out.New != own || *out.Old != base || !slices.Equal(out.Mapping, pairs(own, own)) {
+			t.Fatalf("land from the fork: %+v", out)
+		}
+		e.shownAll()
+		if out := e.land(call); !out.Already || out.New != own {
+			t.Errorf("again: %+v", out)
+		}
+
+		// Behind the tip: rebased, and the parent is one of the fork only.
+		below := forked(base, files{"a": "", "b": ""})
+		above := forked(below, files{"a": "", "b": "", "c": ""})
+		call.Source = above.String()
+		out := e.land(call)
+		if out.New == above || len(out.Mapping) != 2 || out.Mapping[0].From != below || out.Mapping[1].From != above {
+			t.Fatalf("rebase from the fork: %+v", out)
+		}
+
+		// bob reads ana/shop and may land there, but not read the fork.
+		bob := e.account("person", "bob", nil)
+		e.tx(func(tx *sql.Tx) error {
+			_, err := access.GrantSet(ctx, e.d, tx, e.ana, access.GrantSetInput{Principal: "bob", In: "ana/shop", Right: "land", Pattern: "refs/heads/*"})
+			return err
+		})
+		e.grant("bob", "write")
+		hidden := forked(base, files{"a": "", "d": "", "e": "", "f": ""})
+		call.Source = hidden.String()
+		e.refusedLand(bob, call, access.ErrNotFound)
+		call.SourceRepo = ""
+		e.refusedLand(bob, call, access.ErrNotFound)
+		e.newRepo("ana/other")
+		call.SourceRepo = "ana/other"
+		e.refusedLand(e.ana, call, format.ErrInvalid)
+	})
+}
