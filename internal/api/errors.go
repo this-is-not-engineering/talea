@@ -135,8 +135,15 @@ func (a *api) toError(st *request, err error) *apiError {
 		return coded("rate_limited", fmt.Sprintf("the limit %s is %d", count.Limit, count.Max),
 			map[string]any{"limit": count.Limit, "max": count.Max})
 	case errors.As(err, &removed):
-		return coded("denied", "this content or name was removed from the server",
-			map[string]any{"reason": "removed", "removal_id": removed.Removal})
+		details := map[string]any{"reason": "removed", "removal_id": removed.Removal}
+		var paths []string
+		for _, p := range removed.Paths {
+			paths = append(paths, string(p))
+		}
+		if len(paths) > 0 {
+			details["paths"] = paths[:min(len(paths), 100)]
+		}
+		return coded("denied", "this content or name was removed from the server", details)
 	case errors.As(err, &short):
 		details := map[string]any{"reason": "not_full_id"}
 		if short.Full != (format.ID{}) {

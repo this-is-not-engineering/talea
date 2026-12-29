@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"slices"
@@ -24,8 +25,9 @@ var ErrBlocked = fmt.Errorf("%w: blocked by a removal", db.ErrUnavailable)
 // RemovedError is "denied" with the reason "removed": the call brings what a
 // removal took out of this server.
 type RemovedError struct {
-	Removal format.RowID
-	Paths   [][]byte
+	Removal  format.RowID
+	Old, New format.GitID // a commit or tag that was replaced, and its present id
+	Paths    [][]byte
 }
 
 func (e *RemovedError) Error() string {
@@ -108,6 +110,69 @@ func refuseRemoved(ctx context.Context, q querier, pool, repo format.RowID, chan
 	}
 	if refused != nil {
 		return refused
+	}
+	return nil
+}
+
+// keptPrints gives what no new data of a repository may hold.
+func keptPrints(ctx context.Context, q querier, pool, repo format.RowID) (needles, []format.RowID, error) {
+	var out needles
+	var from []format.RowID
+	err := each(ctx, q, func(rows *sql.Rows) error {
+		var removal, key, roll, sum []byte
+		p := &Print{}
+		err := rows.Scan(&removal, &key, &p.Len, &roll, &sum)
+		if err == nil {
+			p.Key, p.Roll, p.Mac = [32]byte(key), binary.BigEndian.Uint64(roll), [32]byte(sum)
+			out, from = append(out, needle{print: p}), append(from, format.RowID(removal))
+		}
+		return err
+	}, `SELECT removal_id, key, length, roll, mac FROM removal_prints WHERE pool_id=$1 AND (repo_id IS NULL OR repo_id=$2)`,
+		pool[:], repo[:])
+	return out, from, err
+}
+
+// refuseText is check 3 of removal.md for bytes that are at hand: a message, an
+// author line or the names of paths.
+func refuseText(ctx context.Context, q querier, pool, repo format.RowID, tail []byte, changes []format.Change) error {
+	ns, from, err := keptPrints(ctx, q, pool, repo)
+	if err != nil || len(ns) == 0 {
+		return err
+	}
+	var refused *RemovedError
+	for i := range ns {
+		if ns[i].find(tail) >= 0 {
+			refused = &RemovedError{Removal: from[i]}
+		}
+		for _, c := range changes {
+			if c.Mode != format.ModeDeleted && ns[i].find(c.Path) >= 0 {
+				if refused == nil {
+					refused = &RemovedError{Removal: from[i]}
+				}
+				refused.Paths = append(refused.Paths, slices.Clone(c.Path))
+			}
+		}
+	}
+	if refused != nil {
+		return refused
+	}
+	return nil
+}
+
+// refuseBytes is check 3 for a content that is being stored.
+func (s *Store) refuseBytes(ctx context.Context, repo format.RowID, c *Content) error {
+	ns, from, err := keptPrints(ctx, s.db.Read, c.pool, repo)
+	if err != nil || len(ns) == 0 {
+		return err
+	}
+	for i := range ns {
+		found, err := s.searchFile(c, ns[i:i+1])
+		if err != nil {
+			return err
+		}
+		if found {
+			return &RemovedError{Removal: from[i]}
+		}
 	}
 	return nil
 }

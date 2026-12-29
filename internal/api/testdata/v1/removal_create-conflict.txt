@@ -1,0 +1,20 @@
+POST /v1/removal_create
+{
+  "repo": "ana/leaked",
+  "literals": [
+    {
+      "find": "not-a-real-text"
+    }
+  ],
+  "reason": "ticket 1"
+}
+
+409
+Content-Type: application/json
+{
+  "error": {
+    "code": "conflict",
+    "message": "the block <row1> is open for this repository: use from",
+    "retry": false
+  }
+}

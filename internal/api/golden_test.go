@@ -17,6 +17,8 @@ import (
 	"testing"
 
 	"github.com/this-is-not-engineering/talea/internal/access"
+	"github.com/this-is-not-engineering/talea/internal/format"
+	"github.com/this-is-not-engineering/talea/internal/read"
 	"github.com/this-is-not-engineering/talea/internal/store"
 )
 
@@ -368,6 +370,28 @@ func TestGolden(t *testing.T) {
 		v1("follow_run", e.ana, "follow_run", `{"repo":"ana/followed"}`)
 		v1("follow_stop", e.ana, "follow_stop", `{"repo":"ana/followed"}`)
 		v1("follow_get-not_found", e.ana, "follow_get", `{"repo":"ana/followed"}`)
+
+		v1("repo_create-removal", e.ana, "repo_create", `{"repo":"ana/leaked"}`)
+		leak := e.commit(e.ana, "ana/leaked", "", "keys", map[string]string{"key.txt": "key = not-a-real-text\n"})
+		e.branch("ana/leaked", "refs/heads/main", leak)
+		var old read.Changeset
+		e.get(e.ana, "changeset_get", obj{"repo": "ana/leaked", "rev": "main"}, &old)
+		vars["old"] = old.GitID.String()
+		const literals = `{"repo":"ana/leaked","literals":[{"find":"not-a-real-text"}],"reason":"ticket 1"}`
+		out = v1("removal_create", e.ana, "removal_create", literals)
+		vars["removal"] = text(out, "removal_id")
+		v1("removal_create-conflict", e.ana, "removal_create", literals)
+		v1("file_read-blocked", e.ana, "file_read", `{"repo":"ana/leaked","files":[{"path":"key.txt"}]}`)
+		var id format.RowID
+		e.must(id.UnmarshalText([]byte(vars["removal"])))
+		_, _, err := e.a.Store.RemovalScan(ctx, id)
+		e.must(err)
+		out = v1("removal_get", e.ana, "removal_get", `{"removal_id":"$removal"}`)
+		vars["plan"] = text(out, "plan_id")
+		v1("removal_list", e.ana, "removal_list", `{"repo":"ana/leaked"}`)
+		v1("removal_start", e.ana, "removal_start", `{"removal_id":"$removal","plan_id":"$plan"}`)
+		v1("removal_cancel", e.ana, "removal_cancel", `{"removal_id":"$removal"}`)
+		v1("git_id_lookup", e.ana, "git_id_lookup", `{"repo":"ana/leaked","ids":["$old"]}`)
 
 		// The bytes of every file go away: nothing about the disk reaches the caller.
 		e.must(filepath.WalkDir(e.dir, func(path string, d fs.DirEntry, err error) error {

@@ -308,3 +308,11 @@ func sortedByID(nodes []*format.Node) []*format.Node {
 		return cmp.Compare(string(x[:]), string(y[:]))
 	})
 }
+
+// dropTrees empties the cache: a removal deleted rows that it may hold.
+func (s *Store) dropTrees() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	clear(s.trees)
+	s.treeBytes = 0
+}

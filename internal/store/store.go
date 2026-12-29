@@ -32,6 +32,7 @@ type Store struct {
 	mu        sync.Mutex // guards the two below
 	trees     map[treeKey]*format.Node
 	treeBytes int
+	sending   map[*serving]bool // guarded by mu
 
 	events hub // the calls that wait for events
 }

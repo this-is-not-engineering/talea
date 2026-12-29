@@ -43,15 +43,22 @@ type Known struct {
 }
 
 func retired(ctx context.Context, q querier, pool format.RowID, git format.GitID) error {
-	var removal []byte
-	err := q.QueryRowContext(ctx, `SELECT removal_id FROM retired_git_ids WHERE pool_id=$1 AND git_id=$2`, pool[:], git[:]).Scan(&removal)
+	var removal, now []byte
+	err := q.QueryRowContext(ctx, `SELECT r.removal_id, COALESCE(c.git_id, t.git_id) FROM retired_git_ids r
+		LEFT JOIN changesets c ON c.pool_id=r.pool_id AND c.changeset_id=r.native_id
+		LEFT JOIN tags t ON t.pool_id=r.pool_id AND t.tag_id=r.native_id
+		WHERE r.pool_id=$1 AND r.git_id=$2`, pool[:], git[:]).Scan(&removal, &now)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	return &RemovedError{Removal: format.RowID(removal)}
+	out := &RemovedError{Removal: format.RowID(removal), Old: git}
+	if now != nil {
+		out.New = format.GitID(now)
+	}
+	return out
 }
 
 // byGit runs a query for one row of the pool by git id. found is false for none.
@@ -559,6 +566,9 @@ func (b *Bulk) tag(ctx context.Context, tx *sql.Tx, key []byte, t Tag, ids map[f
 	}
 	if !found {
 		return 0, missing(t.Target)
+	}
+	if err := refuseText(ctx, tx, b.pool, b.repo, t.Tail, nil); err != nil {
+		return 0, err
 	}
 	proof, err := (&format.Tag{Kind: t.Kind, Target: format.ID(target), Tail: t.Tail}).Seal(key)
 	if err != nil {
