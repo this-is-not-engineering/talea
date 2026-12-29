@@ -123,6 +123,7 @@ func TestEventsDeletionsFirst(t *testing.T) {
 		if len(tips) != 1 || tips["refs/heads/feat/x"] != *hidden[1].New {
 			t.Errorf("tips: %v", tips)
 		}
+		noFaults(t, s)
 	})
 }
 
@@ -203,6 +204,7 @@ func TestEventsWait(t *testing.T) {
 		if got := get(stopped); got.err != nil || len(got.out.Events) != 0 || got.out.Repos[0].After != last {
 			t.Errorf("a server that stops: %+v", got)
 		}
+		noFaults(t, s)
 	})
 }
 

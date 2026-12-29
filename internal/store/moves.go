@@ -239,7 +239,7 @@ func (s *Store) CheckMove(ctx context.Context, m MoveCall, planned []access.Step
 	}
 	return s.view(ctx, func(tx *sql.Tx) error {
 		x := s.mover(ctx, tx, &m, pool)
-		if err := x.open(); err != nil {
+		if err := x.open(false); err != nil {
 			return err
 		}
 		if err := x.checkCall(); err != nil {
@@ -260,20 +260,14 @@ func (s *Store) mover(ctx context.Context, tx *sql.Tx, m *MoveCall, pool format.
 
 // open is step 1: it locks the pool, then the repository and its home
 // (servers.md, "Writing as the home"). On SQLite the transaction is the lock.
-func (x *mover) open() error {
+// write is false for CheckMove, which takes none.
+func (x *mover) open(write bool) error {
 	lock := `SELECT r.pool_id, h.epoch FROM repos r JOIN homes h ON h.repo_id=r.repo_id WHERE r.repo_id=$1`
-	// A transaction that only reads takes no lock: CheckMove.
-	if x.s.db.Postgres() {
-		var readOnly string
-		if err := x.tx.QueryRowContext(x.ctx, `SHOW transaction_read_only`).Scan(&readOnly); err != nil {
+	if write && x.s.db.Postgres() {
+		if _, err := x.tx.ExecContext(x.ctx, `SELECT 1 FROM pools WHERE pool_id=$1 FOR NO KEY UPDATE`, x.pool[:]); err != nil {
 			return err
 		}
-		if readOnly == "off" {
-			if _, err := x.tx.ExecContext(x.ctx, `SELECT 1 FROM pools WHERE pool_id=$1 FOR NO KEY UPDATE`, x.pool[:]); err != nil {
-				return err
-			}
-			lock += ` FOR NO KEY UPDATE`
-		}
+		lock += ` FOR NO KEY UPDATE`
 	}
 	var pool []byte
 	err := x.tx.QueryRowContext(x.ctx, lock, x.m.Repo[:]).Scan(&pool, &x.epoch)
@@ -313,7 +307,7 @@ func (x *mover) checkCall() error {
 }
 
 func (x *mover) run() error {
-	if err := x.open(); err != nil {
+	if err := x.open(true); err != nil {
 		return err
 	}
 	hadBranch := true
@@ -355,6 +349,17 @@ func (x *mover) run() error {
 			continue
 		}
 		if err := x.apply(mv, cur, next, &x.out[i]); err != nil { // steps 6 to 11
+			return err
+		}
+	}
+	if x.m.DefaultBranch != "" { // only a follow brings one, also without a move
+		if x.m.Via != "follow" {
+			return fmt.Errorf("%w: only a follow sets the default branch with its moves", format.ErrInvalid)
+		}
+		if err := x.checkCall(); err != nil {
+			return err
+		}
+		if err := access.Require(x.ctx, x.tx, x.m.Caller, access.Ask{Right: "import"}, &x.repo.Access, x.repo.Name); err != nil {
 			return err
 		}
 	}

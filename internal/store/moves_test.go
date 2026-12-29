@@ -635,3 +635,98 @@ func TestDefaultBranchFollows(t *testing.T) {
 		noFaults(t, s)
 	})
 }
+
+// A follow, and the first import, only need the right import: the other side has
+// decided.
+func TestMoveRefsFollowAndImport(t *testing.T) {
+	eachStore(t, func(t *testing.T, s *Store) {
+		owner(t, s)
+		repo, pool := newRepo(t, s, "r")
+		a := commit(t, s, repo, "a", map[string]string{"f": "1"})
+		b := commit(t, s, repo, "b", map[string]string{"ci/x": "2"})
+		tag := format.ID{9}
+		exec(t, s, `INSERT INTO tags (pool_id, tag_id, git_id, changeset_id, tail, created_at) VALUES ($1,$2,$3,$4,$5,0)`,
+			pool[:], tag[:], tag[:20], a[:], []byte("tag v1\n"))
+		zero := format.ID{}
+		protect(t, s, repo, main_, "test")
+		protect(t, s, repo, "refs/tags/*", "")
+		importer := person(t, s, 3, "bob", repo, "import")
+		as := func(via string, moves ...Move) MoveCall {
+			m := callOf(repo, moves...)
+			m.Via, m.Caller, m.JustStored = via, importer, []format.ID{a, b, tag}
+			return m
+		}
+
+		// Nobody has moved a ref: an import writes what it has, past every rule.
+		moveAll(t, s, as("import", to(main_, zero, a), to("refs/tags/v1", zero, tag)))
+		moveAll(t, s, as("import", forced(to(main_, a, b)), forced(to("refs/tags/v1", tag, b))))
+		refused(t, s, as("import", to("refs/heads/t", zero, tag)), format.ErrInvalid)
+		bad := as("import", to(main_, b, a))
+		bad.DefaultBranch = "refs/heads/dev"
+		refused(t, s, bad, format.ErrInvalid)
+		moveAll(t, s, callOf(repo, to("refs/heads/other", zero, a)))
+		// Now somebody has: an import is a mover like any other.
+		refused(t, s, as("import", forced(to(main_, b, a))), access.ErrDenied)
+
+		exec(t, s, `UPDATE repos SET mode='following' WHERE repo_id=$1`, repo[:])
+		follow := as("follow", to("refs/heads/dev", zero, a), forced(to(main_, b, a)))
+		follow.DefaultBranch = "refs/heads/dev"
+		moveAll(t, s, follow)
+		if got := one[string](t, s, `SELECT default_branch FROM repos WHERE repo_id=$1`, repo[:]); got != "refs/heads/dev" {
+			t.Errorf("default branch %s", got)
+		}
+		if n := one[int](t, s, `SELECT count(*) FROM ref_rules WHERE pattern='refs/heads/dev'`); n != 1 {
+			t.Errorf("%d rules of the new default branch", n)
+		}
+		// The default branch alone, and not by one without the right.
+		alone := as("follow")
+		alone.DefaultBranch = main_
+		stranger := alone
+		stranger.Caller = person(t, s, 4, "cy", repo, "read")
+		if _, err := s.MoveRefs(ctx, stranger); !errors.Is(err, access.ErrDenied) {
+			t.Errorf("without import: %v", err)
+		}
+		moveAll(t, s, alone)
+		exec(t, s, `UPDATE repos SET mode='normal' WHERE repo_id=$1`, repo[:])
+		if _, err := s.MoveRefs(ctx, alone); !errors.Is(err, access.ErrDenied) {
+			t.Errorf("a repository that does not follow: %v", err)
+		}
+		noFaults(t, s)
+	})
+}
+
+// The dry run of land: the same answers, and nothing written.
+func TestCheckMove(t *testing.T) {
+	eachStore(t, func(t *testing.T, s *Store) {
+		owner(t, s)
+		repo, _ := newRepo(t, s, "r")
+		bob := person(t, s, 3, "bob", repo, "land")
+		a := commit(t, s, repo, "a", map[string]string{"f": "1"})
+		b := commit(t, s, repo, "b", map[string]string{"f": "2"}, a)
+		moveAll(t, s, callOf(repo, to(main_, format.ID{}, a)))
+		protect(t, s, repo, main_, "")
+		exec(t, s, `INSERT INTO path_rules (repo_id, pattern, path, principal_id, created_by, created_at) VALUES ($1,$2,$3,$4,$5,0)`,
+			repo[:], main_, []byte("ci"), ana.Principal[:], ana.Principal[:])
+		before := numbers(t, s, repo)
+		call := callOf(repo, to(main_, a, b))
+		call.Caller, call.Via = bob, "land"
+		must(t, s.CheckMove(ctx, call, nil))
+		// What land would still write on top of the new value counts.
+		err := s.CheckMove(ctx, call, []access.Step{{Paths: [][]byte{[]byte("ci/x")}}})
+		if !errors.Is(err, access.ErrDenied) {
+			t.Errorf("a planned path: %v", err)
+		}
+		call.Moves[0] = to(main_, b, a)
+		if err := s.CheckMove(ctx, call, nil); !errors.Is(err, access.ErrConflict) {
+			t.Errorf("a stale value: %v", err)
+		}
+		call.Epoch = 7
+		if err := s.CheckMove(ctx, call, nil); !errors.Is(err, db.ErrUnavailable) {
+			t.Errorf("another home: %v", err)
+		}
+		if numbers(t, s, repo) != before {
+			t.Error("a dry run wrote")
+		}
+		noFaults(t, s)
+	})
+}

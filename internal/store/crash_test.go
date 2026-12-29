@@ -66,6 +66,8 @@ func crashStep(s *Store, point, dsn, extra string) error {
 			Tail:    []byte("author a <a@tal.invalid> 1 +0000\ncommitter a <a@tal.invalid> 1 +0000\n\ncrash\n")}
 		_, err = s.StoreChangeset(ctx, in)
 		return err
+	case "move.in_tx", "move.committed", "move.shown":
+		return moveStep(s, extra)
 	case "job.done", "collect.committed", "unlink.half":
 		kind := map[string]string{"job.done": "expire", "collect.committed": "collect", "unlink.half": "unlink"}[point]
 		j, err := s.TakeJob(ctx, kind)
