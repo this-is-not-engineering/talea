@@ -352,7 +352,7 @@ func TestContents(t *testing.T) {
 				t.Errorf("%s: %v, want %v", what, err, c.want)
 			}
 		}
-		if _, err := s.Upload(ctx, repo, ana.Principal, strings.NewReader(""), MaxContent+1); !errors.Is(err, format.ErrTooLarge) {
+		if _, err := s.Upload(ctx, repo, ana.Principal, strings.NewReader(""), MaxObject+1); !errors.Is(err, format.ErrTooLarge) {
 			t.Errorf("upload over the limit: %v", err)
 		}
 		if _, err := s.Upload(ctx, format.RowID{9}, ana.Principal, strings.NewReader(""), 0); !errors.Is(err, access.ErrNotFound) {

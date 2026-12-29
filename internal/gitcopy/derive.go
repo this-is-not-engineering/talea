@@ -26,7 +26,7 @@ func (c *Copies) info(ctx context.Context, repo format.RowID) (out *store.Repo, 
 			return err
 		}
 		defer tx.Rollback()
-		out, err = store.FindRepo(ctx, tx, repo.String())
+		out, err = store.FindCopied(ctx, tx, repo)
 		return err
 	})
 	return out, err

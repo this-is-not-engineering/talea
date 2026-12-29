@@ -39,6 +39,8 @@ type NewChangeset struct {
 	// has: the caller has checked that it may use it, by an upload of its own or
 	// a file of a readable revision.
 	Contents []*Content
+	// Objects are the LFS objects that the pointers of this call name.
+	Objects []Object
 	// Check, if set, runs in the transaction of the write, before anything is
 	// written, and again on each repeat. The caller reads there what must still
 	// hold: its right, the mode of the repository. An error stores nothing.
@@ -418,6 +420,15 @@ func (s *Store) write(ctx context.Context, tx *sql.Tx, in NewChangeset, p *plan,
 		if !used {
 			out.unused = append(out.unused, s.contentPath(c))
 		}
+	}
+
+	objects := slices.SortedFunc(slices.Values(in.Objects), func(a, b Object) int { return bytes.Compare(a.ID[:], b.ID[:]) })
+	for _, o := range objects {
+		unused, err := s.giveObject(ctx, tx, in.Repo, p.pool, in.Caller, o)
+		if err != nil {
+			return err
+		}
+		out.unused = append(out.unused, unused...)
 	}
 
 	if !stored {

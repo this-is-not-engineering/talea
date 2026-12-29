@@ -49,6 +49,11 @@ With TAL_SERVER and TAL_TOKEN:
   ssh-key revoke <key id>
   check list <repo> <rev> [--ref <branch>] [--wait] [--json]
   check set <repo> <changeset> <name> <requested|pass|fail> [--output <file|->] [--source-repo <fork>]
+  repo rename <repo> <owner/name>
+  repo set <repo> [--default-branch <branch>] [--archive|--unarchive] [--unfork]
+  repo delete <repo>
+  repo restore <repo>
+  member set <group> <account> [--remove]
   mcp
 `
 
@@ -125,7 +130,7 @@ func run(ctx context.Context, args []string) error {
 		return errUsage
 	}
 	name, rest := args[0], args[1:]
-	if (name == "admin" || name == "db" || name == "changeset" || name == "ssh-key" || name == "check") && len(rest) > 0 {
+	if (name == "admin" || name == "db" || name == "changeset" || name == "ssh-key" || name == "check" || name == "repo" || name == "member") && len(rest) > 0 {
 		name, rest = name+" "+rest[0], rest[1:]
 	}
 	switch name {
@@ -159,6 +164,16 @@ func run(ctx context.Context, args []string) error {
 		return checkList(ctx, rest)
 	case "check set":
 		return checkSet(ctx, rest)
+	case "repo rename":
+		return repoRename(ctx, rest)
+	case "repo set":
+		return repoSet(ctx, rest)
+	case "repo delete":
+		return repoDelete(ctx, rest)
+	case "repo restore":
+		return repoRestore(ctx, rest)
+	case "member set":
+		return memberSet(ctx, rest)
 	case "mcp":
 		return mcpProxy(ctx, rest, os.Stdin, os.Stdout)
 	case "help", "-h", "--help":

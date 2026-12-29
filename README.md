@@ -1,8 +1,10 @@
 # Talea
 
-An open source-control server, written in Go, for teams where people and AI agents work in the same repositories. It is meant as a base that forge products can be built on, as GitHub and GitLab were built on git.
+An open source-control server, written in Go, for teams where people and AI agents work in the same repositories.
 
 **Status: under construction. A server of one machine runs and does what steps 1 to 3 of the plan build: an agent can create, read and land changesets, a stock `git` can clone, fetch and push over HTTPS and SSH, and `tal import` brings in a git repository. A branch can require checks.** [Try it](#try-it).
+
+**Do not put it on the internet or give it your only copy of anything yet.** Known faults are still open; they are listed in the [build notes](docs/research/build-notes.md). No release has been made.
 
 ## What it will be
 
@@ -112,7 +114,17 @@ The [proposal](docs/proposal.md#plan) says what each step must show before the n
 
 ## The name
 
-*Talea* is Latin for a cutting used to grow a new plant, which is also what a scion is. The design grows from Scion, the system that Anthropic described in October 2026.
+*Talea* is Latin for a cutting used to grow a new plant, which is also what a scion is.
+
+## Credits
+
+Talea is built on ideas from three systems:
+
+- **[Scion](https://www.anthropic.com/research/redesigning-source-control)** (Anthropic): the design starts from it. History is changesets on a server, and agents work through an API.
+- **[Mononoke](https://github.com/facebook/sapling/tree/main/eden/mononoke)** (Meta): the data model that Scion follows, and the open example of one store that also serves git clients.
+- **[Pando](https://openai.com/index/scaling-git-at-openai/)** (OpenAI): it shows how far a new server can go while people keep a stock git. We compared our choices with it.
+
+Talea is a separate project, not affiliated with any of them.
 
 ## License
 

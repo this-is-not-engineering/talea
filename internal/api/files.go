@@ -108,9 +108,9 @@ func (a *api) receive(w http.ResponseWriter, r *http.Request, st *request, name 
 		return nil, refused("content_length", "Content-Length is required, and the body is not chunked")
 	case encoded:
 		return nil, refused("content_encoding", "send the bytes as they are, without Content-Encoding")
-	case size > store.MaxContent:
-		return nil, coded("too_large", fmt.Sprintf("a content has at most %d bytes", store.MaxContent),
-			map[string]any{"limit": "content_bytes", "max": store.MaxContent, "value": size})
+	case size > store.MaxObject:
+		return nil, coded("too_large", fmt.Sprintf("an upload has at most %d bytes", int64(store.MaxObject)),
+			map[string]any{"limit": "content_bytes", "max": int64(store.MaxObject), "value": size})
 	}
 	budgets, err := a.budgets(ctx, st, "upload_bytes_per_day")
 	if err != nil {
