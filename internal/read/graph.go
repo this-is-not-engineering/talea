@@ -288,9 +288,9 @@ func (v view) ancestors(n int32) []bool {
 
 // paint walks down from a and b. It gives their merge bases and how many
 // changesets only one of the two has.
-func (v view) paint(a, b int32) (bases []int32, onlyA, onlyB int) {
+func (v view) paint(a []int32, b int32) (bases []int32, onlyA, onlyB int) {
 	const fromA, fromB, stale = 1, 2, 4 // stale: below a merge base
-	top := max(a, b)
+	top := max(slices.Max(a), b)
 	flags := make([]uint8, top+1)
 	pending := 0 // marked, not yet visited, not stale
 	mark := func(n int32, f uint8) {
@@ -303,7 +303,9 @@ func (v view) paint(a, b int32) (bases []int32, onlyA, onlyB int) {
 			pending--
 		}
 	}
-	mark(a, fromA)
+	for _, n := range a {
+		mark(n, fromA)
+	}
 	mark(b, fromB)
 	for n := top; n >= 0 && pending > 0; n-- {
 		f := flags[n]
@@ -361,7 +363,7 @@ func (r *Reader) relate(ctx context.Context, a, b *store.Readable) (bases []form
 	if err != nil {
 		return nil, 0, 0, err
 	}
-	found, onlyA, onlyB := v.paint(at[0], at[1])
+	found, onlyA, onlyB := v.paint(at[:1], at[1])
 	bases = []format.ID{}
 	for _, n := range found {
 		bases = append(bases, v.ids[n])
@@ -458,4 +460,40 @@ func takeHeavy(ctx context.Context) (func(), error) {
 	case <-wait.C:
 	}
 	return nil, fmt.Errorf("%w: the server is busy, try again in a few seconds", db.ErrUnavailable)
+}
+
+// BasesOf gives the merge bases of other and a commit that has all of heads as
+// its parents: the lowest generation first, then the smallest id (merging.md,
+// "Several merge bases"). All are of one pool. None: no common history.
+func (r *Reader) BasesOf(ctx context.Context, heads []*store.Readable, other *store.Readable) ([]format.ID, error) {
+	ids := []format.ID{other.ID()}
+	for _, h := range heads {
+		if h.Pool() != other.Pool() {
+			return nil, fmt.Errorf("%w: the two revisions are of different pools", format.ErrInvalid)
+		}
+		ids = append(ids, h.ID())
+	}
+	v, at, err := r.graphOf(ctx, other, ids[1:]...)
+	if err != nil {
+		return nil, err
+	}
+	found, _, _ := v.paint(at[1:], at[0])
+	var bases []format.ID
+	for _, n := range found {
+		bases = append(bases, v.ids[n])
+	}
+	generation := map[format.ID]int64{}
+	for rest := bases; len(rest) > 0; rest = rest[min(len(rest), graphBatch):] {
+		rows, err := r.store.GraphRowsOf(ctx, other.Pool(), rest[:min(len(rest), graphBatch)])
+		if err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			generation[row.ID] = row.Generation
+		}
+	}
+	slices.SortFunc(bases, func(a, b format.ID) int {
+		return cmp.Or(cmp.Compare(generation[a], generation[b]), bytes.Compare(a[:], b[:]))
+	})
+	return bases, nil
 }
