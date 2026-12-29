@@ -26,6 +26,18 @@ Found while the code was written, from 2026-12-29 on. Each line is a place where
 | `access.md`, `reading.md` | Nothing about `Origin`, JSON-RPC batches or a client that reads nothing. | Foreign origins without a token and all batches are refused. An answer without progress ends after 60 s. |
 | `events.md`, `reading.md` | No default `limit` for `repo_list` and `dir_list`, no text form for `changeset_get` and `dir_list`. | 100, at most 1,000. A short text form. |
 | `access.md`, "Records" | Unclear whether `repo_create` writes to `access_changes`. | It does not |
+| `reading.md`, "History of a path" with `base` | git leaves out the merge sides that use excluded commits, so exact equality with git is not possible. | Our own rule; differs once in 400 cases |
+| `reading.md`, test 12 | A query with `OR` over two paths does not use `changeset_files_by_path`. | `UNION ALL` |
+| `merging.md`, "Tests that prove it", and `quality.md` | `git merge-tree` follows renames and we do not, so the results differ for renames. | Compared without renames |
+| `merging.md`, "Conflicts" | `done` and the paths have no limit, so the 24 KiB of MCP can cut off `next`. | Open |
+| `merging.md`, "Operations" | `combine` advises `merge` or `squash` for a chain with a merge. Both come in step 5. | Open |
+| `merging.md`, "How `land` works", step 2 | The `merged_files` of an earlier result cannot be built again. | Answered empty |
+| `storage.md`, `moveRefs` steps 3 and 4 | Path rules before the check of readability would tell paths of an unreadable changeset. | Readability first |
+| `events.md`, expiry, with `quality.md`, `event_last` | To delete all old events breaks the rule. | The last event stays |
+| `servers.md`, "Opening the git copy" | The rename of the copy at the claim of a home is missing from "Start". | `KeepCurrent` does it |
+| `git-side.md`, "What a person sees" | No text for the limit of unknown ids and for a malformed request. | Own texts |
+| `import.md`, "Operations" | "Same address" has no meaning for a bundle. | A second bundle gets `conflict` |
+| `import.md`, "On the command line" | `--branches --tags` brings no default branch. | `tal` adds `HEAD` |
 
 ## Settled in the code
 

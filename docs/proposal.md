@@ -4,7 +4,7 @@ Name: Talea (command `tal`). Draft for discussion, 2026-12-26, revised on 2026-1
 
 Why the name: *talea* is Latin for a cutting used to grow a new plant, which is also what a scion is, and this design grows from Scion. It is also the root of *tally*, the notched stick that was split so that each side kept a matching record. The name `scion` itself was already taken by other Go projects.
 
-Nothing is built. The design and this proposal were each reviewed several times by agents; the reviews are in `research/`. The detailed design, one file per part, is in `design/`, and its `README.md` is the index. Tests before a land have a short proposal of their own, `proposal-ci.md`, with two more decisions to take now.
+Steps 0 to 3 of the plan are written and pass their tests on one machine. No team has used them yet, and nothing is measured under real load. The design and this proposal were each reviewed several times by agents; the reviews are in `research/`. The detailed design, one file per part, is in `design/`, and its `README.md` is the index. Tests before a land have a short proposal of their own, `proposal-ci.md`, with two more decisions to take now.
 
 ## Summary
 
@@ -198,7 +198,7 @@ And one question: does a repository need more than one server within a year, or 
 
 If a criterion fails, the fallback takes over: the tool API and its tests stay; the store, the format and the conversion of git commits go. The import stays, as a fetch with checks. Push is not tested by then. If the group wants it proven first, the decision point moves to step 4.
 
-**Budget, proposed for discussion:** a time box of six to ten weeks for steps 0 to 3, for one or two engineers working with coding agents. It is not an estimate: nothing is built, and the only size figure for this plan is a guess of about 3,000 lines of Go for the git layer. Steps 4 to 6 get their budget at the decision point, from what steps 0 to 3 cost.
+**Budget, proposed for discussion:** a time box of six to ten weeks for steps 0 to 3, for one or two engineers working with coding agents. It is not an estimate: it was written before any code, and the only size figure for this plan is a guess of about 3,000 lines of Go for the git layer. Steps 4 to 6 get their budget at the decision point, from what steps 0 to 3 cost.
 
 ## Risks and open questions
 

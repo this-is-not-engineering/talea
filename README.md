@@ -2,7 +2,7 @@
 
 An open source-control server, written in Go, for teams where people and AI agents work in the same repositories. It is meant as a base that forge products can be built on, as GitHub and GitLab were built on git.
 
-**Status: under construction. A server of one machine runs and does what steps 1 and 2 of the plan build: an agent can create, read and land changesets, and a stock `git` can clone and fetch. There is no `git push` yet.** [Try it](#try-it).
+**Status: under construction. A server of one machine runs and does what steps 1 to 3 of the plan build: an agent can create, read and land changesets, a stock `git` can clone and fetch, and `tal import` brings in a git repository. There is no `git push` yet.** [Try it](#try-it).
 
 ## What it will be
 
