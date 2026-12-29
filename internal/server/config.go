@@ -14,6 +14,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/this-is-not-engineering/talea/internal/access"
 )
 
 // DefaultConfig is the file that the commands read without --config.
@@ -28,15 +30,15 @@ type Config struct {
 		Cert string `json:"cert"`
 		Key  string `json:"key"`
 	} `json:"tls"`
-	TrustedProxies []string          `json:"trusted_proxies"`
-	SSHAddr        string            `json:"ssh_addr"`
-	MetricsAddr    string            `json:"metrics_addr"` // "": no metrics
-	Database       string            `json:"database"`
-	Contents       json.RawMessage   `json:"contents"`
-	InternalAddr   string            `json:"internal_addr"`
-	OutgoingHosts  []string          `json:"outgoing_hosts"` // host:port that an import may reach on any address
-	AnonymousRead  bool              `json:"anonymous_read"`
-	Issuers        []json.RawMessage `json:"issuers"`
+	TrustedProxies []string        `json:"trusted_proxies"`
+	SSHAddr        string          `json:"ssh_addr"`
+	MetricsAddr    string          `json:"metrics_addr"` // "": no metrics
+	Database       string          `json:"database"`
+	Contents       json.RawMessage `json:"contents"`
+	InternalAddr   string          `json:"internal_addr"`
+	OutgoingHosts  []string        `json:"outgoing_hosts"` // host:port that an import may reach on any address
+	AnonymousRead  bool            `json:"anonymous_read"`
+	Issuers        []access.Issuer `json:"issuers"`
 
 	host    string // of public_url, as access.Host wants it
 	proxies []netip.Prefix
@@ -101,10 +103,8 @@ func (c *Config) check() error {
 		return errors.New(`contents: only "disk" is built`)
 	case c.InternalAddr != "":
 		return errors.New("internal_addr: several servers are not built")
-	case len(c.Issuers) > 0:
-		return errors.New("issuers: sign-in is not built")
 	}
-	return nil
+	return access.CheckIssuers(c.Issuers, strings.TrimSuffix(c.PublicURL, "/"))
 }
 
 // DSN is the database as db.Open takes it.

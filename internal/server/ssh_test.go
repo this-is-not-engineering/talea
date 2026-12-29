@@ -32,9 +32,10 @@ func (c *openChannel) Stderr() io.ReadWriter                             { retur
 func (c *openChannel) SendRequest(string, bool, []byte) (bool, error)    { return true, nil }
 
 func TestSSHChannelCountsUntilTheClientClosesIt(t *testing.T) {
-	s := &sshServer{log: slog.New(slog.DiscardHandler), conns: map[net.Conn]int{}}
+	s := &sshServer{log: slog.New(slog.DiscardHandler), conns: map[net.Conn]*sshConn{}}
 	c, other := net.Pipe()
 	defer other.Close()
+	s.conns[c] = &sshConn{idle: time.NewTimer(time.Hour)}
 	incoming := make(chan ssh.NewChannel)
 	done := make(chan struct{})
 	go func() {
@@ -64,9 +65,10 @@ func TestSSHStopWaitsForWhatItCuts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &sshServer{log: slog.New(slog.DiscardHandler), listener: l, conns: map[net.Conn]int{}}
+	s := &sshServer{log: slog.New(slog.DiscardHandler), listener: l, conns: map[net.Conn]*sshConn{}}
 	c, other := net.Pipe()
 	defer other.Close()
+	s.conns[c] = &sshConn{idle: time.NewTimer(time.Hour)}
 	s.busy(c, 1)
 	var ended atomic.Bool
 	go func() {

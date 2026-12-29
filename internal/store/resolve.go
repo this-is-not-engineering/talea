@@ -140,8 +140,36 @@ func (s *Store) resolve(ctx context.Context, repo *Repo, rev string) (*Readable,
 	default:
 		return nil, false, noRevision()
 	}
+	if hexDigits && len(rev) == 40 && err == nil && out == nil {
+		var git format.GitID
+		if e := git.UnmarshalText([]byte(rev)); e == nil {
+			var removed *RemovedError
+			if e := retired(ctx, s.db.Read, repo.Pool, git); errors.As(e, &removed) {
+				return nil, false, &ReplacedError{removed.Old, removed.New}
+			} else if e != nil {
+				return nil, false, e
+			}
+		}
+	}
+	if out == nil && err == nil {
+		return nil, false, noRevision()
+	}
 	return out, false, err
 }
+
+// ReplacedError is a git id of before a removal (removal.md, "What clients
+// see").
+type ReplacedError struct{ Old, New format.GitID }
+
+func (e *ReplacedError) Error() string {
+	out := e.Old.String() + " was replaced when data was removed"
+	if e.New != (format.GitID{}) {
+		out += "; its new id is " + e.New.String()
+	}
+	return out
+}
+
+func (e *ReplacedError) Unwrap() error { return access.ErrNotFound }
 
 // load gives the Readable of a changeset that the repository may show.
 func (s *Store) load(ctx context.Context, repo *Repo, id format.ID) (*Readable, error) {

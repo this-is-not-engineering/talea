@@ -1,0 +1,31 @@
+POST /v1/trust_list
+{
+  "service": "ana.deploy"
+}
+
+200
+Content-Type: application/json
+{
+  "trusts": [
+    {
+      "trust_id": "<row1>",
+      "service": "ana.deploy",
+      "issuer": "https://127.0.0.1:<port>",
+      "claims": {
+        "repository_id": "7"
+      },
+      "scope": [
+        {
+          "in": [
+            "repo:<row2>"
+          ],
+          "rights": [
+            "read"
+          ]
+        }
+      ],
+      "created_by": "ana",
+      "created_at": <micros>
+    }
+  ]
+}

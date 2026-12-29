@@ -294,7 +294,9 @@ func TestMirrorRemoval(t *testing.T) {
 		case <-time.After(30 * time.Second):
 			t.Fatal("git never pushed")
 		}
-		e.exec(`UPDATE repos SET mode='removing'`)
+		_, err = e.s.RemovalCreate(bg, e.ana, store.RemovalCreateInput{Repo: "ana/app",
+			Literals: []store.RemovalLiteral{{Find: "a secret of this test"}}})
+		e.must(err)
 		select {
 		case err := <-done:
 			e.must(err)

@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -16,8 +17,13 @@ import (
 	"strings"
 	"testing"
 
+	"golang.org/x/crypto/ssh"
+
 	"github.com/this-is-not-engineering/talea/internal/access"
+	"github.com/this-is-not-engineering/talea/internal/format"
+	"github.com/this-is-not-engineering/talea/internal/read"
 	"github.com/this-is-not-engineering/talea/internal/store"
+	"github.com/this-is-not-engineering/talea/internal/taltest"
 )
 
 var update = flag.Bool("update", false, "write the golden files in testdata/")
@@ -58,6 +64,8 @@ func scrub(s string) string {
 		})
 	}
 	for _, r := range []struct{ pattern, with string }{
+		{`eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+`, "<id token>"},
+		{`(https://127\.0\.0\.1:)\d+`, "${1}<port>"},
 		{`\b[0-9a-f]{16}  `, "<short>  "},
 		{`\b\d{16}\b`, "<micros>"},
 		{`(changeset )[0-9a-f]{12}\b`, "${1}<short>"},
@@ -328,12 +336,32 @@ func TestGolden(t *testing.T) {
 		e.get(slow.Token, "repo_get", obj{"repo": "ana/app"}, nil)
 		both("rate_limited", slow.Token, "repo_list", `{}`)
 
-		// A fixed key, so that the fingerprint does not change.
-		out = v1("ssh_key_add", e.ana, "ssh_key_add",
-			`{"public_key":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIC","label":"laptop","seconds":3600}`)
+		// A fixed key, so that the fingerprint and the proof do not change.
+		signer, err := ssh.NewSignerFromSigner(ed25519.NewKeyFromSeed(bytes.Repeat([]byte{2}, ed25519.SeedSize)))
+		e.must(err)
+		body, err := json.Marshal(obj{"public_key": strings.TrimSpace(string(ssh.MarshalAuthorizedKey(signer.PublicKey()))),
+			"label": "laptop", "seconds": 3600,
+			"proof": taltest.SSHSign(t, signer, access.KeyNamespace, access.KeyProofMessage("ana", access.Host))})
+		e.must(err)
+		out = v1("ssh_key_add", e.ana, "ssh_key_add", string(body))
 		vars["key"] = text(out, "key_id")
 		v1("ssh_key_list", e.ana, "ssh_key_list", `{}`)
 		v1("ssh_key_revoke", e.ana, "ssh_key_revoke", `{"key_id":"$key"}`)
+
+		// Sign-in, with a fake issuer.
+		idp := taltest.NewIssuer(t)
+		e.a.Issuers = access.NewIssuers([]access.Issuer{{URL: idp.URL, People: &access.People{ClientID: "tal", SignUp: true}}},
+			"https://tal.example", idp.Transport())
+		vars["idp"] = idp.URL
+		vars["idtoken"] = idp.Token(obj{"sub": "1", "aud": "tal", "preferred_username": "eve"})
+		v1("token_exchange", "", "token_exchange", `{"token":"$idtoken","label":"web"}`)
+		v1("token_exchange-refused", "", "token_exchange", `{"token":"a.b.c"}`)
+		v1("principal_create-service", e.ana, "principal_create", `{"kind":"service","name":"ana.deploy","display":""}`)
+		v1("trust_set", e.ana, "trust_set", `{"service":"ana.deploy","issuer":"$idp","claims":{"repository_id":"7"},
+			"scope":[{"in":["ana/app"],"rights":["read"]}]}`)
+		v1("trust_list", e.ana, "trust_list", `{"service":"ana.deploy"}`)
+		vars["jobtoken"] = idp.Token(obj{"sub": "job", "aud": "https://tal.example", "repository_id": "7"})
+		v1("token_exchange-job", "", "token_exchange", `{"token":"$jobtoken","as":"ana.deploy"}`)
 
 		v1("lfs_missing", e.ana, "lfs_missing", `{"repo":"ana/app"}`)
 
@@ -371,6 +399,28 @@ func TestGolden(t *testing.T) {
 		v1("follow_start-out", e.ana, "follow_start", strings.Replace(followed, `"in"`, `"out"`, 1))
 		v1("follow_switch", e.ana, "follow_switch", `{"repo":"ana/followed","direction":"in"}`)
 		v1("follow_switch-conflict", e.ana, "follow_switch", `{"repo":"ana/followed","direction":"in"}`)
+
+		v1("repo_create-removal", e.ana, "repo_create", `{"repo":"ana/leaked"}`)
+		leak := e.commit(e.ana, "ana/leaked", "", "keys", map[string]string{"key.txt": "key = not-a-real-text\n"})
+		e.branch("ana/leaked", "refs/heads/main", leak)
+		var old read.Changeset
+		e.get(e.ana, "changeset_get", obj{"repo": "ana/leaked", "rev": "main"}, &old)
+		vars["old"] = old.GitID.String()
+		const literals = `{"repo":"ana/leaked","literals":[{"find":"not-a-real-text"}],"reason":"ticket 1"}`
+		out = v1("removal_create", e.ana, "removal_create", literals)
+		vars["removal"] = text(out, "removal_id")
+		v1("removal_create-conflict", e.ana, "removal_create", literals)
+		v1("file_read-blocked", e.ana, "file_read", `{"repo":"ana/leaked","files":[{"path":"key.txt"}]}`)
+		var id format.RowID
+		e.must(id.UnmarshalText([]byte(vars["removal"])))
+		_, _, err = e.a.Store.RemovalScan(ctx, id)
+		e.must(err)
+		out = v1("removal_get", e.ana, "removal_get", `{"removal_id":"$removal"}`)
+		vars["plan"] = text(out, "plan_id")
+		v1("removal_list", e.ana, "removal_list", `{"repo":"ana/leaked"}`)
+		v1("removal_start", e.ana, "removal_start", `{"removal_id":"$removal","plan_id":"$plan"}`)
+		v1("removal_cancel", e.ana, "removal_cancel", `{"removal_id":"$removal"}`)
+		v1("git_id_lookup", e.ana, "git_id_lookup", `{"repo":"ana/leaked","ids":["$old"]}`)
 
 		// The bytes of every file go away: nothing about the disk reaches the caller.
 		e.must(filepath.WalkDir(e.dir, func(path string, d fs.DirEntry, err error) error {

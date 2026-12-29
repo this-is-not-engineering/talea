@@ -78,10 +78,19 @@ var inputs = map[string]string{
 	"rule_set":           `{"repo":"$R","ref":"refs/heads/main","protect":true}`,
 	"rule_list":          `{"repo":"$R"}`,
 	"events":             `{"repo":"$R"}`,
-	"ssh_key_add":        `{"public_key":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB","label":"l","seconds":60}`,
+	"token_exchange":     `{"token":"a.b.c"}`,
+	"trust_set":          `{"service":"ana.none","issuer":"https://idp.example","claims":{"sub":"s"},"scope":[]}`,
+	"trust_list":         `{"service":"ana.none"}`,
+	"ssh_key_add":        `{"public_key":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB","label":"l","seconds":60,"proof":""}`,
 	"lfs_missing":        `{"repo":"$R"}`,
 	"ssh_key_list":       `{}`,
 	"ssh_key_revoke":     `{"key_id":"00000000000000000000000000000001"}`,
+	"removal_create":     `{"repo":"$R","literals":[{"find":"not-a-real-text"}]}`,
+	"removal_get":        `{"removal_id":"00000000000000000000000000000001"}`,
+	"removal_list":       `{"repo":"$R"}`,
+	"removal_start":      `{"removal_id":"00000000000000000000000000000001","plan_id":"0000000000000000000000000000000000000000000000000000000000000000"}`,
+	"removal_cancel":     `{"removal_id":"00000000000000000000000000000001"}`,
+	"git_id_lookup":      `{"repo":"$R","ids":[]}`,
 }
 
 func input(t testing.TB, o *operation, repo string) string {

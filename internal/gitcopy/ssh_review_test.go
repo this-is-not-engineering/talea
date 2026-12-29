@@ -16,6 +16,7 @@ import (
 
 	"github.com/this-is-not-engineering/talea/internal/access"
 	"github.com/this-is-not-engineering/talea/internal/format"
+	"github.com/this-is-not-engineering/talea/internal/taltest"
 )
 
 // sshPeer is the client side of one ServeSSH, without SSH: it can stay silent,
@@ -76,14 +77,16 @@ func (p *sshPeer) wasCut() bool {
 
 func (e *served) sshKey() (access.SSHKeyAdded, []byte) {
 	e.t.Helper()
-	public, _, err := ed25519.GenerateKey(rand.Reader)
+	_, private, err := ed25519.GenerateKey(rand.Reader)
 	e.must(err)
-	key, err := ssh.NewPublicKey(public)
+	signer, err := ssh.NewSignerFromSigner(private)
 	e.must(err)
+	key := signer.PublicKey()
+	proof := taltest.SSHSign(e.t, signer, access.KeyNamespace, access.KeyProofMessage("ana", access.Host))
 	var added access.SSHKeyAdded
 	e.tx(func(tx *sql.Tx) (err error) {
 		added, err = access.SSHKeyAdd(bg, tx, e.ana, access.SSHKeyAddInput{
-			PublicKey: string(ssh.MarshalAuthorizedKey(key)), Label: "k", Seconds: 3600})
+			PublicKey: string(ssh.MarshalAuthorizedKey(key)), Label: "k", Seconds: 3600, Proof: proof})
 		return err
 	})
 	return added, access.Fingerprint(key)

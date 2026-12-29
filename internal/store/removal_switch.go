@@ -1,0 +1,659 @@
+package store
+
+// The switch, the purge and the file for a restore (removal.md, "Step 7" and
+// "Snapshots, backups and restore").
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"slices"
+
+	"github.com/this-is-not-engineering/talea/internal/db"
+	"github.com/this-is-not-engineering/talea/internal/fault"
+	"github.com/this-is-not-engineering/talea/internal/format"
+)
+
+// NewBase is a base without the removed objects, built before the switch.
+type NewBase struct {
+	ID    format.RowID   `json:"id"`
+	Repo  format.RowID   `json:"repo"`
+	Epoch int64          `json:"epoch"`
+	Files []SnapshotFile `json:"files"`
+	Tips  []format.GitID `json:"tips"`
+	Size  int64          `json:"size"`
+}
+
+// RemovalBase reads and stores what the copies phase made of the base.
+func (s *Store) RemovalBase(ctx context.Context, id format.RowID, set *NewBase) (*NewBase, error) {
+	j, err := s.loadJob(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if set != nil {
+		j.p.Base = set
+		return set, s.savePosition(ctx, j)
+	}
+	return j.p.Base, nil
+}
+
+// RemovalView is what the new copies are made from: the rows, with the new
+// values where the removal has them.
+type RemovalView struct {
+	s       *Store
+	pool    format.RowID
+	g       *graph
+	tags    map[format.ID]*poolTag
+	changed map[format.ID]bool
+	tagged  map[format.ID]bool
+	done    map[format.ID]*rewrite
+	byGit   map[format.GitID]format.ID
+}
+
+// RemovalRound rewrites what is new and gives the view of this moment.
+func (s *Store) RemovalRound(ctx context.Context, id format.RowID) (*RemovalView, error) {
+	j, err := s.loadJob(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := s.round(ctx, j); err != nil {
+		return nil, err
+	}
+	targets, _, err := s.targetSet(ctx, s.db.Read, id)
+	if err != nil {
+		return nil, err
+	}
+	v := &RemovalView{s: s, pool: j.pool, byGit: map[format.GitID]format.ID{}}
+	if v.g, err = s.graph(ctx, j.pool); err != nil {
+		return nil, err
+	}
+	if v.tags, err = poolTags(ctx, s.db.Read, j.pool); err != nil {
+		return nil, err
+	}
+	if v.changed, v.tagged, err = s.affected(ctx, j.pool, v.g, v.tags, targets); err != nil {
+		return nil, err
+	}
+	if v.done, err = rewrites(ctx, s.db.Read, id); err != nil {
+		return nil, err
+	}
+	for _, n := range v.g.order {
+		v.byGit[n.git] = n.id
+	}
+	for _, t := range v.tags {
+		v.byGit[t.git] = t.id
+	}
+	return v, nil
+}
+
+// Map gives the git id that an object has after the removal. ok is false for an
+// object that came after the view and builds on one that changes: the copy gets
+// it when it is brought up to date.
+func (v *RemovalView) Map(git format.GitID) (format.GitID, bool) {
+	id, known := v.byGit[git]
+	if !known {
+		return git, false
+	}
+	if w := v.done[id]; w != nil {
+		return w.git, true
+	}
+	return git, !v.changed[id] && !v.tagged[id]
+}
+
+// Changes says whether a new form of the object is in the view.
+func (v *RemovalView) Changes(git format.GitID) bool { return v.done[v.byGit[git]] != nil }
+
+// Old gives the git ids that no new copy may have.
+func (v *RemovalView) Old() (out []format.GitID) {
+	for id, w := range v.done {
+		if n := v.g.nodes[id]; n != nil && n.git != w.git {
+			out = append(out, n.git)
+		} else if t := v.tags[id]; t != nil && t.git != w.git {
+			out = append(out, t.git)
+		}
+	}
+	return out
+}
+
+// Commit is GitCommit with the new values.
+func (v *RemovalView) Commit(ctx context.Context, id format.ID) (*GitCommit, error) {
+	c, err := v.s.GitCommit(ctx, v.pool, id)
+	if err != nil {
+		return nil, err
+	}
+	if w := v.done[id]; w != nil {
+		c.Git, c.Tree = w.git, w.tree
+		n, err := v.s.tree(ctx, v.pool, w.tree)
+		if err != nil {
+			return nil, err
+		}
+		c.GitTree = n.GitID()
+	}
+	for i := range c.Parents {
+		if w := v.done[c.Parents[i].ID]; w != nil {
+			c.Parents[i].Git = w.git
+		}
+	}
+	return c, nil
+}
+
+// Tail is the text of a changeset or tag in its new form. It is for the copy
+// that the removal builds, so no block holds it back.
+func (v *RemovalView) Tail(ctx context.Context, id format.ID, tag bool) ([]byte, error) {
+	if w := v.done[id]; w != nil && w.tail != nil {
+		return w.tail, nil
+	}
+	if tag {
+		return v.s.readText(ctx, "tag", `SELECT tail FROM tags WHERE pool_id=$1 AND tag_id=$2`, v.pool, id)
+	}
+	return v.s.readText(ctx, "changeset", `SELECT tail FROM changesets WHERE pool_id=$1 AND changeset_id=$2`, v.pool, id)
+}
+
+// Blob reads a content for such a copy.
+func (v *RemovalView) Blob(ctx context.Context, id format.ID) (io.ReadCloser, int64, error) {
+	c := Content{pool: v.pool}
+	if err := v.s.db.Read.QueryRowContext(ctx, `SELECT file_name, size FROM contents WHERE pool_id=$1 AND content_id=$2`,
+		v.pool[:], id[:]).Scan(&c.name, &c.Size); err != nil {
+		return nil, 0, fmt.Errorf("content %s: %w", id, err)
+	}
+	r, err := openFile(v.s.contentPath(&c), c.Size)
+	if err != nil {
+		return nil, 0, disk(err)
+	}
+	return r, c.Size, nil
+}
+
+// RemovalRecord is what removals/<removal_id>.json holds: enough to run the
+// removal again on a database from before it. It has no literal.
+type RemovalRecord struct {
+	RemovalID    format.RowID      `json:"removal_id"`
+	CaseID       format.RowID      `json:"case_id"`
+	Pool         format.RowID      `json:"pool_id"`
+	Repo         *format.RowID     `json:"repo_id,omitempty"`
+	WholeRepo    bool              `json:"whole_repo"`
+	Reason       string            `json:"reason"`
+	CreatedBy    format.RowID      `json:"created_by"`
+	CreatedAt    int64             `json:"created_at"`
+	StartedAt    int64             `json:"started_at"`
+	Repositories []format.RowID    `json:"repositories"`
+	Targets      []fileTarget      `json:"targets"`
+	Prints       []filePrint       `json:"prints"`
+	Edits        map[string][]edit `json:"edits"` // by target id: content and tail
+	Restore      []restorePrint    `json:"restore_prints"`
+	Paths        []restorePrint    `json:"restore_paths"`
+}
+
+type fileTarget struct {
+	Kind        string `json:"kind"`
+	ID          []byte `json:"id"`
+	Replacement []byte `json:"replacement,omitempty"`
+}
+
+type filePrint struct {
+	Repo []byte `json:"repo_id,omitempty"`
+	Key  []byte `json:"key"`
+	restorePrint
+}
+
+// restoreKey is the key of the restore prints. It is in every backup of the
+// database and not in the file.
+func restoreKey(ctx context.Context, q querier, pool format.RowID) ([32]byte, error) {
+	var salt []byte
+	err := q.QueryRowContext(ctx, `SELECT salt_key FROM pools WHERE pool_id=$1`, pool[:]).Scan(&salt)
+	var k [32]byte
+	if err == nil {
+		k = [32]byte(salt)
+	}
+	return mac(k, []byte("restore prints")), err
+}
+
+func printOf(text, mask []byte, key [32]byte) restorePrint {
+	p := NewPrint(text, key)
+	return restorePrint{Len: p.Len, Roll: p.Roll, Mac: p.Mac[:], Mask: mask}
+}
+
+// difference is one edit that turns old into new.
+func difference(old, new []byte) []edit {
+	a := 0
+	for a < len(old) && a < len(new) && old[a] == new[a] {
+		a++
+	}
+	b := 0
+	for b < len(old)-a && b < len(new)-a && old[len(old)-1-b] == new[len(new)-1-b] {
+		b++
+	}
+	return []edit{{At: a, Len: len(old) - a - b, New: new[a : len(new)-b]}}
+}
+
+func (s *Store) removalsDir() string { return filepath.Join(s.dir, "removals") }
+
+// RemovalWriteFile writes the file for a restore, outside the database, before
+// anything changes. A file that is there stays as it is.
+func (s *Store) RemovalWriteFile(ctx context.Context, id format.RowID) error {
+	path := filepath.Join(s.removalsDir(), id.String()+".json")
+	if _, err := os.Stat(path); err == nil {
+		return nil
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return disk(err)
+	}
+	j, err := s.loadJob(ctx, id)
+	if err != nil {
+		return err
+	}
+	f := RemovalRecord{RemovalID: j.id, CaseID: j.caseID, Pool: j.pool, Repo: j.repo, WholeRepo: j.whole, Reason: j.reason,
+		CreatedBy: j.createdBy, CreatedAt: j.createdAt, StartedAt: j.startedAt.Int64, Edits: map[string][]edit{}}
+	repos, err := removalRepos(ctx, s.db.Read, id)
+	if err != nil {
+		return err
+	}
+	for _, x := range repos {
+		f.Repositories = append(f.Repositories, x.repo)
+	}
+	targets, err := removalTargets(ctx, s.db.Read, id)
+	if err != nil {
+		return err
+	}
+	for _, t := range targets {
+		f.Targets = append(f.Targets, fileTarget{t.kind, slices.Clone(t.id[:]), t.replacement})
+		if t.replacement == nil {
+			continue
+		}
+		var old, new []byte
+		switch t.kind {
+		case "content":
+			if old, err = s.contentBytes(ctx, j.pool, t.id); err == nil {
+				new, err = s.contentBytes(ctx, j.pool, format.ID(t.replacement))
+			}
+		case "tail":
+			old, err = s.readText(ctx, "changeset", `SELECT tail FROM changesets WHERE pool_id=$1 AND changeset_id=$2`, j.pool, t.id)
+			new = t.replacement
+		case "tag":
+			old, err = s.readText(ctx, "tag", `SELECT tail FROM tags WHERE pool_id=$1 AND tag_id=$2`, j.pool, t.id)
+			new = t.replacement
+		default:
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		edits := j.ns.edits(old)
+		if !bytes.Equal(apply(old, edits), new) {
+			edits = difference(old, new)
+		}
+		f.Edits[t.id.String()] = edits
+	}
+	err = each(ctx, s.db.Read, func(rows *sql.Rows) error {
+		var p filePrint
+		var roll []byte
+		err := rows.Scan(&p.Repo, &p.Key, &p.Len, &roll, &p.Mac)
+		if err == nil {
+			p.Roll = binary.BigEndian.Uint64(roll)
+			f.Prints = append(f.Prints, p)
+		}
+		return err
+	}, `SELECT repo_id, key, length, roll, mac FROM removal_prints WHERE removal_id=$1 ORDER BY print_id`, id[:])
+	if err != nil {
+		return err
+	}
+	key, err := restoreKey(ctx, s.db.Read, j.pool)
+	if err != nil {
+		return err
+	}
+	for _, l := range j.req.Literals {
+		f.Restore = append(f.Restore, printOf(l.Find, l.Mask, key))
+	}
+	// A removal that is a restore itself has prints and no literals.
+	for _, p := range j.req.Prints {
+		p.Key = nil
+		f.Restore = append(f.Restore, p)
+	}
+	for _, p := range j.req.Paths {
+		f.Paths = append(f.Paths, printOf(p, nil, key))
+	}
+	for _, p := range j.req.Restored {
+		p.Key = nil
+		f.Paths = append(f.Paths, p)
+	}
+	b, err := json.Marshal(f)
+	if err != nil {
+		return err
+	}
+	return disk(s.writeAtomic(path, b))
+}
+
+func (s *Store) writeAtomic(path string, b []byte) error {
+	if err := s.mkdir(filepath.Dir(path)); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(filepath.Dir(path), "tmp-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	defer f.Close()
+	if _, err := f.Write(b); err != nil {
+		return err
+	}
+	if err := errors.Join(f.Sync(), f.Close(), os.Rename(f.Name(), path)); err != nil && !errors.Is(err, fs.ErrClosed) {
+		return err
+	}
+	return syncDir(filepath.Dir(path))
+}
+
+// unswitched says whether something came after the round that started at since
+// and needs a new form. The pool is held, so nothing else comes.
+func (s *Store) unswitched(ctx context.Context, tx *sql.Tx, j *job, since int64) (bool, error) {
+	var n int
+	err := tx.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM changesets c WHERE c.pool_id=$1 AND c.created_at>=$2
+			AND NOT EXISTS (SELECT 1 FROM removal_rewrites x WHERE x.removal_id=$3 AND x.object_id=c.changeset_id)
+			AND EXISTS (SELECT 1 FROM changeset_parents p JOIN removal_rewrites x ON x.removal_id=$3 AND x.object_id=p.parent_id
+				WHERE p.pool_id=c.pool_id AND p.changeset_id=c.changeset_id))
+		+ (SELECT count(*) FROM tags t WHERE t.pool_id=$1 AND t.created_at>=$2
+			AND NOT EXISTS (SELECT 1 FROM removal_rewrites x WHERE x.removal_id=$3 AND x.object_id=t.tag_id)
+			AND EXISTS (SELECT 1 FROM removal_rewrites x WHERE x.removal_id=$3
+				AND (x.object_id=t.changeset_id OR x.object_id=t.target_tag_id)))`, j.pool[:], since, j.id[:]).Scan(&n)
+	if err != nil || n > 0 {
+		return n > 0, err
+	}
+	// Texts that came after the round and hold a literal that nothing keeps out.
+	targets, _, err := s.targetSet(ctx, tx, j.id)
+	if err != nil {
+		return false, err
+	}
+	found := false
+	err = each(ctx, tx, func(rows *sql.Rows) error {
+		var id, text []byte
+		err := rows.Scan(&id, &text)
+		if _, known := targets["tail"][format.ID(id)]; err == nil && !known && j.ns.in(text) {
+			found = true
+		}
+		return err
+	}, `SELECT changeset_id, tail FROM changesets WHERE pool_id=$1 AND created_at>=$2`, j.pool[:], since)
+	return found, err
+}
+
+// RemovalSwitch exchanges the old values for the new ones in one transaction.
+// base is nil when the pool keeps its base.
+func (s *Store) RemovalSwitch(ctx context.Context, id format.RowID, base *NewBase) error {
+	j, err := s.loadJob(ctx, id)
+	if err != nil || j.state != "running" || j.phase != "copies" && j.phase != "hold" {
+		return err
+	}
+	for try := 0; ; try++ {
+		if try == 2*maxRounds {
+			return fmt.Errorf("%w: changesets come faster than the removal follows", db.ErrUnavailable)
+		}
+		since := now() - scanSlack
+		if _, err := s.round(ctx, j); err != nil {
+			return err
+		}
+		dirs, err := s.rewrittenDirs(ctx, j)
+		if err != nil {
+			return err
+		}
+		again := false
+		err = s.removalTx(ctx, func(tx *sql.Tx) error {
+			again = false
+			if err := s.holdPool(ctx, tx, j.pool); err != nil {
+				return err
+			}
+			if _, err := s.lockRepos(ctx, tx, j.pool, "FOR NO KEY UPDATE"); err != nil {
+				return err
+			}
+			var phase string
+			if err := tx.QueryRowContext(ctx, `SELECT phase FROM removals WHERE removal_id=$1`, id[:]).Scan(&phase); err != nil {
+				return err
+			}
+			if phase != "copies" && phase != "hold" {
+				return nil
+			}
+			var err error
+			if again, err = s.unswitched(ctx, tx, j, since); err != nil || again {
+				return err
+			}
+			if err := s.exchangeRows(ctx, tx, j, dirs, base); err != nil {
+				return err
+			}
+			fault.Point("removal.in_switch")
+			return nil
+		})
+		if err != nil || !again {
+			if err == nil {
+				s.dropTrees()
+			}
+			return err
+		}
+	}
+}
+
+// rewrittenDirs gives changeset_trees of each changeset whose directories are
+// others after the switch.
+func (s *Store) rewrittenDirs(ctx context.Context, j *job) (map[format.ID][]format.ID, error) {
+	g, err := s.graph(ctx, j.pool)
+	if err != nil {
+		return nil, err
+	}
+	done, err := rewrites(ctx, s.db.Read, j.id)
+	if err != nil {
+		return nil, err
+	}
+	load := func(id format.ID) (*format.Node, error) { return s.tree(ctx, j.pool, id) }
+	newTree := func(id format.ID) format.ID {
+		if w := done[id]; w != nil {
+			return w.tree
+		}
+		return g.nodes[id].tree
+	}
+	out := map[format.ID][]format.ID{}
+	for _, n := range g.order {
+		moved := newTree(n.id) != n.tree || len(n.parents) > 0 && newTree(n.parents[0]) != g.nodes[n.parents[0]].tree
+		if !moved {
+			continue
+		}
+		root, err := load(newTree(n.id))
+		if err != nil {
+			return nil, err
+		}
+		var old *format.Node
+		if len(n.parents) > 0 {
+			if old, err = load(newTree(n.parents[0])); err != nil {
+				return nil, err
+			}
+		}
+		written, _, err := newDirs(root, old, load)
+		if err != nil {
+			return nil, err
+		}
+		list := []format.ID{}
+		for _, w := range written {
+			list = append(list, w.ID())
+		}
+		out[n.id] = list
+	}
+	return out, nil
+}
+
+// exchangeRows is the switch itself.
+func (s *Store) exchangeRows(ctx context.Context, tx *sql.Tx, j *job, dirs map[format.ID][]format.ID, base *NewBase) error {
+	do := func(stmt string, args ...any) error {
+		_, err := tx.ExecContext(ctx, stmt, args...)
+		return err
+	}
+	for _, x := range []struct{ kind, table, column string }{{"commit", "changesets", "changeset_id"}, {"tag", "tags", "tag_id"}} {
+		if err := do(`INSERT INTO retired_git_ids (pool_id, git_id, kind, native_id, removal_id)
+			SELECT c.pool_id, c.git_id, x.kind, c.`+x.column+`, x.removal_id FROM removal_rewrites x
+			JOIN `+x.table+` c ON c.pool_id=$1 AND c.`+x.column+`=x.object_id
+			WHERE x.removal_id=$2 AND x.kind='`+x.kind+`' AND x.new_git_id<>c.git_id
+			ON CONFLICT (pool_id, git_id) DO NOTHING`, j.pool[:], j.id[:]); err != nil {
+			return err
+		}
+	}
+	if err := do(`INSERT INTO erased (pool_id, object_id, removal_id, record, tail_salt, changes_salt, git_tree_salt, signed_tail_salt)
+		SELECT $1, object_id, removal_id, record, tail_salt, changes_salt, git_tree_salt, signed_tail_salt
+		FROM removal_rewrites WHERE removal_id=$2 AND record IS NOT NULL
+		ON CONFLICT (pool_id, object_id) DO UPDATE SET removal_id=excluded.removal_id, record=excluded.record,
+		tail_salt=excluded.tail_salt, changes_salt=excluded.changes_salt, git_tree_salt=excluded.git_tree_salt,
+		signed_tail_salt=excluded.signed_tail_salt`, j.pool[:], j.id[:]); err != nil {
+		return err
+	}
+	done, err := rewrites(ctx, tx, j.id)
+	if err != nil {
+		return err
+	}
+	for id, w := range done {
+		if w.kind == "tag" {
+			if err := do(`UPDATE tags SET git_id=$1, tail=COALESCE($2, tail) WHERE pool_id=$3 AND tag_id=$4`,
+				w.git[:], w.tail, j.pool[:], id[:]); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := do(`UPDATE changesets SET git_id=$1, tree_id=$2, git_tree_fix=$3, tail=COALESCE($4, tail)
+			WHERE pool_id=$5 AND changeset_id=$6`, w.git[:], w.tree[:], w.fix, w.tail, j.pool[:], id[:]); err != nil {
+			return err
+		}
+		if w.changes == nil {
+			continue
+		}
+		changes, err := format.DecodeChanges(w.changes)
+		if err != nil {
+			return err
+		}
+		if err := do(`DELETE FROM changeset_files WHERE pool_id=$1 AND changeset_id=$2`, j.pool[:], id[:]); err != nil {
+			return err
+		}
+		if err := insertFiles(ctx, tx, j.pool, id, changes); err != nil {
+			return err
+		}
+	}
+	for id, list := range dirs {
+		if err := do(`DELETE FROM changeset_trees WHERE pool_id=$1 AND changeset_id=$2`, j.pool[:], id[:]); err != nil {
+			return err
+		}
+		for _, tree := range list {
+			if err := do(`INSERT INTO changeset_trees (pool_id, changeset_id, tree_id) VALUES ($1,$2,$3)
+				ON CONFLICT (pool_id, changeset_id, tree_id) DO NOTHING`, j.pool[:], id[:], tree[:]); err != nil {
+				return err
+			}
+		}
+	}
+	repos, err := removalRepos(ctx, tx, j.id)
+	if err != nil {
+		return err
+	}
+	for _, x := range repos {
+		if x.state == "open" {
+			continue
+		}
+		if err := do(`UPDATE repos SET removal_no=removal_no+1 WHERE repo_id=$1`, x.repo[:]); err != nil {
+			return err
+		}
+		if err := do(`DELETE FROM snapshots WHERE repo_id=$1 AND kind<>'base'`, x.repo[:]); err != nil {
+			return err
+		}
+	}
+	if base != nil {
+		if err := do(`DELETE FROM snapshots WHERE pool_id=$1 AND kind='base'`, j.pool[:]); err != nil {
+			return err
+		}
+		b, err := json.Marshal(snapshotFiles{base.Files, base.Tips})
+		if err != nil {
+			return err
+		}
+		if err := do(`INSERT INTO snapshots (snapshot_id, repo_id, pool_id, kind, epoch, event_no, removal_no, files, bytes, created_at)
+			SELECT $1, repo_id, pool_id, 'base', $2, event_shown, removal_no, $3, $4, $5 FROM repos WHERE repo_id=$6 AND pool_id=$7`,
+			base.ID[:], base.Epoch, string(b), base.Size, now(), base.Repo[:], j.pool[:]); err != nil {
+			return err
+		}
+	}
+	return do(`UPDATE removals SET phase='open', last_error=NULL WHERE removal_id=$1`, j.id[:])
+}
+
+// RemovalOpened says that a repository has its new copy: git is open again.
+func (s *Store) RemovalOpened(ctx context.Context, removal, repo format.RowID) error {
+	err := s.removalTx(ctx, func(tx *sql.Tx) error { return s.openRepo(ctx, tx, removal, repo) })
+	if err == nil {
+		s.Wake(repo)
+	}
+	return err
+}
+
+// RemovalBuilt says that the new copy of a repository is complete.
+func (s *Store) RemovalBuilt(ctx context.Context, removal, repo format.RowID) error {
+	return s.update(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `UPDATE removal_repos SET state='built' WHERE removal_id=$1 AND repo_id=$2 AND state='closed'`,
+			removal[:], repo[:])
+		return err
+	})
+}
+
+// RemovalPhase moves a running removal to the next phase.
+func (s *Store) RemovalPhase(ctx context.Context, id format.RowID, from, to string) error {
+	return s.setPhase(ctx, id, from, to)
+}
+
+// RemovalFailed keeps the cause for removal_get, without any removed text.
+func (s *Store) RemovalFailed(ctx context.Context, id format.RowID, cause error) error {
+	j, err := s.loadJob(ctx, id)
+	if err != nil {
+		return err
+	}
+	text := string(j.ns.replace([]byte(cause.Error())))
+	err = s.update(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `UPDATE removals SET last_error=$1 WHERE removal_id=$2 AND state IN ('blocked','running')`,
+			text[:min(len(text), 4096)], id[:])
+		return err
+	})
+	return errors.Join(err, errors.New(text))
+}
+
+// Tag is the annotated tag with the new values, and the changeset it leads to.
+func (v *RemovalView) Tag(ctx context.Context, id format.ID) (*GitTag, format.ID, error) {
+	t, err := v.s.GitTag(ctx, v.pool, id)
+	if err != nil {
+		return nil, format.ID{}, err
+	}
+	if w := v.done[id]; w != nil {
+		t.Git = w.git
+	}
+	t.TargetGit, _ = v.Map(t.TargetGit)
+	return t, v.tags[id].changeset, nil
+}
+
+// RemovedContents gives the git ids of the contents that no new copy may have.
+func (s *Store) RemovedContents(ctx context.Context, removal format.RowID) (out []format.GitID, err error) {
+	err = each(ctx, s.db.Read, func(rows *sql.Rows) error {
+		var git []byte
+		err := rows.Scan(&git)
+		if err == nil {
+			out = append(out, format.GitID(git))
+		}
+		return err
+	}, `SELECT c.git_id FROM removal_targets t JOIN contents c ON c.pool_id=t.pool_id AND c.content_id=t.target_id
+		WHERE t.removal_id=$1 AND t.kind IN ('content','lfs')`, removal[:])
+	return out, err
+}
+
+// Known lists the changesets and tags of the view by their present git ids.
+func (v *RemovalView) Known() (out []KnownObject) {
+	for git, id := range v.byGit {
+		out = append(out, KnownObject{git, id})
+	}
+	return out
+}
+
+// KnownObject is one of them.
+type KnownObject struct {
+	Git format.GitID
+	ID  format.ID
+}
+
+// IsTag says whether the id is one of an annotated tag.
+func (v *RemovalView) IsTag(id format.ID) bool { return v.tags[id] != nil }

@@ -104,6 +104,11 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger, listening func(net.
 	if err := st.StartJobs(ctx); err != nil {
 		return err
 	}
+	// Before a request is answered: a database from before a removal brings
+	// the removed text back (removal.md, "Snapshots, backups and restore").
+	if err := st.RemovalRestore(ctx); err != nil {
+		return err
+	}
 	limiter := access.NewLimiter()
 	// run ends when the server cannot go on; jobs, git and the lease outlive ctx.
 	run, fail := context.WithCancelCause(context.WithoutCancel(ctx))
@@ -131,9 +136,12 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger, listening func(net.
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { answer(w, true) })
 	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) { answer(w, s.ready(r.Context())) })
 	mux.HandleFunc("GET /v1/signing_keys", signingKeys(d, limiter, cfg.Host(), log))
+	publicURL := strings.TrimSuffix(cfg.PublicURL, "/")
+	issuers := access.NewIssuers(cfg.Issuers, publicURL, nil)
+	signInRoutes(mux, d, limiter, issuers, publicURL, log)
 	mux.Handle("/", api.New(api.Config{DB: d, Store: st, Limiter: limiter, Key: key, Server: s.id, DataDir: cfg.DataDir, Log: log,
 		Copies: copies, CredentialKey: credentials, Importer: imports, Probe: imports.Probe,
-		PublicURL: strings.TrimSuffix(cfg.PublicURL, "/")}))
+		PublicURL: publicURL, Issuers: issuers}))
 	web := &http.Server{Handler: cfg.withCallerAddr(withFollowHook(mux, followHook(d, st, limiter, log))), ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout: time.Minute, // an upload moves it with each read
 		IdleTimeout: 2 * time.Minute, ErrorLog: slog.NewLogLogger(log.Handler(), slog.LevelWarn)}
@@ -159,12 +167,13 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger, listening func(net.
 	go func() {
 		defer close(jobsDone)
 		defer loseChecks(jobs, st, s.leased, log)()
-		runJobs(jobs, st, imports.Run, map[string]work{"repack": copies.Repack, "purge_repo": copies.Purge,
+		runJobs(jobs, st, imports.Run, copies.Removal, map[string]work{"repack": copies.Repack, "purge_repo": copies.Purge,
 			"base": copies.Base, "git_copy": copies.ForkCopy, "unborrow": copies.Unborrow}, s.leased, log)
 	}()
 	// After the homes are taken: the copies of this server that lack a move.
 	keptDone := make(chan struct{})
 	go func() { defer close(keptDone); copies.KeepCurrent(jobs) }()
+	go st.WatchRemovals(run)
 	go func() { defer close(leaseDone); s.keepLease(run, fail) }()
 	served := make(chan error, 2)
 	var overSSH *sshServer

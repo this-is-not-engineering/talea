@@ -28,8 +28,9 @@ type apiError struct {
 	RetryAfterMS int64          `json:"retry_after_ms,omitempty"`
 	Details      map[string]any `json:"details,omitempty"`
 
-	status int
-	cause  string // for the log only
+	status    int
+	cause     string // for the log only
+	challenge string // WWW-Authenticate in place of the plain one
 }
 
 func (e *apiError) Error() string { return e.Code + ": " + e.Message }
@@ -130,13 +131,25 @@ func (a *api) toError(st *request, err error) *apiError {
 	case errors.As(err, &moved) && codeOf(moved.Code) != "": // of MoveRefs and events
 		return coded(codeOf(moved.Code), moved.Message, moved.Details)
 	case errors.Is(err, access.ErrToken):
-		return unauthorized(access.ErrToken.Error())
+		e := unauthorized(access.ErrToken.Error())
+		var why *access.Refused
+		if errors.As(err, &why) {
+			e.cause = why.Reason
+		}
+		return e
 	case errors.As(err, &count):
 		return coded("rate_limited", fmt.Sprintf("the limit %s is %d", count.Limit, count.Max),
 			map[string]any{"limit": count.Limit, "max": count.Max})
 	case errors.As(err, &removed):
-		return coded("denied", "this content or name was removed from the server",
-			map[string]any{"reason": "removed", "removal_id": removed.Removal})
+		details := map[string]any{"reason": "removed", "removal_id": removed.Removal}
+		var paths []string
+		for _, p := range removed.Paths {
+			paths = append(paths, string(p))
+		}
+		if len(paths) > 0 {
+			details["paths"] = paths[:min(len(paths), 100)]
+		}
+		return coded("denied", "this content or name was removed from the server", details)
 	case errors.As(err, &short):
 		details := map[string]any{"reason": "not_full_id"}
 		if short.Full != (format.ID{}) {
@@ -154,7 +167,9 @@ func writeError(w http.ResponseWriter, e *apiError) {
 	if e.RetryAfterMS > 0 {
 		w.Header().Set("Retry-After", strconv.FormatInt((e.RetryAfterMS+999)/1000, 10))
 	}
-	if e.status == http.StatusUnauthorized {
+	if e.challenge != "" {
+		w.Header().Set("WWW-Authenticate", e.challenge)
+	} else if e.status == http.StatusUnauthorized {
 		w.Header().Set("WWW-Authenticate", "Bearer")
 	}
 	data, err := json.Marshal(map[string]*apiError{"error": e})

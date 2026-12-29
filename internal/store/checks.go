@@ -317,7 +317,7 @@ func (s *Store) CheckSet(ctx context.Context, c *access.Caller, in CheckSetInput
 		err = tx.QueryRowContext(ctx, reportCheck, repo.Access.ID[:], id[:], in.Name, repo.Pool[:], in.State,
 			cleanOutput(in.Output), t, c.Principal[:], orNull(c.TokenID)).Scan(&state)
 		if errors.Is(err, sql.ErrNoRows) {
-			return noMove(access.ErrConflict, map[string]any{"reason": "claimed"}, "another runner has %s now", in.Name)
+			return noMove(access.ErrConflict, map[string]any{"reason": "claimed"}, "another runner took %s after you", in.Name)
 		}
 		if err != nil || was == state { // a repeated report writes no event
 			return err

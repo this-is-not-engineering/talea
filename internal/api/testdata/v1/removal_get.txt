@@ -1,0 +1,42 @@
+POST /v1/removal_get
+{
+  "removal_id": "<row1>"
+}
+
+200
+Content-Type: application/json
+{
+  "removal_id": "<row1>",
+  "case_id": "<row2>",
+  "state": "blocked",
+  "phase": "ready",
+  "plan_id": "<id1>",
+  "reason": "ticket 1",
+  "created_at": <micros>,
+  "plan": {
+    "paths": [
+      {
+        "path": "key.txt",
+        "versions": 1,
+        "still_in": [
+          "ana/leaked:refs/heads/main"
+        ],
+        "repos": [
+          "ana/leaked"
+        ]
+      }
+    ],
+    "first": {
+      "changeset_id": "<id2>",
+      "committed_at": <micros>,
+      "author": "Ana Example \u003cana@example.com\u003e"
+    },
+    "drafts": 1,
+    "repositories": [
+      "ana/leaked"
+    ],
+    "git_ids": 1,
+    "signatures_lost": 1,
+    "estimated_seconds": 1
+  }
+}

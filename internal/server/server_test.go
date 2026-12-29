@@ -54,7 +54,8 @@ func TestConfig(t *testing.T) {
 	// The complete file of servers.md, with its default values.
 	if _, err := load(t, `{"data_dir":"/var/lib/talea","public_url":"https://tal.example","http_addr":"127.0.0.1:8080",
 		"tls":{"cert":"","key":""},"trusted_proxies":["127.0.0.1/32"],"ssh_addr":"","metrics_addr":"127.0.0.1:9464",
-		"database":"sqlite","contents":"disk","internal_addr":"","outgoing_hosts":[],"anonymous_read":false,"issuers":[]}`); err != nil {
+		"database":"sqlite","contents":"disk","internal_addr":"","outgoing_hosts":[],"anonymous_read":false,"issuers":[{"url":"https://login.example","mcp_audience":"https://tal.example/mcp",
+		"people":{"client_id":"tal","web_clients":["forge"],"sign_up":true}}]}`); err != nil {
 		t.Error(err)
 	}
 	const base = `"data_dir":"/d","public_url":"https://tal.example"`
@@ -64,7 +65,9 @@ func TestConfig(t *testing.T) {
 		`{` + base + `,"surprise":1}`, `{` + base + `}{}`, `{` + base + `,"tls":{"cert":"a"}}`,
 		`{` + base + `,"tls":{"ca":"a"}}`, `{` + base + `,"database":"mysql://x"}`, `{` + base + `,"trusted_proxies":["x"]}`,
 		`{` + base + `,"contents":{"bucket":"b"}}`, `{` + base + `,"internal_addr":"10.0.0.1:7443"}`,
-		`{` + base + `,"issuers":[{"url":"https://login.example"}]}`,
+		`{` + base + `,"issuers":[{"url":"http://login.example"}]}`,
+		`{` + base + `,"issuers":[{"url":"https://login.example","people":{}}]}`,
+		`{` + base + `,"issuers":[{"url":"https://login.example","secret":"x"}]}`,
 	} {
 		if _, err := load(t, text); err == nil {
 			t.Error("accepted", text)

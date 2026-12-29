@@ -7,5 +7,5 @@ tools/call check_set
 }
 
 200 isError=false
-== conflict: another runner has test now
+== conflict: another runner took test after you
 {"reason":"claimed"}
