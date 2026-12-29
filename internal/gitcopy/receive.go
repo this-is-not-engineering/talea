@@ -70,7 +70,8 @@ type pushRun struct {
 	mu      sync.Mutex
 	state   string // "new", "checking", "accepted", "done"
 	kept    []pushedKept
-	release func() // of the maintenance lock; nil: not taken
+	release func()         // of the maintenance lock; nil: not taken
+	hooks   sync.WaitGroup // the hook calls that work for this run
 }
 
 func (run *pushRun) advance(from, to string) bool {
@@ -338,6 +339,8 @@ func (c *Copies) receivePack(w http.ResponseWriter, r *http.Request) {
 
 	gitCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	// A check stops with git, also one whose git was killed.
+	run.ctx = gitCtx
 	out := &reply{w: w, rc: rc, cancel: cancel}
 	in := &feed{r: io.MultiReader(bytes.NewReader(head), body), rc: rc}
 	err = Run(gitCtx, Command{
@@ -373,14 +376,18 @@ func (c *Copies) startRun(run *pushRun) {
 	c.push.active[run.repo.Access.ID]++
 }
 
-// endRun forgets the run. A git that was stopped leaves its quarantine: after a
-// failed run it is deleted if no other push runs here, else when it is older
-// than any run.
+// endRun forgets the run, after the hook calls that still work for it: a move
+// goes on without its git, and needs the maintenance lock until it has ended.
+// A git that was stopped leaves its quarantine: after a failed run it is deleted
+// if no other push runs here, else when it is older than any run.
 func (c *Copies) endRun(run *pushRun, failed bool) {
+	c.push.mu.Lock()
+	delete(c.push.runs, run.id)
+	c.push.mu.Unlock()
+	run.hooks.Wait()
 	run.unlock()
 	c.push.mu.Lock()
 	defer c.push.mu.Unlock()
-	delete(c.push.runs, run.id)
 	id := run.repo.Access.ID
 	c.push.active[id]--
 	alone := c.push.active[id] == 0

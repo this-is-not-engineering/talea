@@ -124,6 +124,10 @@ func hookCall[In interface{ run() string }, Out any](c *Copies, f func(*pushRun,
 		}
 		c.push.mu.Lock()
 		run := c.push.runs[in.run()]
+		if run != nil {
+			run.hooks.Add(1)
+			defer run.hooks.Done()
+		}
 		c.push.mu.Unlock()
 		if run == nil {
 			http.Error(w, "no such run", http.StatusNotFound)

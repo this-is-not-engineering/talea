@@ -4,12 +4,16 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/this-is-not-engineering/talea/internal/format"
+	"github.com/this-is-not-engineering/talea/internal/store"
 )
 
 // A tree bomb names millions of paths in a few bytes: the paths that a token is
@@ -47,5 +51,38 @@ func TestCheckPathsBomb(t *testing.T) {
 	var no *Refused
 	if err := new(Copies).checkPaths(context.Background(), &pushRun{}, dir, commit, false); !errors.As(err, &no) {
 		t.Fatal(err)
+	}
+}
+
+// git can die while a hook call works, which may then take the maintenance lock:
+// the run ends only when the call has, or the lock would never be given back.
+func TestRunEndsAfterItsHooks(t *testing.T) {
+	c := &Copies{}
+	run := &pushRun{repo: &store.Repo{}, dir: t.TempDir(), state: "new"}
+	c.startRun(run)
+	started, let := make(chan struct{}), make(chan struct{})
+	call := hookCall(c, func(run *pushRun, _ preReceiveRequest) (preReceiveResponse, error) {
+		close(started)
+		<-let
+		run.mu.Lock()
+		run.release = func() {}
+		run.mu.Unlock()
+		return preReceiveResponse{}, nil
+	})
+	go call(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/pre-receive", strings.NewReader(`{"run_id":"`+run.id+`"}`)))
+	<-started
+	ended := make(chan struct{})
+	go func() { c.endRun(run, false); close(ended) }()
+	select {
+	case <-ended:
+		t.Error("the run ended under a hook call")
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(let)
+	<-ended
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	if run.release != nil {
+		t.Error("the lock of the run was not given back")
 	}
 }
