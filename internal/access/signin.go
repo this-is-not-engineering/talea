@@ -467,8 +467,8 @@ func (s *Issuers) Exchange(ctx context.Context, d *db.DB, in ExchangeInput) (New
 			if out, err = insertToken(ctx, tx, a.id, none, scope, in.Label, a.id, time.Now().Add(life)); err != nil {
 				return err
 			}
-			out.Account = a.name
-			return nil
+			out.Account, out.Principal = a.name, a.id
+			return recordExchange(ctx, tx, out, o, in)
 		})
 	})
 	if err != nil {
@@ -544,12 +544,25 @@ func jobToken(ctx context.Context, tx *sql.Tx, o *outside, in ExchangeInput, exp
 		if out, err = insertToken(ctx, tx, a.id, none, scope, in.Label, a.id, expires); err != nil {
 			return out, err
 		}
-		out.Account = a.name
-		return out, Record(ctx, tx, &Caller{Principal: a.id, TokenID: out.ID}, none, "token_exchange",
-			map[string]string{"as": a.name, "issuer": o.issuer.URL, "subject": o.subject})
+		out.Account, out.Principal = a.name, a.id
+		return out, recordExchange(ctx, tx, out, o, in)
 	}
 	return out, refused
 }
+
+// recordExchange writes the change of access, without the token of either side.
+func recordExchange(ctx context.Context, tx *sql.Tx, t NewToken, o *outside, in ExchangeInput) error {
+	in.Token = ""
+	return Record(ctx, tx, &Caller{Principal: t.Principal, TokenID: t.ID}, none, "token_exchange", struct {
+		ExchangeInput
+		Issuer  string `json:"issuer"`
+		Subject string `json:"subject"`
+	}{in, o.issuer.URL, o.subject})
+}
+
+// ResourceMetadataPath is where a server that takes access tokens on /mcp
+// publishes its protected resource metadata (RFC 9728).
+const ResourceMetadataPath = "/.well-known/oauth-protected-resource/mcp"
 
 // The rights that a scope of an access token can name.
 var oauthRights = []string{"read", "write", "land", "check_request"}

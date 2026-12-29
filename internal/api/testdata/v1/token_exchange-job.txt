@@ -1,0 +1,14 @@
+POST /v1/token_exchange
+{
+  "token": "<id token>",
+  "as": "ana.deploy"
+}
+
+200
+Content-Type: application/json
+{
+  "token": "<token1>",
+  "id": "<row1>",
+  "account": "ana.deploy",
+  "expires_at": <micros>
+}

@@ -1,0 +1,14 @@
+POST /v1/token_exchange
+{
+  "token": "<id token>",
+  "label": "web"
+}
+
+200
+Content-Type: application/json
+{
+  "token": "<token1>",
+  "id": "<row1>",
+  "account": "eve",
+  "expires_at": <micros>
+}

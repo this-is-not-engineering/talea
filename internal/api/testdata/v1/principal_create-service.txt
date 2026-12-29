@@ -1,0 +1,16 @@
+POST /v1/principal_create
+{
+  "kind": "service",
+  "name": "ana.deploy",
+  "display": ""
+}
+
+200
+Content-Type: application/json
+{
+  "id": "<row1>",
+  "kind": "service",
+  "name": "ana.deploy",
+  "display": "",
+  "disabled": false
+}

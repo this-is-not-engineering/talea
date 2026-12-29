@@ -62,6 +62,8 @@ func scrub(s string) string {
 		})
 	}
 	for _, r := range []struct{ pattern, with string }{
+		{`eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+`, "<id token>"},
+		{`(https://127\.0\.0\.1:)\d+`, "${1}<port>"},
 		{`\b[0-9a-f]{16}  `, "<short>  "},
 		{`\b\d{16}\b`, "<micros>"},
 		{`(changeset )[0-9a-f]{12}\b`, "${1}<short>"},
@@ -343,6 +345,21 @@ func TestGolden(t *testing.T) {
 		vars["key"] = text(out, "key_id")
 		v1("ssh_key_list", e.ana, "ssh_key_list", `{}`)
 		v1("ssh_key_revoke", e.ana, "ssh_key_revoke", `{"key_id":"$key"}`)
+
+		// Sign-in, with a fake issuer.
+		idp := taltest.NewIssuer(t)
+		e.a.Issuers = access.NewIssuers([]access.Issuer{{URL: idp.URL, People: &access.People{ClientID: "tal", SignUp: true}}},
+			"https://tal.example", idp.Transport())
+		vars["idp"] = idp.URL
+		vars["idtoken"] = idp.Token(obj{"sub": "1", "aud": "tal", "preferred_username": "eve"})
+		v1("token_exchange", "", "token_exchange", `{"token":"$idtoken","label":"web"}`)
+		v1("token_exchange-refused", "", "token_exchange", `{"token":"a.b.c"}`)
+		v1("principal_create-service", e.ana, "principal_create", `{"kind":"service","name":"ana.deploy","display":""}`)
+		v1("trust_set", e.ana, "trust_set", `{"service":"ana.deploy","issuer":"$idp","claims":{"repository_id":"7"},
+			"scope":[{"in":["ana/app"],"rights":["read"]}]}`)
+		v1("trust_list", e.ana, "trust_list", `{"service":"ana.deploy"}`)
+		vars["jobtoken"] = idp.Token(obj{"sub": "job", "aud": "https://tal.example", "repository_id": "7"})
+		v1("token_exchange-job", "", "token_exchange", `{"token":"$jobtoken","as":"ana.deploy"}`)
 
 		v1("lfs_missing", e.ana, "lfs_missing", `{"repo":"ana/app"}`)
 

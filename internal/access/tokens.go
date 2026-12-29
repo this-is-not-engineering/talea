@@ -37,6 +37,8 @@ type NewToken struct {
 	ID      format.RowID `json:"id"`
 	Account string       `json:"account"`
 	Expires time.Time    `json:"expires"`
+	// Of token_exchange, for the request log: the call came without a token.
+	Principal format.RowID `json:"-"`
 }
 
 func insertToken(ctx context.Context, tx *sql.Tx, principal, parent format.RowID, scope []ScopeItem, label string, by format.RowID, expires time.Time) (NewToken, error) {
