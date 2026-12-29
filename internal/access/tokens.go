@@ -505,12 +505,16 @@ func TokenRevoke(ctx context.Context, tx *sql.Tx, c *Caller, in TokenRevokeInput
 
 // left lists the live tokens of services that a person, or an agent of theirs,
 // made and that have no parent. Disabling the person does not stop them.
-// Trusts come with sign-in.
-func left(ctx context.Context, tx *sql.Tx, person format.RowID) ([]TokenInfo, error) {
+// Trusts come with sign-in. With org, only the services of that owner.
+func left(ctx context.Context, tx *sql.Tx, person, org format.RowID) ([]TokenInfo, error) {
+	args, of := []any{person[:], now()}, ""
+	if org != none {
+		args, of = append(args, org[:]), " AND a.owner_id = $3"
+	}
 	return query(ctx, tx, scanToken, tokenColumns+`WHERE a.kind = 'service' AND t.parent_id IS NULL
 		AND t.revoked_at IS NULL AND t.expires_at > $2
-		AND (t.created_by = $1 OR b.owner_id = $1 AND b.kind = 'agent')
-		ORDER BY t.created_at, t.token_id`, person[:], now())
+		AND (t.created_by = $1 OR b.owner_id = $1 AND b.kind = 'agent')`+of+`
+		ORDER BY t.created_at, t.token_id`, args...)
 }
 
 // WhoamiInput is the input of whoami. Repo is owner/name, or empty.

@@ -1,0 +1,13 @@
+POST /v1/member_set
+{
+  "group": "team",
+  "principal": "bob",
+  "remove": true
+}
+
+200
+Content-Type: application/json
+{
+  "group": "team",
+  "principal": "bob"
+}
