@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -365,34 +366,41 @@ func TestSwitch(t *testing.T) {
 		taltest.Git(t, forge, "config", "http.receivepack", "true")
 
 		// Somebody still writes on the forge: behind.
-		var once sync.Once
-		fault.Hook = func(point string) {
-			if point == "follow.moves_done" {
-				once.Do(func() { foreign(t, forge, "trunk") })
+		// One hook for the whole test: a sync of the copy may still run in the
+		// background and read fault.Hook.
+		var at atomic.Pointer[func(string)]
+		on := func(point string, do func()) {
+			f := func(p string) {
+				if p == point {
+					do()
+				}
+			}
+			at.Store(&f)
+		}
+		fault.Hook = func(p string) {
+			if f := at.Load(); f != nil {
+				(*f)(p)
 			}
 		}
 		t.Cleanup(func() { fault.Hook = nil })
+		var once sync.Once
+		on("follow.moves_done", func() { once.Do(func() { foreign(t, forge, "trunk") }) })
 		foreign(t, forge, "trunk")
 		f = e.switchTo(im, "ana/app", "out")
 		state("in", "following", f)
 		if p := problemOf(t, f); p.Switch == nil || p.Switch.Reason != "behind" || !slices.Equal(p.Switch.Refs, []string{"refs/heads/trunk"}) {
 			t.Fatalf("switch while somebody writes: %s", f.Problem)
 		}
-		fault.Hook = nil
 
 		// The server stops after the refs moved: the next try goes on from step 1.
 		foreign(t, forge, "trunk")
 		ctx, stop := context.WithCancel(bg)
-		fault.Hook = func(point string) {
-			if point == "follow.moves_done" {
-				stop()
-			}
-		}
+		on("follow.moves_done", stop)
 		e.must(ask("out"))
 		if err := e.job(ctx, im, "follow_switch"); !errors.Is(err, context.Canceled) {
 			t.Fatal(err)
 		}
-		fault.Hook = nil
+		at.Store(nil)
 		if f := e.follow("ana/app"); f.State != "switching" || f.Direction != "in" || e.repoNow("ana/app").Mode != "following" {
 			t.Fatalf("after the stop: %+v", f)
 		}
@@ -427,17 +435,13 @@ func TestSwitch(t *testing.T) {
 		// The server stops after the mode is following: nobody writes, and the
 		// next try ends it.
 		ctx, stop = context.WithCancel(bg)
-		fault.Hook = func(point string) {
-			if point == "follow.mode_set" {
-				stop()
-			}
-		}
+		on("follow.mode_set", stop)
 		_, token, err := e.s.FollowSwitch(bg, e.ana, store.FollowSwitchInput{Repo: "ana/app", Direction: "in"}, credentialKeyForTest)
 		e.must(err)
 		if err := e.job(ctx, im, "follow_switch"); !errors.Is(err, context.Canceled) {
 			t.Fatal(err)
 		}
-		fault.Hook = nil
+		at.Store(nil)
 		if f := e.follow("ana/app"); f.State != "switching" || f.Direction != "out" || e.repoNow("ana/app").Mode != "following" {
 			t.Fatalf("after the stop: %+v", f)
 		}
