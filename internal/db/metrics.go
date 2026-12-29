@@ -47,8 +47,9 @@ func histogram(name string, labels ...string) *Metric {
 	return metric(name, "histogram", []float64{0.001, 0.005, 0.02, 0.1, 0.5, 2, 10, 60}, labels...)
 }
 
-// The metrics of step 2 and of follows. Not here: tal_scanned_rows, and those of
-// checks, removals, object storage and several servers.
+// The metrics of step 2 and of follows; those of checks are in
+// metrics_checks.go. Not here: tal_scanned_rows, object storage and several
+// servers.
 var (
 	Requests          = counter("tal_requests_total", "op", "via", "code")
 	RequestSeconds    = histogram("tal_request_seconds", "op", "via")
