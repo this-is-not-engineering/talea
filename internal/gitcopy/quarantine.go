@@ -140,23 +140,21 @@ func (c *Copies) takeObjects(ctx context.Context, run *pushRun, name string, kep
 	if err := c.weigh(ctx, run, stage, sent); err != nil {
 		return err
 	}
-	// Git added these to complete a pack of differences: the client only named
-	// them, so it must be allowed to see each one.
-	if len(added) > 0 {
-		allowed, err := c.Store.Reachable(ctx, repo, added)
-		if err != nil {
-			return err
-		}
-		if i := slices.Index(allowed, false); i >= 0 {
-			return missingObject(added[i])
-		}
+	brought := make(map[format.GitID]bool, len(sent))
+	for _, id := range sent {
+		brought[id] = true
 	}
-
 	var tips []format.GitID
 	for _, k := range kept {
 		if k.fault == "" && !isZero(k.New) {
 			tips = append(tips, k.new)
 		}
+	}
+	// Git added the one list to complete a pack of differences, and the client
+	// only named the other: it must be allowed to see each, before anything is
+	// said about it.
+	if err := c.allowed(ctx, repo, brought, append(added, tips...)); err != nil {
+		return err
 	}
 	heads, err := commitsOf(ctx, stage, tips)
 	if err != nil {
@@ -166,7 +164,7 @@ func (c *Copies) takeObjects(ctx context.Context, run *pushRun, name string, kep
 	if err != nil {
 		return err
 	}
-	if err := c.checkAuthors(ctx, run, stage, sent, fresh); err != nil {
+	if err := c.checkAuthors(ctx, run, stage, brought, fresh); err != nil {
 		return err
 	}
 	ids, report, err := Convert(ctx, c.Store, repo, stage, sent, tips, ConvertOptions{Workers: 1, Batch: pushBatch})
@@ -418,7 +416,7 @@ func (c *Copies) newCommits(ctx context.Context, stage string, repo format.RowID
 
 // checkAuthors is step 4.6: the right to bring new commits, their committer
 // (access.md, "Emails and SSH keys") and the paths of the token.
-func (c *Copies) checkAuthors(ctx context.Context, run *pushRun, stage string, sent, fresh []format.GitID) error {
+func (c *Copies) checkAuthors(ctx context.Context, run *pushRun, stage string, brought map[format.GitID]bool, fresh []format.GitID) error {
 	if len(fresh) == 0 {
 		return nil
 	}
@@ -471,9 +469,12 @@ func (c *Copies) checkAuthors(ctx context.Context, run *pushRun, stage string, s
 		return err
 	}
 	defer git.close()
-	brought := make(map[format.GitID]bool, len(sent))
-	for _, id := range sent {
-		brought[id] = true
+	// The refusal of a path names what is inside a tree, also inside one that the
+	// new commit only names: all of that is asked for first.
+	if len(caller.Layers) > 0 {
+		if err := c.checkNamed(ctx, run, stage, brought, fresh); err != nil {
+			return err
+		}
 	}
 	for i, id := range fresh {
 		// The client only named it and may not see it: Convert refuses it, and
@@ -502,6 +503,53 @@ func (c *Copies) checkAuthors(ctx context.Context, run *pushRun, stage string, s
 		}
 	}
 	return nil
+}
+
+// allowed is the origin rule for objects of a push: each was brought, or the
+// repository may show it (git-side.md, step 4.4).
+func (c *Copies) allowed(ctx context.Context, repo format.RowID, brought map[format.GitID]bool, ids []format.GitID) error {
+	named := slices.DeleteFunc(slices.Clone(ids), func(id format.GitID) bool { return brought[id] })
+	if len(named) == 0 {
+		return nil
+	}
+	ok, err := c.Store.Reachable(ctx, repo, named)
+	if err != nil {
+		return err
+	}
+	if i := slices.Index(ok, false); i >= 0 {
+		return missingObject(named[i])
+	}
+	return nil
+}
+
+// checkNamed asks allowed about every commit, directory and file of the new
+// commits.
+func (c *Copies) checkNamed(ctx context.Context, run *pushRun, stage string, brought map[format.GitID]bool, fresh []format.GitID) error {
+	now, err := c.Store.RefsNow(ctx, run.repo.Access.ID)
+	if err != nil {
+		return err
+	}
+	var ask strings.Builder
+	for _, id := range fresh {
+		ask.WriteString(id.String() + "\n")
+	}
+	for _, ref := range now {
+		ask.WriteString("^" + ref.Under.String() + "\n")
+	}
+	var out bytes.Buffer
+	if err := Run(ctx, Command{GitDir: stage, Args: []string{"rev-list", "--objects", "--no-object-names", "--ignore-missing", "--stdin"},
+		Env: []string{"GIT_NO_REPLACE_OBJECTS=1"}, Stdin: strings.NewReader(ask.String()), Stdout: &out}); err != nil {
+		return err
+	}
+	var ids []format.GitID
+	for line := range strings.Lines(out.String()) {
+		var id format.GitID
+		if err := id.UnmarshalText([]byte(strings.TrimSuffix(line, "\n"))); err != nil {
+			return unavailable(err)
+		}
+		ids = append(ids, id)
+	}
+	return c.allowed(ctx, run.repo.Access.ID, brought, ids)
 }
 
 // committerOf is the address in the committer line of a commit.
