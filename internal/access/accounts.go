@@ -270,7 +270,7 @@ func PrincipalSet(ctx context.Context, d *db.DB, tx *sql.Tx, c *Caller, in Princ
 			return out, err
 		}
 		a.disabled = true
-		if out.Left, err = left(ctx, tx, a.id); err != nil {
+		if out.Left, err = left(ctx, tx, a.id, none); err != nil {
 			return out, err
 		}
 	case in.Disabled != nil:

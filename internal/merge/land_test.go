@@ -978,3 +978,36 @@ func TestLandOneFile(t *testing.T) {
 		e.shownAll()
 	})
 }
+
+// The work of a changeset below source can be dropped by a resolution or by
+// since. Its land must not answer "already" then.
+func TestLandFalseBelow(t *testing.T) {
+	each(t, func(t *testing.T, e *env) {
+		e.copies()
+		base := e.put(root, files{"f": lines(3, nil)})
+		e.land(landIn(base))
+		tip := e.land(landIn(e.put(base, files{"f": lines(3, map[int]string{2: "branch"})}))).New
+
+		// take: branch drops all of the lower changeset.
+		lower := e.put(base, files{"f": lines(3, map[int]string{2: "theirs"})})
+		upper := e.put(lower, files{"f": lines(3, map[int]string{2: "theirs"}), "g": "g\n"})
+		out := e.combine(upper, tip, Resolve{Path: "f", Take: "branch"})
+		e.land(landIn(out.Head))
+		e.refusedLandAfterDrafts(landIn(upper))
+
+		// since leaves the lower changeset out.
+		tip = e.tip("main")
+		lower = e.put(tip, files{"f": lines(3, map[int]string{2: "branch"}), "g": "g\n", "h": "h\n"})
+		upper = e.put(lower, files{"f": lines(3, map[int]string{2: "branch"}), "g": "g\n", "h": "h\n", "i": "i\n"})
+		other := e.land(landIn(e.put(tip, files{"f": lines(3, map[int]string{2: "branch"}), "g": "g\n", "o": "o\n"}))).New
+		call := rebase(upper, other)
+		call.Since = lower.String()
+		cut, err := e.run(e.ana, call)
+		e.must(err)
+		e.land(landIn(cut.Head))
+		if on := e.land(landIn(upper)); on.Already {
+			t.Errorf("already, but the work of the lower one is missing: %+v", on)
+		}
+		e.wantTree(e.tip("main"), files{"f": lines(3, map[int]string{2: "branch"}), "g": "g\n", "h": "h\n", "i": "i\n", "o": "o\n"})
+	})
+}
