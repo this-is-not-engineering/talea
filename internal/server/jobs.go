@@ -37,7 +37,7 @@ func runJobs(stop context.Context, s *store.Store, imports work, copies map[stri
 		case i >= jobRunners+importRunners:
 			kinds, run = slices.Sorted(maps.Keys(copies)), byKind(copies)
 		case i >= jobRunners:
-			kinds, run = []string{"import", "follow"}, imports
+			kinds, run = []string{"import", "follow", "follow_switch", "mirror"}, imports
 		}
 		wait.Go(func() {
 			for stop.Err() == nil {

@@ -169,13 +169,18 @@ func importRepo(ctx context.Context, tx *sql.Tx, c *access.Caller, name string, 
 	return repo, nil
 }
 
+// goodCredential says whether a credential has something, and only text.
+func goodCredential(c ImportCredential) bool {
+	return c.User+c.Password != "" && isText(c.User) && isText(c.Password)
+}
+
 // ImportStart is import_start: it writes the row and the job, and opens no
 // connection. key is credential_key.
 func (s *Store) ImportStart(ctx context.Context, c *access.Caller, in ImportStartInput, key []byte) (Import, error) {
 	if err := CheckImportURL(in.URL); err != nil {
 		return Import{}, err
 	}
-	if in.Credential != nil && (in.Credential.User+in.Credential.Password == "" || !isText(in.Credential.User) || !isText(in.Credential.Password)) {
+	if in.Credential != nil && !goodCredential(*in.Credential) {
 		return Import{}, fmt.Errorf("%w: credential is a user and a password", format.ErrInvalid)
 	}
 	return s.importStart(ctx, c, in.Repo, in.URL, in.Credential, key)

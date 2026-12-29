@@ -368,6 +368,9 @@ func TestGolden(t *testing.T) {
 		v1("follow_run", e.ana, "follow_run", `{"repo":"ana/followed"}`)
 		v1("follow_stop", e.ana, "follow_stop", `{"repo":"ana/followed"}`)
 		v1("follow_get-not_found", e.ana, "follow_get", `{"repo":"ana/followed"}`)
+		v1("follow_start-out", e.ana, "follow_start", strings.Replace(followed, `"in"`, `"out"`, 1))
+		v1("follow_switch", e.ana, "follow_switch", `{"repo":"ana/followed","direction":"in"}`)
+		v1("follow_switch-conflict", e.ana, "follow_switch", `{"repo":"ana/followed","direction":"in"}`)
 
 		// The bytes of every file go away: nothing about the disk reaches the caller.
 		e.must(filepath.WalkDir(e.dir, func(path string, d fs.DirEntry, err error) error {

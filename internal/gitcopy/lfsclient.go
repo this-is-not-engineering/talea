@@ -39,7 +39,7 @@ type rejected struct {
 	oid  format.ID
 }
 
-// lfsSource is the LFS server of one import.
+// lfsSource is the LFS server of one import, follow or mirror.
 type lfsSource struct {
 	x     *importRun
 	batch string // the address of the batch API
@@ -158,47 +158,51 @@ func (s *lfsSource) credential(h http.Header, host string) {
 	}
 }
 
-type lfsDownload struct {
-	lfsObject
-	Actions map[string]lfsAction `json:"actions"`
-}
-
-// fetch asks for one batch and downloads it. An error is a fault of this
-// server or a limit; what the source does not give goes into the report.
-func (s *lfsSource) fetch(ctx context.Context, list []store.MissingObject) error {
+// ask is the batch API. status is 0 when no answer came.
+func (s *lfsSource) ask(ctx context.Context, operation string, list []store.MissingObject) (objects []lfsAnswer, status int, err error) {
 	ask := struct {
 		Operation string      `json:"operation"`
 		Transfers []string    `json:"transfers"`
 		Objects   []lfsObject `json:"objects"`
 		HashAlgo  string      `json:"hash_algo"`
-	}{"download", []string{"basic"}, nil, "sha256"}
+	}{operation, []string{"basic"}, nil, "sha256"}
 	for _, o := range list {
 		ask.Objects = append(ask.Objects, lfsObject{o.OID.String(), o.Size})
 	}
 	body, err := json.Marshal(ask)
 	if err != nil {
-		return err
+		return nil, 0, err
 	}
-	var answer struct{ Objects []lfsDownload }
+	var answer struct{ Objects []lfsAnswer }
 	batch, cancel := context.WithTimeout(ctx, quiet)
 	defer cancel()
 	r, err := http.NewRequestWithContext(batch, "POST", s.batch, bytes.NewReader(body))
 	if err != nil {
-		return err
+		return nil, 0, err
 	}
 	r.Header.Set("Accept", lfsType)
 	r.Header.Set("Content-Type", lfsType)
 	s.credential(r.Header, r.URL.Host)
-	if res, err := s.http.Do(r); err == nil {
-		if res.StatusCode == http.StatusOK {
-			if json.NewDecoder(io.LimitReader(res.Body, lfsAnswerMax)).Decode(&answer) != nil {
-				answer.Objects = nil
-			}
-		}
-		res.Body.Close()
+	res, err := s.http.Do(r)
+	if err != nil {
+		return nil, 0, ctx.Err()
+	}
+	defer res.Body.Close()
+	if res.StatusCode == http.StatusOK && json.NewDecoder(io.LimitReader(res.Body, lfsAnswerMax)).Decode(&answer) != nil {
+		return nil, 0, nil
+	}
+	return answer.Objects, res.StatusCode, nil
+}
+
+// fetch asks for one batch and downloads it. An error is a fault of this
+// server or a limit; what the source does not give goes into the report.
+func (s *lfsSource) fetch(ctx context.Context, list []store.MissingObject) error {
+	answer, _, err := s.ask(ctx, "download", list)
+	if err != nil {
+		return err
 	}
 	links := map[string]lfsAction{}
-	for _, o := range answer.Objects {
+	for _, o := range answer {
 		if a, ok := o.Actions["download"]; ok {
 			links[o.OID] = a
 		}

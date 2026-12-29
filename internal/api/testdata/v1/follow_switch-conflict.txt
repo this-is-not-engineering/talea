@@ -1,0 +1,15 @@
+POST /v1/follow_switch
+{
+  "repo": "ana/followed",
+  "direction": "in"
+}
+
+409
+Content-Type: application/json
+{
+  "error": {
+    "code": "conflict",
+    "message": "the follow is switching its direction",
+    "retry": false
+  }
+}
