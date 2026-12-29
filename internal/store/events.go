@@ -331,7 +331,8 @@ func eventsOf(ctx context.Context, tx *sql.Tx, c *access.Caller, w watched, limi
 	if err != nil {
 		return nil, false, err
 	}
-	if r.Mode == "deleted" || r.Mode == "purging" {
+	// A deleted repository still gives its events, so that readers see the last.
+	if r.Mode == "purging" {
 		return nil, false, noRepo()
 	}
 	if err := access.Require(ctx, tx, c, access.Ask{Right: "read"}, &r.Access, r.Name); err != nil {
