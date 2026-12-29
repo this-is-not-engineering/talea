@@ -104,6 +104,7 @@ type combiner struct {
 	dir      string                     // for git merge-file; "": not made yet
 	files    int                        // texts merged
 	kept     int                        // bytes of merged text and hunks
+	partial  bool                       // work of source is left out or resolved
 }
 
 // link is one changeset of the chain.
@@ -189,6 +190,12 @@ func (x *combiner) chain(ctx context.Context, at *store.Readable, since, onto fo
 	for {
 		if since != (format.ID{}) {
 			if at.ID() == since {
+				// What since leaves behind is missing from the result.
+				has, err := x.there(ctx, since, onto, ref)
+				if err != nil {
+					return nil, err
+				}
+				x.partial = x.partial || !has
 				break
 			}
 		} else if there, err := x.there(ctx, at.ID(), onto, ref); err != nil {
@@ -267,12 +274,11 @@ func (x *combiner) replay(ctx context.Context, chain []link, tip *store.Readable
 		if err != nil {
 			return nil, err
 		}
-		resolved := 0
 		if i == 0 && len(x.o.Resolve) > 0 {
 			if err := x.resolve(ctx, st, tip, shape); err != nil {
 				return nil, err
 			}
-			resolved = len(x.o.Resolve)
+			x.partial = true
 			if shape, err = x.structural(ctx, st); err != nil {
 				return nil, err
 			}
@@ -300,6 +306,13 @@ func (x *combiner) replay(ctx context.Context, chain []link, tip *store.Readable
 		signature, err := access.Sign(x.o.Key, format.CommitBytes(root.GitID(), []format.GitID{headGit}, tail))
 		if err != nil {
 			return nil, err
+		}
+		// Once work is left out or resolved, this changeset and all above it may
+		// lack it. resolved_files above 0 keeps land from counting them for
+		// their sources (merging.md, "Security").
+		resolved := 0
+		if x.partial {
+			resolved = max(1, len(x.o.Resolve))
 		}
 		n := NewChangeset{From: []format.ID{id}, Resolved: resolved, root: root, Body: format.Changeset{
 			Parents: []format.ID{head}, Tail: format.AppendHeader(tail, "gpgsig", signature),
