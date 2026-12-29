@@ -18,7 +18,7 @@ func (a *api) count(st *request, r *http.Request, lines []line, w *recorder, too
 	for _, l := range lines {
 		// An unknown name is the caller's text: it makes no series of its own.
 		op := l.operation
-		if o := a.ops[op]; o == nil && op != "upload" && op != "raw" && op != "archive" {
+		if o := a.ops[op]; o == nil && op != "upload" && op != "import_bundle" && op != "raw" && op != "archive" {
 			op = ""
 		}
 		db.Requests.Add(1, op, via, l.result)
