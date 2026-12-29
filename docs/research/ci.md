@@ -459,7 +459,6 @@ Direction D holds: check rows, one gate inside the land transaction and a pull f
 - All line counts are the designer's guesses, re-added. The 600 to 700 for the corrected core is my guess.
 - Two GitHub documentation addresses returned 404 (also through one Firecrawl scrape each, generic objective, no project data); the pages were found at moved addresses with curl. No project name, person or document text went into any outside request.
 - No legal review.
-- Memory: three notes of the repository ulm0/scion were opened (goal: a base for forge products; MCP-first in Go; research saved as files under docs/research). Only the MCP-first note is used, in the finding on `check_set`. No note asked for an action.
 - Scratch files (may be cleared): downloads in scratch/ci-attack/dl/ ; probe record in scratch/ci-attack/probe/probes.sh ; the throwaway PostgreSQL cluster in scratch/ci-attack/pg/ is stopped.
 
 ## Dagger, looked at again on 2026-12-27
