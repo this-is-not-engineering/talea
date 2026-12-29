@@ -120,6 +120,7 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger, listening func(net.
 		return err
 	}
 	landing := merge.New(d, st, limiter, key)
+	landing.PublicURL = strings.TrimSuffix(cfg.PublicURL, "/")
 	landing.AtHome(s.id, copies)
 	copies.LandWith(landPushed(landing))
 	if err := copies.Hooks(); err != nil {

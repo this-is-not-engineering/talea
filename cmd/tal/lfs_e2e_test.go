@@ -84,7 +84,7 @@ func sameFiles(t *testing.T, dir string, want map[string]string) {
 
 func needLFS(t *testing.T) {
 	if _, err := exec.LookPath("git-lfs"); err != nil {
-		t.Skip("git-lfs is not installed; the routes are tested in internal/gitcopy")
+		t.Fatal("git-lfs is not installed")
 	}
 }
 

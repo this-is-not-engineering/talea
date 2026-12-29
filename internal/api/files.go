@@ -159,7 +159,9 @@ func (a *api) raw(w http.ResponseWriter, r *http.Request) {
 	}
 	if file != nil {
 		defer file.Close()
-		text, err = file.IsText()
+		if !file.LFS { // too large to be read for this alone
+			text, err = file.IsText()
+		}
 	}
 	if err != nil {
 		e := a.toError(st, err)

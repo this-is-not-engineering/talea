@@ -57,6 +57,16 @@ func TestReadPointers(t *testing.T) {
 			t.Errorf("%+v", object[1:])
 		}
 
+		// The pointer may claim another size than the object has: the size of
+		// what is read is that of the object.
+		wrong := string(format.FormatPointer(format.Pointer{OID: id, Size: 1}))
+		e.branch("ana/app", "refs/heads/wrong", e.commit(e.ana, "ana/app", content, "claim", map[string]string{"claim.bin": wrong}))
+		var claimed struct{ Files []file }
+		e.get(e.ana, "file_read", obj{"repo": "ana/app", "rev": "wrong", "lfs": true, "files": []obj{{"path": "claim.bin"}}}, &claimed)
+		if f := claimed.Files[0]; f.Text != large || f.Size != int64(len(large)) {
+			t.Errorf("a wrong claim: %+v", f)
+		}
+
 		missing := e.v1(e.ana, "lfs_missing", `{"repo":"ana/app"}`)
 		if missing.status != 200 || !strings.Contains(missing.body, strings.Repeat("ab", 32)) || !strings.Contains(missing.body, `"path":"gone.bin"`) ||
 			strings.Contains(missing.body, id.String()) || strings.Contains(missing.body, `"cursor"`) {
@@ -87,6 +97,10 @@ func TestReadPointers(t *testing.T) {
 		}
 		if a := raw("a.dat?lfs=true"); a.body != large || a.header.Get("ETag") != `"`+id.String()+`"` {
 			t.Errorf("raw of the object: %q %v", a.body, a.header)
+		}
+		// An object may have 5 GiB: it is not read to find out whether it is text.
+		if a := raw("a.dat?lfs=true"); a.header.Get("Content-Type") != "application/octet-stream" {
+			t.Errorf("raw of the object: %q", a.header.Get("Content-Type"))
 		}
 		if a := raw("gone.bin?lfs=true"); a.status != 404 || !strings.Contains(a.body, noObjectText) {
 			t.Errorf("raw of a missing object: %d %s", a.status, a.body)

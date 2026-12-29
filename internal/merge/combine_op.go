@@ -167,6 +167,11 @@ func (m *Merger) Combine(ctx context.Context, c *access.Caller, in Combine) (out
 	if err := m.spend(ctx, c, plan.charge); err != nil {
 		return out, err
 	}
+	if from != repo {
+		if err := m.takenPointers(ctx, repo, from, plan.Head(onto), plan.New); err != nil {
+			return out, err
+		}
+	}
 	if from != repo && len(plan.New) > 0 {
 		// A merge has source as a parent, so source must be of repo too.
 		if err := m.store.BringFork(ctx, c, repo.Pool, repo.Access.ID, from.Access.ID, source.ID(), how == Merge); err != nil {

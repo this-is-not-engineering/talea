@@ -326,9 +326,8 @@ func (l *lander) attempt(ctx context.Context) error {
 	if l.from != repo {
 		l.o.From, fork = l.from, &l.from.Access.ID
 		// The LFS objects go first: every changeset stored or landed below needs them.
-		// A merge has source as a parent, so source must be a draft of repo.
 		if !l.in.DryRun {
-			if err := l.m.store.BringFork(ctx, l.c, repo.Pool, repo.Access.ID, *fork, l.source.ID(), l.how == Merge); err != nil {
+			if err := l.m.store.BringFork(ctx, l.c, repo.Pool, repo.Access.ID, *fork, l.source.ID(), false); err != nil {
 				return err
 			}
 		}
@@ -358,6 +357,18 @@ func (l *lander) attempt(ctx context.Context) error {
 	}
 
 	head := plan.Head(onto)
+	if fork != nil {
+		if err := l.m.takenPointers(ctx, repo, l.from, head, plan.New); err != nil {
+			return err
+		}
+		// A merge has source as a parent, so source must be a draft of repo:
+		// only now, or a land from repo itself could take it unchecked.
+		if l.how == Merge && !l.in.DryRun {
+			if err := l.m.store.BringFork(ctx, l.c, repo.Pool, repo.Access.ID, *fork, l.source.ID(), true); err != nil {
+				return err
+			}
+		}
+	}
 	move := store.MoveCall{Repo: repo.Access.ID, Caller: l.c, Epoch: epoch, Via: "land",
 		RequestKey: l.in.RequestKey, Atomic: true,
 		Moves: []store.Move{{Ref: ref, Old: tip, New: &head, Land: &store.Landing{
@@ -530,6 +541,11 @@ func (l *lander) conflict(ctx context.Context, plan *Plan, conflict *Conflict, o
 		Onto: onto.String(), Message: l.in.Message}
 	var done []store.Pair
 	if !l.in.DryRun {
+		if l.from != l.repo {
+			if err := l.m.takenPointers(ctx, l.repo, l.from, plan.Head(onto), plan.New); err != nil {
+				return err
+			}
+		}
 		cleanup, err := l.m.storePlan(ctx, l.c, l.repo, l.how, onto, plan, "land", func(tx *sql.Tx) error {
 			_, err := landable(ctx, tx, l.c, l.repo.Access.ID.String(), l.in.Ref)
 			return err

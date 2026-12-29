@@ -119,6 +119,27 @@ func TestImportLFS(t *testing.T) {
 			t.Errorf("second run: %+v", report.LFS)
 		}
 
+		// A follow tries what is missing again, also when the source did not move.
+		const late = "comes later"
+		source2 := t.TempDir()
+		taltest.Git(t, source2, "init", "-q", "-b", "main")
+		if err := os.WriteFile(filepath.Join(source2, "a"), []byte(pointerFor(late)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		taltest.Git(t, source2, "add", "-A")
+		taltest.Git(t, source2, "commit", "-q", "-m", "late")
+		r.add(t, "late.git", source2)
+		following := e.repo("ana/following")
+		e.followStart("ana/following", r.URL+"/late.git", r.password)
+		wantFollow(t, e.followed(im, "ana/following"), "running", "")
+		mu.Lock()
+		have[oidOf(late)] = late
+		mu.Unlock()
+		wantFollow(t, e.followed(im, "ana/following"), "running", "")
+		if _, ok, err := e.s.ObjectReadable(bg, following, format.ID(sha256.Sum256([]byte(late)))); err != nil || !ok {
+			t.Error("a follow did not try again:", ok, err)
+		}
+
 		// .lfsconfig names another server: the objects stay there.
 		if err := os.WriteFile(filepath.Join(source, ".lfsconfig"), []byte("[lfs]\n\turl = https://lfs.example.com/a\n"), 0o600); err != nil {
 			t.Fatal(err)

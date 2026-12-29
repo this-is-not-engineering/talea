@@ -245,7 +245,11 @@ func (x *importRun) followRun(ctx context.Context, repo *store.Repo) (err error)
 	}
 	if equal {
 		x.report.Skipped = append(x.report.Skipped, passed...)
-		return x.Sync(ctx, x.j.Repo, math.MaxInt64)
+		if err := x.Sync(ctx, x.j.Repo, math.MaxInt64); err != nil {
+			return err
+		}
+		// What the source did not give last time.
+		return x.objects(ctx, listed)
 	}
 
 	// Steps 4 and 5.

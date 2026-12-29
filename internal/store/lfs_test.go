@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/this-is-not-engineering/talea/internal/access"
 	"github.com/this-is-not-engineering/talea/internal/format"
 )
 
@@ -167,7 +168,7 @@ func TestExpireObjects(t *testing.T) {
 		if _, err := s.Expire(ctx); err != nil {
 			t.Fatal(err)
 		}
-		if _, held, _ := s.ObjectHeld(ctx, repo, young); !held {
+		if one[int](t, s, `SELECT count(*) FROM lfs_objects WHERE oid=$1`, young[:]) != 1 {
 			t.Fatal("swept twice within a day")
 		}
 	})
@@ -201,6 +202,107 @@ func TestNewChangesetGivesObjects(t *testing.T) {
 		store(t, s, in)
 		if !readableObject(t, s, repo, other) {
 			t.Fatal("the uploaded object is not readable")
+		}
+	})
+}
+
+// removal.md, "Tests that prove it" 4: what a removal took out does not come
+// back, not as an object and not as an upload.
+func TestRemovedObjectStaysOut(t *testing.T) {
+	eachStore(t, func(t *testing.T, s *Store) {
+		repo, pool := newRepo(t, s, "a")
+		const data = "the removed large file"
+		oid, pointer := pointerTo(data)
+		up, err := s.Upload(ctx, repo, ana.Principal, strings.NewReader(data), int64(len(data)))
+		must(t, err)
+		up.Cleanup()
+		removal(t, s, pool, format.RowID{}, "done", "lfs", oid[:])
+
+		if _, err := s.PutObject(ctx, repo, ana.Principal, oid, strings.NewReader(data), int64(len(data))); !errors.Is(err, access.ErrDenied) {
+			t.Errorf("put: %v", err)
+		}
+		if _, err := s.Upload(ctx, repo, ana.Principal, strings.NewReader(data), int64(len(data))); !errors.Is(err, access.ErrDenied) {
+			t.Errorf("upload: %v", err)
+		}
+		bytes, err := content(s, repo, data)
+		must(t, err)
+		for name, o := range map[string]Object{"with the bytes": {ID: oid, Content: bytes}, "of an upload": {ID: oid}} {
+			in := input(t, s, repo, name, map[string]string{"one": pointer})
+			in.Objects = []Object{o}
+			if _, err := s.StoreChangeset(ctx, in); !errors.Is(err, access.ErrDenied) {
+				t.Errorf("changeset %s: %v", name, err)
+			}
+		}
+		if _, held, err := s.ObjectHeld(ctx, repo, oid); err != nil || held {
+			t.Error("held:", held, err)
+		}
+	})
+}
+
+// The sweep must not take an object between the pointer rule and the landing:
+// an old row that nothing reads is not held, and a new upload makes it young.
+func TestOldRowIsNotHeld(t *testing.T) {
+	eachStore(t, func(t *testing.T, s *Store) {
+		repo, _ := newRepo(t, s, "a")
+		const data = "sent twice"
+		oid, pointer := pointerTo(data)
+		parsed, _ := format.ParsePointer([]byte(pointer))
+		content, _ := format.HashContent([]byte(pointer))
+		old := func() {
+			exec(t, s, `UPDATE lfs_objects SET created_at=$1`, now()-(objectLife-sweepEvery).Microseconds()-1)
+		}
+		held := func() bool {
+			t.Helper()
+			_, held, err := s.ObjectHeld(ctx, repo, oid)
+			must(t, err)
+			list, err := s.MissingPointers(ctx, repo, format.RowID{}, []NewPointer{{Content: content, Pointer: parsed}})
+			must(t, err)
+			if held == (len(list) == 1) {
+				t.Fatal("batch and the pointer rule differ")
+			}
+			return held
+		}
+		put(t, s, repo, data)
+		old()
+		if held() {
+			t.Fatal("an old row that nothing reads is held")
+		}
+		put(t, s, repo, data)
+		if !held() {
+			t.Fatal("a second upload did not make the row young")
+		}
+		// A row that is read is held, whatever its age.
+		commit(t, s, repo, "add", map[string]string{"one": pointer, "two": pointer})
+		old()
+		if !held() {
+			t.Fatal("a readable row is not held")
+		}
+	})
+}
+
+// An import asks its source for what its own drafts name, not for those of
+// others.
+func TestMissingObjectsOfDrafts(t *testing.T) {
+	eachStore(t, func(t *testing.T, s *Store) {
+		repo, _ := newRepo(t, s, "a")
+		_, pointer := pointerTo("in a draft")
+		commit(t, s, repo, "add", map[string]string{"one": pointer})
+		missing := func() int {
+			t.Helper()
+			list, err := s.MissingObjects(ctx, repo, nil, 10, true)
+			must(t, err)
+			return len(list)
+		}
+		if n := missing(); n != 0 {
+			t.Fatal("the draft of a caller:", n)
+		}
+		exec(t, s, `UPDATE drafts SET principal_id=NULL`)
+		if n := missing(); n != 1 {
+			t.Fatal("the draft of an import:", n)
+		}
+		exec(t, s, `UPDATE drafts SET expires_at=0`)
+		if n := missing(); n != 0 {
+			t.Fatal("an expired draft:", n)
 		}
 	})
 }

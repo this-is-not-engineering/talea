@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/this-is-not-engineering/talea/internal/access"
 	"github.com/this-is-not-engineering/talea/internal/db"
 	"github.com/this-is-not-engineering/talea/internal/fault"
 	"github.com/this-is-not-engineering/talea/internal/format"
@@ -259,6 +260,9 @@ func (s *Store) Upload(ctx context.Context, repo, principal format.RowID, r io.R
 			if err := s.db.LockPool(ctx, tx, c.pool); err != nil {
 				return err
 			}
+			if err := keptOut(ctx, tx, c.pool, repo, c.ID); err != nil {
+				return err
+			}
 			used, err := s.insertContent(ctx, tx, c.pool, c)
 			if err != nil {
 				return err
@@ -273,6 +277,9 @@ func (s *Store) Upload(ctx context.Context, repo, principal format.RowID, r io.R
 		})
 	})
 	if err != nil {
+		if errors.Is(err, access.ErrDenied) {
+			removeFiles([]string{s.contentPath(c)})
+		}
 		return nil, err
 	}
 	return out, nil

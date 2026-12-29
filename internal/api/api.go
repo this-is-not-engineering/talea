@@ -83,6 +83,7 @@ func newAPI(c Config) *api {
 		ops: map[string]*operation{}, mux: http.NewServeMux(),
 		touched: map[format.RowID]time.Time{}, blocked: map[string]time.Time{}}
 	a.merge.AtHome(c.Server, c.Copies)
+	a.merge.PublicURL = c.PublicURL
 	for _, o := range operations() {
 		a.ops[o.name] = o
 	}

@@ -162,7 +162,7 @@ func (r *Reader) file(ctx context.Context, at *store.Readable, req FileReq, shar
 			id, size = f.LFS.OID, f.LFS.Size
 		}
 	}
-	content, _, err := r.store.OpenContent(ctx, at.Repo(), at.Pool(), id)
+	content, stored, err := r.store.OpenContent(ctx, at.Repo(), at.Pool(), id)
 	if errors.Is(err, store.ErrBlocked) {
 		f.Omitted = "blocked"
 		return f, used, nil
@@ -171,6 +171,7 @@ func (r *Reader) file(ctx context.Context, at *store.Readable, req FileReq, shar
 		return r.unreadable(ctx, f, err)
 	}
 	defer content.Close()
+	size = stored // a pointer only claims the size of its object
 	in := bufio.NewReaderSize(content, 64<<10)
 	if entry.Mode == format.ModeLink {
 		target, err := io.ReadAll(io.LimitReader(in, format.MaxPath+1))

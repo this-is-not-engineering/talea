@@ -22,6 +22,9 @@ const (
 	// A row without a pointer lives as long as a draft.
 	objectLife = draftLife
 	sweepEvery = 24 * time.Hour
+	// A row that nothing reads counts as held only until a sweep may take it,
+	// less a day for the call that relies on it.
+	heldLife = objectLife - sweepEvery
 )
 
 // namedByPointer is rule 2 of "Who may read an object" for the row l: a
@@ -61,8 +64,10 @@ func (s *Store) ObjectHeld(ctx context.Context, repo format.RowID, oid format.ID
 }
 
 func heldObject(ctx context.Context, q querier, repo format.RowID, oid format.ID) (int64, bool, error) {
-	return oneSize(ctx, q, `SELECT c.size FROM lfs_objects l JOIN contents c ON c.pool_id = l.pool_id AND c.content_id = l.oid
-		WHERE l.repo_id = $1 AND l.oid = $2`, repo[:], oid[:])
+	t := now()
+	return oneSize(ctx, q, `SELECT c2.size FROM lfs_objects l JOIN contents c2 ON c2.pool_id = l.pool_id AND c2.content_id = l.oid
+		WHERE l.repo_id = $1 AND l.oid = $2 AND (l.created_at > $3 OR `+fmt.Sprintf(namedByPointer, "$4")+`)`,
+		repo[:], oid[:], t-heldLife.Microseconds(), t)
 }
 
 // ObjectRemoved tells whether a removal keeps this object out.
@@ -89,6 +94,9 @@ func (s *Store) PutObject(ctx context.Context, repo, principal format.RowID, oid
 		if err := s.db.LockPool(ctx, tx, c.pool); err != nil {
 			return err
 		}
+		if err := keptOut(ctx, tx, c.pool, repo, oid); err != nil {
+			return err
+		}
 		used, err := s.insertContent(ctx, tx, c.pool, c)
 		if err != nil {
 			return err
@@ -99,14 +107,31 @@ func (s *Store) PutObject(ctx context.Context, repo, principal format.RowID, oid
 		return insertObject(ctx, tx, repo, c.pool, principal, oid)
 	})
 	if err != nil {
+		if errors.Is(err, access.ErrDenied) {
+			removeFiles([]string{s.contentPath(c)})
+		}
 		return nil, err
 	}
 	return func() { removeFiles(unused) }, nil
 }
 
+// keptOut refuses what a removal keeps out, in the transaction that would give
+// it to the repository.
+func keptOut(ctx context.Context, q querier, pool, repo format.RowID, id format.ID) error {
+	removal, found, err := targeted(ctx, q, pool, repo, id[:], "lfs", "content", true)
+	if err == nil && found {
+		err = &RemovedError{Removal: removal}
+	}
+	return err
+}
+
+// A row that is there gets young again: the sweep may not take what a call
+// relies on now.
+const young = ` ON CONFLICT (repo_id, oid) DO UPDATE SET created_at = excluded.created_at`
+
 func insertObject(ctx context.Context, tx *sql.Tx, repo, pool, principal format.RowID, oid format.ID) error {
 	_, err := tx.ExecContext(ctx, `INSERT INTO lfs_objects (repo_id, oid, pool_id, principal_id, created_at)
-		VALUES ($1,$2,$3,$4,$5) ON CONFLICT (repo_id, oid) DO NOTHING`, repo[:], oid[:], pool[:], principal[:], now())
+		VALUES ($1,$2,$3,$4,$5)`+young, repo[:], oid[:], pool[:], principal[:], now())
 	return err
 }
 
@@ -119,6 +144,9 @@ type Object struct {
 
 // giveObject writes the rows of one object of a new changeset.
 func (s *Store) giveObject(ctx context.Context, tx *sql.Tx, repo, pool format.RowID, c *access.Caller, o Object) (unused []string, err error) {
+	if err := keptOut(ctx, tx, pool, repo, o.ID); err != nil {
+		return nil, err
+	}
 	if o.Content != nil {
 		used, err := s.insertContent(ctx, tx, pool, o.Content)
 		if err != nil {
@@ -132,8 +160,7 @@ func (s *Store) giveObject(ctx context.Context, tx *sql.Tx, repo, pool format.Ro
 	t := now()
 	if _, err := tx.ExecContext(ctx, `INSERT INTO lfs_objects (repo_id, oid, pool_id, principal_id, created_at)
 		SELECT repo_id, content_id, pool_id, principal_id, $1 FROM uploads
-		WHERE repo_id=$2 AND content_id=$3 AND principal_id=$4 AND expires_at>$1
-		ON CONFLICT (repo_id, oid) DO NOTHING`, t, repo[:], o.ID[:], c.Principal[:]); err != nil {
+		WHERE repo_id=$2 AND content_id=$3 AND principal_id=$4 AND expires_at>$1`+young, t, repo[:], o.ID[:], c.Principal[:]); err != nil {
 		return nil, err
 	}
 	_, held, err := heldObject(ctx, tx, repo, o.ID)
@@ -204,12 +231,11 @@ func giveObjects(ctx context.Context, tx *sql.Tx, c *access.Caller, pool, repo, 
 		if known {
 			continue
 		}
+		// IN: one statement may not change a row twice.
 		if _, err := tx.ExecContext(ctx, `INSERT INTO lfs_objects (repo_id, oid, pool_id, principal_id, created_at)
-			SELECT $1, o.oid, o.pool_id, $2, $3 FROM changeset_files f
-			CROSS JOIN lfs_pointers p CROSS JOIN lfs_objects o
-			WHERE f.pool_id=$4 AND f.changeset_id=$5 AND p.pool_id=f.pool_id AND p.content_id=f.content_id
-			  AND o.repo_id=$6 AND o.oid=p.oid
-			ON CONFLICT (repo_id, oid) DO NOTHING`, repo[:], c.Principal[:], t, pool[:], at[:], from[:]); err != nil {
+			SELECT $1, o.oid, o.pool_id, $2, $3 FROM lfs_objects o
+			WHERE o.repo_id=$6 AND o.oid IN (SELECT p.oid FROM changeset_files f CROSS JOIN lfs_pointers p
+			  WHERE f.pool_id=$4 AND f.changeset_id=$5 AND p.pool_id=f.pool_id AND p.content_id=f.content_id)`+young, repo[:], c.Principal[:], t, pool[:], at[:], from[:]); err != nil {
 			return err
 		}
 		if err := each(ctx, tx, func(rows *sql.Rows) error {
@@ -236,7 +262,7 @@ func forkObjects(ctx context.Context, tx *sql.Tx, c *access.Caller, fork, source
 		    JOIN changeset_files cf ON cf.pool_id = p.pool_id AND cf.content_id = p.content_id
 		    JOIN changesets c ON c.pool_id = cf.pool_id AND c.changeset_id = cf.changeset_id
 		    JOIN reached r ON r.repo_id = $1 AND r.chain_id = c.chain_id AND r.depth >= c.depth
-		  WHERE p.pool_id = l.pool_id AND p.oid = l.oid)`, fork[:], c.Principal[:], now(), source[:])
+		  WHERE p.pool_id = l.pool_id AND p.oid = l.oid)`+young, fork[:], c.Principal[:], now(), source[:])
 	return err
 }
 
@@ -318,6 +344,15 @@ func (s *Store) Pointers(ctx context.Context, repo, pool format.RowID, contents 
 	return out, nil
 }
 
+// Reached tells whether a ref of repo reaches the changeset, or reached it.
+func (s *Store) Reached(ctx context.Context, repo format.RowID, id format.ID) (bool, error) {
+	_, found, err := oneSize(ctx, s.db.Read, `SELECT 1 FROM repos o
+		JOIN changesets c ON c.pool_id = o.pool_id AND c.changeset_id = $2
+		JOIN reached r ON r.repo_id = o.repo_id AND r.chain_id = c.chain_id AND r.depth >= c.depth
+		WHERE o.repo_id = $1`, repo[:], id[:])
+	return found, err
+}
+
 // MissingObject is one entry of lfs_missing.
 type MissingObject struct {
 	OID         format.ID `json:"oid"`
@@ -328,11 +363,12 @@ type MissingObject struct {
 
 // MissingObjects gives the pointers that the refs reach and whose object the
 // repository was not given, in the order of oid, from after on. drafts: those
-// of drafts too, for an import whose refs have not moved yet.
+// of the drafts of an import too, whose refs have not moved yet.
 func (s *Store) MissingObjects(ctx context.Context, repo format.RowID, after []byte, limit int, drafts bool) ([]MissingObject, error) {
 	held := `EXISTS (SELECT 1 FROM reached r WHERE r.repo_id = $1 AND r.chain_id = c.chain_id AND r.depth >= c.depth)`
-	if drafts {
-		held = `(` + held + ` OR EXISTS (SELECT 1 FROM drafts d WHERE d.repo_id = $1 AND d.changeset_id = c.changeset_id))`
+	if drafts { // an import has no principal on its drafts
+		held = `(` + held + fmt.Sprintf(` OR EXISTS (SELECT 1 FROM drafts d WHERE d.repo_id = $1 AND d.changeset_id = c.changeset_id
+			AND d.principal_id IS NULL AND d.expires_at > %d))`, now())
 	}
 	reachedPointer := ` FROM lfs_pointers p
 		JOIN changeset_files cf ON cf.pool_id = p.pool_id AND cf.content_id = p.content_id

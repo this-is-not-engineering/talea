@@ -4,6 +4,7 @@ package gitcopy
 // to get or put each object, and moves the bytes. The door is that of git.
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"database/sql"
@@ -14,6 +15,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"slices"
@@ -405,6 +407,9 @@ func (c *Copies) lfsPut(w http.ResponseWriter, r *http.Request) {
 		}
 		refuse(&refusal{status: http.StatusUnprocessableEntity, text: text, cause: err})
 		return
+	case errors.Is(err, access.ErrDenied): // a removal that began during the upload
+		refuse(&refusal{status: http.StatusGone, text: "removed by the operator"})
+		return
 	case err != nil:
 		refuse(busyRefusal(err))
 		return
@@ -455,11 +460,20 @@ func (c *Copies) sshAuthenticate(ctx context.Context, s *sshRun) int {
 	return 0
 }
 
-// LFSElsewhere tells whether this .lfsconfig file names another LFS server
-// (large-files.md, "The pointer rule").
-func LFSElsewhere(ctx context.Context, config []byte) (bool, error) {
-	url, err := lfsURL(ctx, config)
-	return url != "", err
+// LFSElsewhere tells whether this .lfsconfig file names an LFS server that is
+// not this one, at publicURL (large-files.md, "The pointer rule").
+func LFSElsewhere(ctx context.Context, config []byte, publicURL string) (bool, error) {
+	there, err := lfsURL(ctx, config)
+	if err != nil || there == "" {
+		return false, err
+	}
+	own, err := url.Parse(publicURL)
+	if err != nil {
+		return false, err
+	}
+	// An address that url cannot read, "git@host:path", counts as another one.
+	other, err := url.Parse(there)
+	return err != nil || !strings.EqualFold(other.Hostname(), own.Hostname()), nil
 }
 
 // lfsURL is lfs.url of a .lfsconfig file, "" if it has none. git reads it, as
@@ -487,6 +501,65 @@ func lfsURL(ctx context.Context, config []byte) (string, error) {
 	return string(bytes.TrimSpace(out.Bytes())), nil
 }
 
+// pushedFile is a file that a commit adds or changes, once for each content of
+// each commit.
+type pushedFile struct{ commit, blob, path string }
+
+// changed lists them. The list is read as git writes it, and ends at a commit
+// with more paths than one may change: a few trees can name a million.
+func changed(ctx context.Context, stage, commits string) (files []pushedFile, err error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	out, in := io.Pipe()
+	done := make(chan error, 1)
+	go func() {
+		// -m: a merge shows what differs from each parent.
+		err := Run(ctx, Command{GitDir: stage, Args: []string{"diff-tree", "--stdin", "-r", "-m", "--root", "-z", "--no-renames", "--diff-filter=AMT"},
+			Env: []string{"GIT_NO_REPLACE_OBJECTS=1"}, Stdin: strings.NewReader(commits), Stdout: in})
+		in.CloseWithError(err)
+		done <- err
+	}()
+	defer func() { // git stops before the stage is removed
+		cancel()
+		out.Close()
+		<-done
+	}()
+	tokens := bufio.NewScanner(out)
+	tokens.Buffer(nil, 1<<20)
+	tokens.Split(func(data []byte, eof bool) (int, []byte, error) {
+		if i := bytes.IndexByte(data, 0); i >= 0 {
+			return i + 1, data[:i], nil
+		}
+		return 0, nil, nil
+	})
+	var commit string
+	var listed int64
+	var meta []string // of the path that comes next
+	seen := map[[2]string]bool{}
+	for tokens.Scan() {
+		token := tokens.Text()
+		listed += int64(len(token)) + 1
+		switch {
+		case meta != nil:
+			if f := (pushedFile{commit, meta[3], token}); strings.HasPrefix(meta[1], "100") && !seen[[2]string{f.commit, f.blob}] {
+				seen[[2]string{f.commit, f.blob}] = true
+				files = append(files, f)
+			}
+			meta = nil
+		case strings.HasPrefix(token, ":"):
+			if meta = strings.Fields(token); len(meta) != 5 {
+				meta = nil
+			}
+		case token != "":
+			commit, listed = token, 0
+		}
+		if listed > maxDiff {
+			return nil, refused("Commit %s changes more paths than one commit may.", commit[:min(len(commit), 7)])
+		}
+	}
+	return files, tokens.Err()
+}
+
 // pushPointers is the pointer rule for a push: each pointer file that a new
 // commit adds or changes needs its object here, or a .lfsconfig in the tree of
 // that commit that names another server.
@@ -502,31 +575,9 @@ func (c *Copies) pushPointers(ctx context.Context, repo format.RowID, stage stri
 	for _, id := range fresh {
 		ask.WriteString(id.String() + "\n")
 	}
-	var diff bytes.Buffer
-	// -m: a merge shows what differs from each parent.
-	if err := git(&diff, ask.String(), "diff-tree", "--stdin", "-r", "-m", "--root", "-z", "--no-renames", "--diff-filter=AMT"); err != nil {
+	files, err := changed(ctx, stage, ask.String())
+	if err != nil || len(files) == 0 {
 		return err
-	}
-	type file struct{ commit, blob, path string }
-	var files []file
-	var commit string
-	seen := map[[2]string]bool{}
-	for tokens := strings.Split(diff.String(), "\x00"); len(tokens) > 0; tokens = tokens[1:] {
-		meta := strings.Fields(tokens[0])
-		switch {
-		case len(meta) == 0:
-		case !strings.HasPrefix(meta[0], ":"):
-			commit = meta[0]
-		case len(meta) == 5 && len(tokens) > 1:
-			tokens = tokens[1:]
-			if f := (file{commit, meta[3], tokens[0]}); strings.HasPrefix(meta[1], "100") && !seen[[2]string{f.blob, f.path}] {
-				seen[[2]string{f.blob, f.path}] = true
-				files = append(files, f)
-			}
-		}
-	}
-	if len(files) == 0 {
-		return nil
 	}
 	ask.Reset()
 	for _, f := range files {
@@ -542,7 +593,8 @@ func (c *Copies) pushPointers(ctx context.Context, repo format.RowID, stage stri
 	}
 	defer read.close()
 	var wanted []store.NewPointer
-	var in []string // the commit of each
+	var in []string                         // the commit of each
+	known := map[string]*store.NewPointer{} // by blob: each is read once
 	for i, line := range strings.Split(strings.TrimSuffix(sizes.String(), "\n"), "\n") {
 		answer := strings.Fields(line)
 		if len(answer) != 3 || i >= len(files) {
@@ -551,17 +603,24 @@ func (c *Copies) pushPointers(ctx context.Context, repo format.RowID, stage stri
 		if size, err := strconv.Atoi(answer[2]); err != nil || size >= 1024 {
 			continue
 		}
-		var blob format.GitID
-		if err := blob.UnmarshalText([]byte(files[i].blob)); err != nil {
-			return err
+		w, seen := known[files[i].blob]
+		if !seen {
+			var blob format.GitID
+			if err := blob.UnmarshalText([]byte(files[i].blob)); err != nil {
+				return err
+			}
+			_, data, err := read.read(blob, "blob", 1024)
+			if err != nil {
+				return err
+			}
+			if p, is := format.ParsePointer(data); is {
+				content, _ := format.HashContent(data)
+				w = &store.NewPointer{Content: content, Pointer: p}
+			}
+			known[files[i].blob] = w
 		}
-		_, data, err := read.read(blob, "blob", 1024)
-		if err != nil {
-			return err
-		}
-		if p, is := format.ParsePointer(data); is {
-			content, _ := format.HashContent(data)
-			wanted = append(wanted, store.NewPointer{Path: []byte(files[i].path), Content: content, Pointer: p})
+		if w != nil {
+			wanted = append(wanted, store.NewPointer{Path: []byte(files[i].path), Content: w.Content, Pointer: w.Pointer})
 			in = append(in, files[i].commit)
 		}
 	}
@@ -583,7 +642,7 @@ func (c *Copies) pushPointers(ctx context.Context, repo format.RowID, stage stri
 				var config bytes.Buffer
 				// A tree without the file is the common case.
 				if err := git(&config, "", "show", in[i]+":"+".lfsconfig"); err == nil && config.Len() <= 1<<20 {
-					if other, err = LFSElsewhere(ctx, config.Bytes()); err != nil {
+					if other, err = LFSElsewhere(ctx, config.Bytes(), c.PublicURL); err != nil {
 						return err
 					}
 				} else if ctx.Err() != nil {

@@ -21,6 +21,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/this-is-not-engineering/talea/internal/access"
 	"github.com/this-is-not-engineering/talea/internal/format"
 	"github.com/this-is-not-engineering/talea/internal/store"
 )
@@ -256,7 +257,7 @@ func (s *lfsSource) download(ctx context.Context, o store.MissingObject, link lf
 	body := &sent{r: &alive{res.Body, quietly}}
 	cleanup, err := x.Store.PutObject(ctx, x.j.Repo, x.row.Principal, o.OID, body, o.Size)
 	switch {
-	case body.err != nil || errors.Is(err, format.ErrInvalid):
+	case body.err != nil || errors.Is(err, format.ErrInvalid) || errors.Is(err, access.ErrDenied): // removed here
 		return false, nil
 	case err != nil:
 		return false, fmt.Errorf("lfs: %w", err)

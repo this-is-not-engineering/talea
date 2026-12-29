@@ -7,9 +7,13 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"github.com/this-is-not-engineering/talea/internal/taltest"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -178,4 +182,51 @@ func TestLFSRoutes(t *testing.T) {
 		status("put to an archive", e.lfs("PUT", more, e.token, strings.NewReader("more")), 403)
 		status("download from an archive", e.lfs("GET", object, e.token, nil), 200)
 	})
+}
+
+// A few small trees can name a million paths: the pointer rule must stop, and
+// not hold them all.
+func TestPushPointersTreeBomb(t *testing.T) {
+	dir := t.TempDir()
+	taltest.Git(t, dir, "init", "-q", "-b", "main")
+	for i := range 200 {
+		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("f%d", i)), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	taltest.Git(t, dir, "add", "-A")
+	taltest.Git(t, dir, "commit", "-q", "-m", "many")
+	var head format.GitID
+	if err := head.UnmarshalText([]byte(strings.TrimSpace(taltest.Git(t, dir, "rev-parse", "HEAD")))); err != nil {
+		t.Fatal(err)
+	}
+	git := filepath.Join(dir, ".git")
+	if err := (&Copies{}).pushPointers(bg, format.RowID{}, git, []format.GitID{head}); err != nil {
+		t.Fatal("a commit without a pointer:", err)
+	}
+	old := maxDiff
+	maxDiff = 1 << 10
+	defer func() { maxDiff = old }()
+	var no *Refused
+	if err := (&Copies{}).pushPointers(bg, format.RowID{}, git, []format.GitID{head}); !errors.As(err, &no) || !strings.Contains(no.Line, "more paths") {
+		t.Fatal(err)
+	}
+}
+
+// A .lfsconfig that names this server names no other one.
+func TestLFSElsewhere(t *testing.T) {
+	for url, want := range map[string]bool{
+		"": false, "https://lfs.example.org/a": true, "git@lfs.example.org:a": true,
+		"https://tal.example.com/ana/r.git/info/lfs": false, "https://TAL.example.com:443/x": false,
+		"ssh://git@tal.example.com/ana/r": false,
+	} {
+		config := ""
+		if url != "" {
+			config = "[lfs]\n\turl = " + url + "\n"
+		}
+		got, err := LFSElsewhere(bg, []byte(config), "https://tal.example.com")
+		if err != nil || got != want {
+			t.Errorf("%q: %v %v", url, got, err)
+		}
+	}
 }

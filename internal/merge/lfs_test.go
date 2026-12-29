@@ -4,6 +4,8 @@ package merge
 
 import (
 	"crypto/sha256"
+	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -93,13 +95,13 @@ func TestLandFromForkBringsObjects(t *testing.T) {
 		e.land(landIn(base))
 		_, err := e.s.RepoFork(ctx, e.ana, format.RowID{}, store.RepoForkInput{Repo: "ana/shop", To: "ana/fork"})
 		e.must(err)
-		for _, how := range []string{"exact", "squash"} {
+		for _, how := range []string{"exact", "squash", "merge"} {
 			data := "\x00bytes of " + how
 			c := in(base, text(how+".bin", data))
 			c.Repo = "ana/fork"
 			call := landIn(e.create(c).ChangesetID)
 			call.SourceRepo, call.How = "ana/fork", how
-			if how == "squash" {
+			if how != "exact" {
 				call.Message = how
 			}
 			oid := format.ID(sha256.Sum256([]byte(data)))
@@ -109,6 +111,86 @@ func TestLandFromForkBringsObjects(t *testing.T) {
 			e.land(call)
 			if _, ok, err := e.s.ObjectReadable(ctx, e.repo.ID, oid); err != nil || !ok {
 				t.Error(how, "after:", ok, err)
+			}
+		}
+	})
+}
+
+// large-files.md, "The pointer rule": it holds for what a combine or a land
+// takes from another repository.
+func TestPointerFromForkNeedsItsObject(t *testing.T) {
+	each(t, func(t *testing.T, e *env) {
+		e.copies()
+		base := e.put(root, files{"a": "a\n"})
+		e.land(landIn(base))
+		_, err := e.s.RepoFork(ctx, e.ana, format.RowID{}, store.RepoForkInput{Repo: "ana/shop", To: "ana/fork"})
+		e.must(err)
+		config := in(base, text(".lfsconfig", "[lfs]\n\turl = https://lfs.example.com/a\n"))
+		config.Repo = "ana/fork"
+		one := e.create(config).ChangesetID
+		pointer := in(one, text("big.bin", pointerText("nowhere")))
+		pointer.Repo = "ana/fork"
+		two := e.create(pointer).ChangesetID
+
+		// Without the changeset that brought .lfsconfig, the pointer has no server.
+		combine := Combine{Repo: "ana/shop", SourceRepo: "ana/fork", How: "pick", Source: two.String(), Since: one.String(), Onto: "main"}
+		var r *Error
+		if _, err := e.m.Combine(ctx, e.ana, combine); !errors.As(err, &r) || !errors.Is(err, format.ErrInvalid) || fmt.Sprint(r.Details["paths"]) != "[big.bin]" {
+			t.Errorf("combine: %v", err)
+		}
+		// With it, both go.
+		combine.Since = base.String()
+		if _, err := e.m.Combine(ctx, e.ana, combine); err != nil {
+			t.Error("combine of both:", err)
+		}
+
+		// With its own id: the object was here for the fork, and is gone.
+		upload := in(base, text("plain.bin", pointerText("nowhere else")), text(".lfsconfig", "[lfs]\n\turl = https://lfs.example.com/a\n"))
+		upload.Repo = "ana/fork"
+		three := e.create(upload).ChangesetID
+		gone := in(three, Change{Path: ".lfsconfig", Delete: true}, text("late.bin", pointerText("nowhere else")))
+		gone.Repo = "ana/fork"
+		e.refused(e.ana, gone, format.ErrInvalid)
+
+		// .lfsconfig that names this server is no other server.
+		e.m.PublicURL = "https://tal.example.com"
+		own := in(base, text(".lfsconfig", "[lfs]\n\turl = https://TAL.example.com:443/ana/shop.git/info/lfs\n"), text("x.bin", pointerText("nowhere")))
+		e.refused(e.ana, own, format.ErrInvalid)
+	})
+}
+
+// An exact land takes the changesets of a fork as they are: each needs its
+// object, also in a dry run.
+func TestExactLandFromForkNeedsItsObject(t *testing.T) {
+	each(t, func(t *testing.T, e *env) {
+		e.copies()
+		base := e.put(root, files{".gitattributes": "*.bin filter=lfs\n"})
+		e.land(landIn(base))
+		_, err := e.s.RepoFork(ctx, e.ana, format.RowID{}, store.RepoForkInput{Repo: "ana/shop", To: "ana/fork"})
+		e.must(err)
+		fork, err := e.s.OpenRepo(ctx, e.ana, "ana/fork", "read")
+		e.must(err)
+		c := in(base, text("big.bin", "bytes that expire"))
+		c.Repo = "ana/fork"
+		id := e.create(c).ChangesetID
+		_, err = e.d.Write.ExecContext(ctx, `DELETE FROM lfs_objects`)
+		e.must(err)
+		defer func() { // the content needs an owner again, for the check of the rows
+			const data = "bytes that expire"
+			cleanup, err := e.s.PutObject(ctx, fork.Access.ID, e.ana.Principal, sha256.Sum256([]byte(data)), strings.NewReader(data), int64(len(data)))
+			e.must(err)
+			cleanup()
+		}()
+		for _, how := range []string{"exact", "squash"} {
+			for _, dry := range []bool{true, false} {
+				call := landIn(id)
+				call.SourceRepo, call.How, call.DryRun = "ana/fork", how, dry
+				if how == "squash" {
+					call.Message = how
+				}
+				if _, err := e.m.Land(ctx, e.ana, call); !errors.Is(err, format.ErrInvalid) {
+					t.Error(how, dry, err)
+				}
 			}
 		}
 	})

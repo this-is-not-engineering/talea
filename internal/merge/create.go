@@ -60,6 +60,10 @@ type Merger struct {
 	server format.RowID
 	copies GitCopy
 	locks  sync.Map
+
+	// PublicURL is the address of this server: a .lfsconfig that names it
+	// names no other one.
+	PublicURL string
 }
 
 // New gives the merger of a server. key signs the commits that it writes.
@@ -1137,7 +1141,7 @@ func (k *call) lfsElsewhere(ctx context.Context) (bool, error) {
 	if b == nil {
 		return false, nil
 	}
-	return gitcopy.LFSElsewhere(ctx, b)
+	return gitcopy.LFSElsewhere(ctx, b, k.m.PublicURL)
 }
 
 // walk visits what is in a directory of the parent, one level or all.

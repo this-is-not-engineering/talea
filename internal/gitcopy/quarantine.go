@@ -171,6 +171,14 @@ func (c *Copies) takeObjects(ctx context.Context, run *pushRun, name string, kep
 		return err
 	}
 	if err := c.pushPointers(ctx, repo, stage, fresh); err != nil {
+		var no *Refused
+		if errors.As(err, &no) {
+			// It names paths: the caller must be allowed to see all of them,
+			// with a scope or without.
+			if hidden := c.checkNamed(ctx, run, stage, brought, fresh); hidden != nil {
+				return hidden
+			}
+		}
 		return err
 	}
 	ids, report, err := Convert(ctx, c.Store, repo, stage, sent, tips, ConvertOptions{Workers: 1, Batch: pushBatch})
