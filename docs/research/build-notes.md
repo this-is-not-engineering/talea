@@ -18,6 +18,14 @@ Found while the code was written, from 2026-12-29 on. Each line is a place where
 | `large-files.md` with `quality.md` | The rules for pointers refuse three forms that git-lfs accepts. The fuzz target wants the same verdict. | The rules of `large-files.md` |
 | `quality.md`, freeze | A new entry in a JSON list also changes the line before it. | Open, before the freeze |
 | `quality.md`, "Rows" | The damage for `parent_positions` hits the primary key when a changeset has two parents. | The test uses other rows |
+| `servers.md`, "Configuration" and "Start" | A second server with its contents on disk starts on the same PostgreSQL. A copied `data_dir` is not noticed while `addr` is empty. | Open |
+| `writing.md`, "Limits" | No limit for the depth of a path: 2,000 deep paths build millions of trees before a limit applies. `edits` can hold about 1 GiB in one call. | Open |
+| `storage.md`, "The storage part of a new changeset", step 9 | A parent draft can expire 24 hours before its child. | Open |
+| `storage.md`, "Backup and restore" | On PostgreSQL steps 3 and 4 are two transactions. After a crash between them, drop the database and restore again. | As the design says |
+| `storage.md`, "Backup and restore", step 5 | A restore over old `contents/` reports harmless files as faults. | Open |
+| `access.md`, `reading.md` | Nothing about `Origin`, JSON-RPC batches or a client that reads nothing. | Foreign origins without a token and all batches are refused. An answer without progress ends after 60 s. |
+| `events.md`, `reading.md` | No default `limit` for `repo_list` and `dir_list`, no text form for `changeset_get` and `dir_list`. | 100, at most 1,000. A short text form. |
+| `access.md`, "Records" | Unclear whether `repo_create` writes to `access_changes`. | It does not |
 
 ## Settled in the code
 
@@ -29,3 +37,5 @@ Found while the code was written, from 2026-12-29 on. Each line is a place where
 | `servers.md`, "Settings" | `attr.tree` for all git programs hides attributes from `check-attr`. | The attribute check runs without these settings |
 | `large-files.md`, "Attributes" | One shared empty repository needs a directory that the function does not get. | One for each call |
 | `large-files.md`, "Attributes" | A failure of git counts as `invalid`, also when the disk is full. | As the design says |
+| `access.md`, signatures | `x/crypto/ssh` is said to be there already, but it is not in `go.mod`. | The standard library |
+| `writing.md`, "From request to row" 8 | No rule for LFS paths before step 5. | Paths with `filter=lfs` and new pointers are refused |
