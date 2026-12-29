@@ -1,0 +1,253 @@
+// Command tal is the Talea server and its command line.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"os/signal"
+	"syscall"
+
+	"golang.org/x/sys/unix"
+
+	"github.com/this-is-not-engineering/talea/internal/db"
+	"github.com/this-is-not-engineering/talea/internal/server"
+	"github.com/this-is-not-engineering/talea/internal/store"
+)
+
+const usage = `usage: tal <command>
+
+On the machine of the server, each with [--config file]:
+  serve
+  admin init --name <account>
+  admin key-new
+  admin key-revoke <public key or SHA256 fingerprint>
+  backup <dir>
+  restore <dir>
+  verify [--rebuild]
+  db restored
+
+With TAL_SERVER and TAL_TOKEN:
+  upload <repo> <file>
+  cat <repo> <path> [--rev <rev>]
+  ls <repo> [<path>] [--rev <rev>] [--glob <glob>] [--json]
+  show <repo> [<rev>] [--json]
+  changeset create <repo> --parent <id|none> (-m <text> | -F <file>)
+      [--put <path>[=<file>]]... [--delete <path>]... [--input <file.json|->] [--json]
+  mcp
+`
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stop()
+	// A second signal ends the process at once.
+	context.AfterFunc(ctx, stop)
+	err := run(ctx, os.Args[1:])
+	switch {
+	case err == nil:
+	case errors.Is(err, errUsage):
+		fmt.Fprintf(os.Stderr, "%v\n\n%s", err, usage)
+		os.Exit(2)
+	default:
+		fmt.Fprintln(os.Stderr, "tal:", err)
+		os.Exit(1)
+	}
+}
+
+var errUsage = errors.New("tal: wrong arguments")
+
+// command is the parsed rest of a command line.
+type command struct {
+	*flag.FlagSet
+	args []string
+}
+
+func newCommand(name string) *command {
+	f := flag.NewFlagSet("tal "+name, flag.ContinueOnError)
+	f.SetOutput(io.Discard)
+	return &command{FlagSet: f}
+}
+
+// parse takes flags before, between and after the arguments, and wants between
+// least and most arguments.
+func (c *command) parse(args []string, least, most int) error {
+	for {
+		if err := c.Parse(args); err != nil {
+			return fmt.Errorf("%w: %s: %v", errUsage, c.Name(), err)
+		}
+		if c.NArg() == 0 {
+			break
+		}
+		c.args = append(c.args, c.Arg(0))
+		args = c.Args()[1:]
+	}
+	if len(c.args) < least || len(c.args) > most {
+		return fmt.Errorf("%w: %s", errUsage, c.Name())
+	}
+	return nil
+}
+
+// arg is the n-th argument, or "".
+func (c *command) arg(n int) string {
+	if n < len(c.args) {
+		return c.args[n]
+	}
+	return ""
+}
+
+func run(ctx context.Context, args []string) error {
+	if len(args) == 0 {
+		return errUsage
+	}
+	name, rest := args[0], args[1:]
+	if (name == "admin" || name == "db" || name == "changeset") && len(rest) > 0 {
+		name, rest = name+" "+rest[0], rest[1:]
+	}
+	switch name {
+	case "serve", "admin init", "admin key-new", "admin key-revoke", "backup", "restore", "verify", "db restored":
+		return local(ctx, name, rest)
+	case "upload":
+		return upload(ctx, rest)
+	case "cat":
+		return cat(ctx, rest)
+	case "ls":
+		return ls(ctx, rest)
+	case "show":
+		return show(ctx, rest)
+	case "changeset create":
+		return changesetCreate(ctx, rest)
+	case "mcp":
+		return mcpProxy(ctx, rest, os.Stdin, os.Stdout)
+	case "help", "-h", "--help":
+		fmt.Print(usage)
+		return nil
+	}
+	return fmt.Errorf("%w: no command %q", errUsage, name)
+}
+
+// local runs the commands that read the configuration and work on the files and
+// the database.
+func local(ctx context.Context, name string, args []string) error {
+	c := newCommand(name)
+	config := c.String("config", server.DefaultConfig, "")
+	var account *string
+	var rebuild *bool
+	want := 0
+	switch name {
+	case "admin init":
+		account = c.String("name", "", "")
+	case "verify":
+		rebuild = c.Bool("rebuild", false, "")
+	case "backup", "restore", "admin key-revoke":
+		want = 1
+	}
+	if err := c.parse(args, want, want); err != nil {
+		return err
+	}
+	if account != nil && *account == "" {
+		return fmt.Errorf("%w: admin init needs --name", errUsage)
+	}
+	cfg, err := server.Load(*config)
+	if err != nil {
+		return err
+	}
+	switch name {
+	case "serve":
+		log := slog.New(slog.NewJSONHandler(os.Stderr, nil))
+		slog.SetDefault(log)
+		// A git program of this account cannot then read the memory of the
+		// server, where the passwords are (servers.md, "Security").
+		if err := unix.Prctl(unix.PR_SET_DUMPABLE, 0, 0, 0, 0); err != nil {
+			return err
+		}
+		return server.Run(ctx, cfg, log, nil)
+	case "admin init":
+		token, noSigningKey, err := server.Init(ctx, cfg, *account)
+		if err != nil {
+			return err
+		}
+		if noSigningKey {
+			fmt.Fprintln(os.Stderr, "The database knows a signing key, and keys/signing_key is missing. None was made: "+
+				"copy the file back, or run tal admin key-new.")
+		}
+		fmt.Fprintln(os.Stderr, "The token of "+*account+", valid for 90 days and shown this once:")
+		fmt.Println(token)
+		return nil
+	case "admin key-new":
+		if err := server.KeyNew(cfg); err != nil {
+			return err
+		}
+		fmt.Println("A new keys/signing_key is written. Restart the server.")
+		return nil
+	case "admin key-revoke":
+		return server.KeyRevoke(ctx, cfg, c.arg(0))
+	}
+	if err := server.CheckOwner(cfg.DataDir); err != nil {
+		return err
+	}
+	switch name {
+	case "restore":
+		// The server is stopped: it holds this lock while it runs.
+		lock, err := server.Lock(cfg.DataDir, 0)
+		if err != nil {
+			return err
+		}
+		defer lock.Close()
+		sum, err := store.Restore(ctx, cfg.DSN(), cfg.DataDir, c.arg(0), printFault)
+		return verified(sum, err)
+	case "db restored":
+		lock, err := server.Lock(cfg.DataDir, 0)
+		if err != nil {
+			return err
+		}
+		defer lock.Close()
+	}
+	// SQLite would make an empty database of a missing file.
+	if cfg.Database == "sqlite" {
+		if _, err := os.Stat(cfg.DSN()); err != nil {
+			return fmt.Errorf("no database: %w", err)
+		}
+	}
+	d, err := db.Open(ctx, cfg.DSN())
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	s := store.New(d, cfg.DataDir)
+	switch name {
+	case "backup":
+		path, err := s.Backup(ctx, cfg.DSN(), c.arg(0))
+		if err != nil {
+			return err
+		}
+		fmt.Println(path)
+		fmt.Fprintln(os.Stderr, "keys/ is not in the backup: keep a copy of it in another place.")
+		return nil
+	case "verify":
+		sum, err := s.Verify(ctx, *rebuild, printFault)
+		return verified(sum, err)
+	default: // db restored
+		return s.DBRestored(ctx)
+	}
+}
+
+func printFault(f store.Fault) { json.NewEncoder(os.Stdout).Encode(f) }
+
+// verified prints the counts after the faults. A fault gives the exit code 1.
+func verified(sum store.Summary, err error) error {
+	if err != nil {
+		return err
+	}
+	if err := json.NewEncoder(os.Stdout).Encode(sum); err != nil {
+		return err
+	}
+	if sum.Faults > 0 {
+		return fmt.Errorf("%d faults", sum.Faults)
+	}
+	return nil
+}
