@@ -1135,6 +1135,8 @@ func TestCopyForkBorrows(t *testing.T) {
 		secret := e.commit(source, "secret", map[string]string{"key": "hunter2\n"}, base)
 		e.set(source, "refs/heads/secret", format.ID{}, secret)
 		hidden := e.git(secret, source)
+		dev := e.commit(source, "dev", map[string]string{"a": "dev\n"}, base)
+		e.set(source, "refs/heads/dev", format.ID{}, dev)
 
 		run := func(kind string) {
 			t.Helper()
@@ -1168,7 +1170,7 @@ func TestCopyForkBorrows(t *testing.T) {
 		run("git_copy")
 		last, shown, _, err := e.s.Hidden(bg, first)
 		e.must(err)
-		if shown != last || last != 3 {
+		if shown != last || last != 4 {
 			t.Errorf("events shown to %d of %d", shown, last)
 		}
 		dir := e.copyDir(first)
@@ -1220,7 +1222,12 @@ func TestCopyForkBorrows(t *testing.T) {
 		// A fetch that began before a branch went still finds what it reads.
 		side := e.commit(second, "side", map[string]string{"a": "side\n"}, commit)
 		e.set(second, "refs/heads/side", format.ID{}, side)
-		sideGit := e.git(side, second)
+		// And one on a commit that only the base holds, once dev has left it.
+		young := e.commit(second, "young", map[string]string{"a": "young\n"}, dev)
+		e.set(second, "refs/heads/young", format.ID{}, young)
+		youngGit := e.git(young, second)
+		e.set(second, "refs/heads/dev", dev, format.ID{})
+		e.set(second, "refs/heads/young", young, format.ID{})
 		_, err = e.c.Open(bg, second)
 		e.must(err)
 		done := e.c.Reading(second)
@@ -1244,12 +1251,16 @@ func TestCopyForkBorrows(t *testing.T) {
 		}
 		done()
 		<-ran
-		trimmed(t, other, "cat-file", "-e", sideGit)
 		if _, err := os.Stat(filepath.Join(other, "objects", "info", "alternates")); !errors.Is(err, fs.ErrNotExist) {
 			t.Error("still borrows:", err)
 		}
 		fsck(t, other)
-		taltest.Git(t, t.TempDir(), "clone", "--quiet", e.url(name), "c")
+		again := t.TempDir()
+		taltest.Git(t, again, "clone", "--quiet", e.url(name), "c")
+		// A commit that the copy still serves comes with its history.
+		if out, err := stock(t, filepath.Join(again, "c"), "fetch", "origin", youngGit); err != nil {
+			t.Error("fetch a commit that left its branch:", out)
+		}
 
 		// A base without a row goes once no copy borrows from it.
 		bases := func() int {

@@ -247,9 +247,13 @@ func (c *Copies) Unborrow(ctx context.Context, j *store.Job) (time.Duration, err
 	if _, err := os.Stat(alternates); errors.Is(err, fs.ErrNotExist) {
 		return store.Once, nil
 	}
-	// Without -l, so that the borrowed objects come into the new pack. What no
-	// ref reaches stays for a day, as in a repack.
-	if err := c.maintain(ctx, dir, "repack", "--cruft", "--cruft-expiration=1.day.ago", "-d", "-q"); err != nil {
+	// Without -l, so that the borrowed objects come into the new pack. No cruft
+	// pack: it keeps a young commit without a parent that only the base has.
+	if err := c.maintain(ctx, dir, "repack", "-a", "-d", "-q"); err != nil {
+		return 0, err
+	}
+	// A graph from before may name what is dropped here.
+	if err := c.maintain(ctx, dir, "commit-graph", "write", "--reachable", "--no-progress"); err != nil {
 		return 0, err
 	}
 	if err := os.Remove(alternates); err != nil {
