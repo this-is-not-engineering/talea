@@ -46,6 +46,15 @@ Found while the code was written, from 2026-12-29 on. Each line is a place where
 | `events.md` | A change of a grant writes no event. | Open |
 | `access.md`, "SSH keys" | No proof that the person has the private key. Whoever registers the public key of somebody else first gets that person's SSH sessions in the own account. | Open |
 | `access.md`, "SSH keys" | A revoked or expired key cannot be registered again for 400 days. A git-lfs token can live one hour longer than its key. | Open |
+| `git-side.md` and `servers.md`, memory | The limit of memory for requests is for each account. Many accounts or addresses together have none. A pack of millions of objects is listed in memory before a limit counts it. | Open, medium |
+| `checks.md`, "Data" | Runner A loses its lease, B takes the check and reports `fail`; a late `pass` of A replaces it and the branch can move. | As the design says. Open, medium |
+| `servers.md`, "Repack and prune", with `events.md` | A push that renames a branch beside a full repack can leave the git copy without its objects. The rows keep them, so the copy can be built again. | Open, medium |
+| `servers.md`, "Repack and prune" | Nothing protected a running clone, push or import from a prune. | A full repack waits for the runs before it |
+| `git-side.md`, "Security" | Who may push can learn whether the shared store has an object: git answers for unknown ids before the hook. | Open, low |
+| `events.md`, "The incoming hook" | `/hooks/follow/<token>` has the form of a git path of a repository `hooks/follow`. | Routed first |
+| `events.md`, follow, step 3 | A source whose refs are all skipped is not covered. It would delete every branch here. | Treated as empty, the follow stops |
+| `internal.proto` | The hooks are defined as gRPC. | JSON over the unix socket, without a generated client |
+| `checks.md` | `land` as a dry run says to wait for checks that it did not request. | Open, low |
 
 ## Settled in the code
 
