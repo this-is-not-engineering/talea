@@ -3355,9 +3355,13 @@
                     "type": "string",
                     "description": "changeset id"
                   },
+                  "source_repo": {
+                    "type": "string",
+                    "description": "the fork that holds source"
+                  },
                   "how": {
                     "type": "string",
-                    "description": "rebase (default) or exact"
+                    "description": "rebase (default), merge, squash or exact"
                   },
                   "message": {
                     "type": "string"

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"os"
@@ -132,7 +133,8 @@ func printDiff(out read.DiffOutput, stat bool) {
 // landCommand puts a changeset on a branch.
 func landCommand(ctx context.Context, args []string) error {
 	f := newCommand("land")
-	to, how := f.String("to", "", ""), f.String("how", "", "")
+	to, how, message := f.String("to", "", ""), f.String("how", "", ""), f.String("m", "", "")
+	source := f.String("source-repo", "", "")
 	dry, asJSON := f.Bool("dry-run", false, ""), f.Bool("json", false, "")
 	if err := f.parse(args, 2, 2); err != nil {
 		return err
@@ -141,8 +143,8 @@ func landCommand(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	in := merge.Land{Repo: f.arg(0), Ref: *to, How: *how, DryRun: *dry}
-	if in.Source, err = c.changeset(ctx, "the source", in.Repo, f.arg(1)); err != nil {
+	in := merge.Land{Repo: f.arg(0), Ref: *to, How: *how, Message: *message, DryRun: *dry, SourceRepo: *source}
+	if in.Source, err = c.changeset(ctx, "the source", cmp.Or(*source, in.Repo), f.arg(1)); err != nil {
 		return err
 	}
 	if in.Ref == "" {
