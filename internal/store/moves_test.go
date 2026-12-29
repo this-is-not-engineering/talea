@@ -629,7 +629,7 @@ func TestDefaultBranchFollows(t *testing.T) {
 		got, err := s.Events(ctx, ana, EventsInput{Repo: "ana/first"})
 		must(t, err)
 		want := `{"change":"default_branch","from":"refs/heads/main","to":"refs/heads/master"}`
-		if n := len(got.Events); n != 2 || string(got.Events[1].Data) != want || got.Events[1].Kind != "repo" {
+		if n := len(got.Events); n != 3 || string(got.Events[2].Data) != want || got.Events[2].Kind != "repo" {
 			t.Errorf("events: %+v", got.Events)
 		}
 		noFaults(t, s)
