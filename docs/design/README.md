@@ -2,7 +2,7 @@
 
 The detailed design of the server, one file per part. `../proposal.md` is the short version for discussion. `../research/` holds the sources and the reasoning behind the choices. Where they differ, the files here win.
 
-Nothing is built. Many claims were tried with small programs; each file ends with what was checked and what was not.
+The code is being written, see `../research/build-notes.md`; nothing runs as a server yet. Many claims were tried with small programs; each file ends with what was checked and what was not.
 
 ## The parts
 

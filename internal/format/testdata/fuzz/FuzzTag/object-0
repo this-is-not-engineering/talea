@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("object 803ac3dd0c509a9a4c33e85feba8996378c12705\ntype commit\ntag v1\ntagger T <t@example.com> 1700000000 +0000\n\nversion 1\n")

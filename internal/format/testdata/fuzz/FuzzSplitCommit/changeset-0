@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("tree 42e6c6be0c4bb498b062d31e4c5c4b4f41e061b4\nauthor A U Thor <author@example.com> 1700000000 +0100\ncommitter C O Mitter <committer@example.com> 1700000000 +0100\n\nfirst\n")
