@@ -471,9 +471,17 @@ func LFSElsewhere(ctx context.Context, config []byte, publicURL string) (bool, e
 	if err != nil {
 		return false, err
 	}
-	// An address that url cannot read, "git@host:path", counts as another one.
-	other, err := url.Parse(there)
+	// An address that cannot be read counts as another one.
+	other, err := lfsAddress(there)
 	return err != nil || !strings.EqualFold(other.Hostname(), own.Hostname()), nil
+}
+
+// lfsAddress is url.Parse that also reads the form "git@host:path" of SSH.
+func lfsAddress(s string) (*url.URL, error) {
+	if host, path, ok := strings.Cut(s, ":"); ok && !strings.HasPrefix(path, "//") && !strings.Contains(host, "/") {
+		s = "ssh://" + host
+	}
+	return url.Parse(s)
 }
 
 // lfsURL is lfs.url of a .lfsconfig file, "" if it has none. git reads it, as

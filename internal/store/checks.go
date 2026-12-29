@@ -189,7 +189,8 @@ type CheckSetOutput struct {
 	State       string    `json:"state"`
 }
 
-func (in CheckSetInput) valid() error {
+// Valid checks what the call can be refused for without a look at a repository.
+func (in CheckSetInput) Valid() error {
 	invalid := func(field, message string) error {
 		return noMove(format.ErrInvalid, map[string]any{"field": field}, "%s", message)
 	}
@@ -221,7 +222,7 @@ func (s *Store) fullID(ctx context.Context, repo *Repo, id string) (format.ID, e
 
 // CheckSet is the operation check_set: it asks for a check or reports one.
 func (s *Store) CheckSet(ctx context.Context, c *access.Caller, in CheckSetInput) (out CheckSetOutput, err error) {
-	if err := in.valid(); err != nil {
+	if err := in.Valid(); err != nil {
 		return out, err
 	}
 	if c == nil || c.Anonymous {

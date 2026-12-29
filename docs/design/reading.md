@@ -292,7 +292,7 @@ The counts were equal to git's for 6,897 files. The other 90 have a different bu
 
 The search took 0.03 ms at the median and at most 0.44 s for one changeset. Copies are not looked for.
 
-**Two versions of a stack** need no operation. `change_get` gives the versions, and `history(rev=<top>, base=<onto>)` lists the changesets of each. Pair them by `change_id`, and call `diff` for each pair. If the base moved, first rebase the old version as a draft, as `merging.md` describes; else the difference also shows what came from the branch.
+**Two versions of a stack** need no operation. `change_get` gives the versions, and `history(rev=<top>, base=<onto>)` lists the changesets of each. `history` gives no `change_id`: ask `change_get` with the `changeset_id` of each, pair them by `change_id`, and call `diff` for each pair. If the base moved, first rebase the old version as a draft, as `merging.md` describes; else the difference also shows what came from the branch.
 
 ### `ancestry`, `contains` and bisect
 
