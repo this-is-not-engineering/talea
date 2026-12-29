@@ -4,6 +4,7 @@ package api
 
 import (
 	"archive/tar"
+	"database/sql"
 	"encoding/json"
 	"io"
 	"strings"
@@ -130,3 +131,38 @@ func TestReadPointers(t *testing.T) {
 }
 
 const noObjectText = "the object of this pointer is not in this repository"
+
+// large-files.md, "The pointer rule": check_set with source_repo makes a
+// changeset of a fork a draft here, so each pointer needs its object.
+func TestCheckForkPointerNeedsItsObject(t *testing.T) {
+	each(t, func(t *testing.T, e *env) {
+		e.newRepo("ana/app", "private")
+		base := e.commit(e.ana, "ana/app", "", "attributes", map[string]string{".gitattributes": "*.dat filter=lfs\n"})
+		e.branch("ana/app", "refs/heads/main", base)
+		e.get(e.ana, "repo_fork", obj{"repo": "ana/app", "to": "ana/fork"}, nil)
+		ask := obj{"repo": "ana/app", "source_repo": "ana/fork", "name": "test", "state": "requested",
+			"changeset_id": e.commit(e.ana, "ana/fork", base, "large", map[string]string{"a.dat": "a large file\n"})}
+
+		e.tx(func(tx *sql.Tx) error { // the object expired in the fork
+			_, err := tx.ExecContext(ctx, `DELETE FROM lfs_objects`)
+			return err
+		})
+		body, err := json.Marshal(ask)
+		e.must(err)
+		a := e.v1(e.ana, "check_set", string(body))
+		e.expect(a, 400, "invalid")
+		if !strings.Contains(a.body, "lfs_object_missing") {
+			t.Error(a.body)
+		}
+		var drafts int
+		e.must(e.d.Read.QueryRowContext(ctx, `SELECT count(*) FROM drafts d JOIN repos r ON r.repo_id=d.repo_id
+			WHERE r.name='app' AND d.changeset_id NOT IN (SELECT changeset_id FROM refs)`).Scan(&drafts))
+		if drafts != 0 {
+			t.Error("drafts:", drafts)
+		}
+
+		// With the object in the fork again, the call goes through.
+		e.commit(e.ana, "ana/fork", base, "again", map[string]string{"a.dat": "a large file\n"})
+		e.get(e.ana, "check_set", ask, nil)
+	})
+}

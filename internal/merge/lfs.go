@@ -78,6 +78,30 @@ func (m *Merger) takenPointers(ctx context.Context, repo, from *store.Repo, head
 	return nil
 }
 
+// CheckFork is the pointer rule for check_set with source_repo, which makes a
+// changeset of a fork a draft of repo: a later land or ref_set of that draft
+// takes nothing from another repository and asks for no object. CheckSet makes
+// every other refusal.
+func (m *Merger) CheckFork(ctx context.Context, c *access.Caller, in store.CheckSetInput) error {
+	if err := in.Valid(); err != nil {
+		return err
+	}
+	// Before the objects are asked for: the answer tells what repo holds.
+	repo, err := m.store.OpenRepo(ctx, c, in.Repo, "write")
+	if err != nil {
+		return err
+	}
+	from, err := m.store.OpenRepo(ctx, c, in.SourceRepo, "read")
+	if err != nil || from.Pool != repo.Pool || from.Access.ID == repo.Access.ID {
+		return err
+	}
+	head, err := m.store.Resolve(ctx, from, in.ChangesetID)
+	if err != nil {
+		return err
+	}
+	return m.takenPointers(ctx, repo, from, head.ID(), nil)
+}
+
 // changedPointers asks for the object of each pointer that one changeset, at or
 // n, adds or changes.
 func (m *Merger) changedPointers(ctx context.Context, repo, from *store.Repo, at *store.Readable, n *NewChangeset, changes []format.Change) error {

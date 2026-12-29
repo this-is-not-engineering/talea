@@ -21,6 +21,11 @@ func checkCalls() []*operation {
 	return []*operation{
 		small(op("check_set", func(in store.CheckSetInput) (string, []string) { return in.Repo, []string{in.ChangesetID} },
 			func(ctx context.Context, a *api, c *access.Caller, in store.CheckSetInput) (checkSet, error) {
+				if in.SourceRepo != "" {
+					if err := a.merge.CheckFork(ctx, c, in); err != nil {
+						return checkSet{}, err
+					}
+				}
 				out, err := a.Store.CheckSet(ctx, c, in)
 				return checkSet{out}, err
 			}).tool("Ask for a check such as test on a changeset, or report its result.")),
