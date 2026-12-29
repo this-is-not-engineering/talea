@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"database/sql"
@@ -76,6 +77,12 @@ func holds(t *testing.T, f *forge, text string) (found []string) {
 		b, err := os.ReadFile(path)
 		if err != nil {
 			return err
+		}
+		// Small contents are stored compressed.
+		if z, e := gzip.NewReader(bytes.NewReader(b)); strings.HasSuffix(path, ".gz") && e == nil {
+			if b, err = io.ReadAll(z); err != nil {
+				return err
+			}
 		}
 		if bytes.Contains(b, []byte(text)) {
 			found = append(found, "the file "+path)

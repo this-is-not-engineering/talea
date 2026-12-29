@@ -202,6 +202,45 @@ func TestRemovalPathsEndToEnd(t *testing.T) {
 	})
 }
 
+// A land that would merge the file with the text is refused during the block,
+// one that leaves the file alone succeeds (removal.md, test 7).
+func TestRemovalMergeDuringBlockEndToEnd(t *testing.T) {
+	databases(t, func(t *testing.T, f *forge) {
+		secret := secretText()
+		f.commit(f.work, "base", "app.env", "A=1\nKEY="+secret+"\nB=2\nC=3\nD=4\nE=5\n", "other.txt", "o\n")
+		f.push(f.work, "origin", "HEAD:main")
+		var tip struct {
+			ID string `json:"changeset_id"`
+		}
+		must200(t, f.p.url, f.admin, "changeset_get", `{"repo":"ana/shop","rev":"main"}`, &tip)
+		draft := func(path, old, to string) string {
+			var made struct {
+				ID string `json:"changeset_id"`
+			}
+			must200(t, f.p.url, f.admin, "changeset_create", fmt.Sprintf(
+				`{"repo":"ana/shop","parent_id":%q,"message":"m","changes":[{"path":%q,"edits":[{"old":%q,"new":%q}]}]}`,
+				tip.ID, path, old, to), &made)
+			return made.ID
+		}
+		first, second, apart := draft("app.env", "A=1", "A=10"), draft("app.env", "E=5", "E=50"), draft("other.txt", "o", "p")
+		land := func(source string) (int, string) {
+			return f.operate(f.admin, "land", fmt.Sprintf(`{"repo":"ana/shop","ref":"main","source":%q}`, source))
+		}
+		must200(t, f.p.url, f.admin, "land", fmt.Sprintf(`{"repo":"ana/shop","ref":"main","source":%q}`, first), nil)
+		id := f.block(secret)
+		status, answer := land(second)
+		// The merge may not read the file, which is what the answer says.
+		if status != 503 || !strings.Contains(answer, "a removal blocks this") || strings.Contains(answer, secret) {
+			t.Errorf("a land that merges the text: %d %s", status, answer)
+		}
+		if status, answer := land(apart); status != 200 {
+			t.Errorf("a land that leaves the file alone: %d %s", status, answer)
+		}
+		must200(t, f.p.url, f.admin, "removal_cancel", fmt.Sprintf(`{"removal_id":%q}`, id), nil)
+		f.stopped()
+	})
+}
+
 // Files by path, a whole tail, and a tag: named, not searched for.
 func TestRemovalNamedEndToEnd(t *testing.T) {
 	databases(t, func(t *testing.T, f *forge) {

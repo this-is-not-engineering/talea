@@ -1,10 +1,15 @@
 package gitcopy
 
 import (
+	"bytes"
+	"compress/gzip"
 	"encoding/base64"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -180,5 +185,59 @@ func TestRemovalCutsRunningPush(t *testing.T) {
 			t.Error("the push over HTTP goes on")
 		}
 		ssh.end(t)
+	})
+}
+
+// holding gives the files below dir that hold text, also inside a compressed one.
+func holding(t *testing.T, dir, text string) (found []string) {
+	t.Helper()
+	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || !d.Type().IsRegular() {
+			return err
+		}
+		b, err := os.ReadFile(path)
+		if z, e := gzip.NewReader(bytes.NewReader(b)); strings.HasSuffix(path, ".gz") && e == nil {
+			b, err = io.ReadAll(z)
+		}
+		if bytes.Contains(b, []byte(text)) {
+			found = append(found, path)
+		}
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return found
+}
+
+// What the collector dropped, an upload and an LFS object with the same bytes
+// are gone after the removal (removal.md, test 11).
+func TestRemovalLeftovers(t *testing.T) {
+	eachServed(t, func(t *testing.T, e *served) {
+		repo := e.repo("ana/app")
+		tip := e.commit(repo, "clean", map[string]string{"f": "1\n"})
+		e.set(repo, "refs/heads/main", format.ID{}, tip)
+		const secret = "leaked-0123456789-abcdefgh"
+		e.commit(repo, "dropped, its bytes nowhere else", map[string]string{"old": "old=" + secret + "\n"}, tip)
+		e.exec(`UPDATE drafts SET expires_at=1 WHERE changeset_id<>$1`, tip[:])
+		_, err := e.s.Expire(bg)
+		e.must(err)
+
+		data := []byte("key=" + secret + "\n")
+		up, err := e.s.Upload(bg, repo, e.ana.Principal, bytes.NewReader(data), int64(len(data)))
+		e.must(err)
+		_, err = e.s.PutObject(bg, repo, e.ana.Principal, up.ID, bytes.NewReader(data), int64(len(data)))
+		e.must(err)
+		if n := len(holding(t, e.c.DataDir, secret)); n < 2 {
+			t.Fatalf("the test finds the text in %d files", n)
+		}
+
+		id := e.block(secret)
+		e.startRemoval(id)
+		e.removalJobs()
+		e.removalDone(id)
+		if found := holding(t, e.c.DataDir, secret); len(found) > 0 {
+			t.Error("the text is still in", found)
+		}
 	})
 }
