@@ -1,0 +1,31 @@
+# Notes from building
+
+Found while the code was written, from 2026-12-29 on. Each line is a place where the design is unclear, wrong or incomplete, and what the code does for now. Settle a line in `../design/` with the skill `change-design`, then remove it here.
+
+## To decide
+
+| Where | Problem | The code now |
+|---|---|---|
+| `access.md`, "Child tokens" | A token that `for` makes for a service has no parent, so it also loses the scope of its maker. An agent with `repo_admin` can make one with `check_report`. | As the design says. If the maker has no `credentials`, the new token needs a list that does not name them. |
+| `access.md`, "Tokens" | A narrow token learns from `token_create` which private repositories its account can read. | Open |
+| `access.md`, "Erase a person" | An erased account that is enabled again gets its old tokens back. | Open |
+| `access.md`, "Operations" | `principal_admin` can add an address to an account with `server_admin`. | Open |
+| `format.md`, "Rewriting" | The name `erased-<token>` can make a path longer than 2,048 bytes. | Open, step 5 |
+| `format.md`, "When `GitTree` is set" | A new changeset cannot carry a tree that differs from its parent only in form, so such an imported commit gets a wrong git id. | Open, needed in step 3 |
+| `format.md` with `storage.md` | An import may keep a committer time that is negative or unreadable. No rule says what `committed_at` is then. | Refused. Needed in step 3 |
+| `format.md`, "Creating a changeset", step 6 | After an erasure, a row is found only by its git id. New trees and contents may then have no owner. | Open, step 5 |
+| `format-vectors.json`, `erased` | It renames one path, while `removal.md` names a component. The bytes of the new content are missing, so four tree ids cannot be checked. | Open, before the freeze |
+| `large-files.md` with `quality.md` | The rules for pointers refuse three forms that git-lfs accepts. The fuzz target wants the same verdict. | The rules of `large-files.md` |
+| `quality.md`, freeze | A new entry in a JSON list also changes the line before it. | Open, before the freeze |
+| `quality.md`, "Rows" | The damage for `parent_positions` hits the primary key when a changeset has two parents. | The test uses other rows |
+
+## Settled in the code
+
+| Where | Problem | The code now |
+|---|---|---|
+| `storage.md`, "Database settings" | Without statistics PostgreSQL still reorders joins: 145 ms for each chain. | `join_collapse_limit = 1` in `advance` and `release` |
+| `storage.md`, "Schema upgrades" | Waiting in `pg_advisory_lock` can block `CREATE INDEX CONCURRENTLY`. Reasoned, not reproduced. | Asks again with `pg_try_advisory_lock` |
+| `storage.md`, "When things fail" | A busy SQLite is retried, so `unavailable` comes after about 60 s, not 10. | As built |
+| `servers.md`, "Settings" | `attr.tree` for all git programs hides attributes from `check-attr`. | The attribute check runs without these settings |
+| `large-files.md`, "Attributes" | One shared empty repository needs a directory that the function does not get. | One for each call |
+| `large-files.md`, "Attributes" | A failure of git counts as `invalid`, also when the disk is full. | As the design says |
