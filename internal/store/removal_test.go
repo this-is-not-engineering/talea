@@ -2,10 +2,13 @@ package store
 
 import (
 	"errors"
+	"fmt"
 	"slices"
 	"testing"
 
 	"github.com/this-is-not-engineering/talea/internal/access"
+	"github.com/this-is-not-engineering/talea/internal/db"
+	"github.com/this-is-not-engineering/talea/internal/fault"
 	"github.com/this-is-not-engineering/talea/internal/format"
 )
 
@@ -117,6 +120,121 @@ func TestRemovalFrom(t *testing.T) {
 			prefix := map[string]string{first: "a ", second: "b "}[text]
 			if !blocked(t, s, f.app, prefix+text) || !blocked(t, s, f.copy, prefix+text) {
 				t.Errorf("%s is served", text)
+			}
+		}
+	})
+}
+
+// Drafts that come one after another on an affected parent do not keep the
+// switch away (removal.md, test 12).
+func TestRemovalOneWriterAtTheSwitch(t *testing.T) {
+	eachStore(t, func(t *testing.T, s *Store) {
+		owner(t, s)
+		serverAdminAccount(t, s, ana)
+		app, err := s.RepoCreate(ctx, ana, format.RowID{}, RepoCreateInput{Repo: "ana/app"})
+		must(t, err)
+		const secret = "leaked-0123456789-abcdefgh"
+		tip := commit(t, s, app.ID, "one", map[string]string{"s": "S=" + secret})
+		move(t, s, app.ID, main_, tip)
+		made, err := s.RemovalCreate(ctx, ana, RemovalCreateInput{Repo: "ana/app", Literals: []RemovalLiteral{{Find: secret}}})
+		must(t, err)
+		id := made.RemovalID
+		_, _, err = s.RemovalScan(ctx, id)
+		must(t, err)
+		got, err := s.RemovalGet(ctx, ana, RemovalRef{id})
+		must(t, err)
+		_, err = s.RemovalStart(ctx, ana, RemovalStartInput{RemovalID: id, PlanID: *got.PlanID})
+		must(t, err)
+		must(t, s.RemovalRewrite(ctx, id))
+
+		// The writer builds on its own last draft, before each switch.
+		last, made2 := tip, 0
+		create := func(parent format.ID) (format.ID, error) {
+			made2++
+			out, err := s.StoreChangeset(ctx, input(t, s, app.ID, fmt.Sprint("draft ", made2), map[string]string{"d": fmt.Sprint(made2)}, parent))
+			if err != nil {
+				return format.ID{}, err
+			}
+			out.Cleanup()
+			return out.ID, nil
+		}
+		refused := 0
+		fault.Hook = func(point string) {
+			if point != "removal.switch_round" {
+				return
+			}
+			next, err := create(last)
+			switch {
+			case err == nil:
+				last = next
+			case errors.Is(err, db.ErrUnavailable):
+				refused++
+			default:
+				t.Error(err)
+			}
+		}
+		defer func() { fault.Hook = nil }()
+		must(t, s.RemovalHold(ctx, id))
+		must(t, s.RemovalSwitch(ctx, id, nil))
+		fault.Hook = nil
+		if refused == 0 {
+			t.Error("nothing was refused")
+		}
+		if phase := one[string](t, s, `SELECT phase FROM removals WHERE removal_id=$1`, id[:]); phase != "open" {
+			t.Error("phase", phase)
+		}
+	})
+}
+
+// In the phase hold a changeset is refused that builds on one which is being
+// rewritten, also through one that has no row yet; others are not.
+func TestRemovalHold(t *testing.T) {
+	eachStore(t, func(t *testing.T, s *Store) {
+		owner(t, s)
+		serverAdminAccount(t, s, ana)
+		app, err := s.RepoCreate(ctx, ana, format.RowID{}, RepoCreateInput{Repo: "ana/app"})
+		must(t, err)
+		const secret = "leaked-short"
+		keep := false
+		tip := commit(t, s, app.ID, "one", map[string]string{"s": "S=" + secret})
+		other := commit(t, s, app.ID, "not affected", map[string]string{"o": "o"})
+		move(t, s, app.ID, main_, tip)
+		made, err := s.RemovalCreate(ctx, ana, RemovalCreateInput{Repo: "ana/app",
+			Literals: []RemovalLiteral{{Find: secret, KeepOut: &keep}}})
+		must(t, err)
+		id := made.RemovalID
+		_, _, err = s.RemovalScan(ctx, id)
+		must(t, err)
+		got, err := s.RemovalGet(ctx, ana, RemovalRef{id})
+		must(t, err)
+		_, err = s.RemovalStart(ctx, ana, RemovalStartInput{RemovalID: id, PlanID: *got.PlanID})
+		must(t, err)
+		must(t, s.RemovalRewrite(ctx, id))
+		late := commit(t, s, app.ID, "after the last round", map[string]string{"l": "l"}, tip)
+		elsewhere := commit(t, s, app.ID, "after the last round too", map[string]string{"e": "e"}, other)
+		exec(t, s, `UPDATE removals SET phase='hold' WHERE removal_id=$1`, id[:])
+		refused := func(message string, parent format.ID) bool {
+			out, err := s.StoreChangeset(ctx, input(t, s, app.ID, message, map[string]string{"n": message}, parent))
+			if errors.Is(err, db.ErrUnavailable) {
+				return true
+			}
+			must(t, err)
+			out.Cleanup()
+			return false
+		}
+		for name, c := range map[string]struct {
+			message string
+			parent  format.ID
+			refused bool
+		}{
+			"on a rewritten one":                 {"a", tip, true},
+			"through one without a row":          {"b", late, true},
+			"on an unaffected one":               {"c", other, false},
+			"on a new unaffected one":            {"d", elsewhere, false},
+			"with the literal that has no print": {"x " + secret, other, true},
+		} {
+			if got := refused(c.message, c.parent); got != c.refused {
+				t.Errorf("%s: refused %v", name, got)
 			}
 		}
 	})

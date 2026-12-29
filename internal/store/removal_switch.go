@@ -390,6 +390,12 @@ func (s *Store) RemovalSwitch(ctx context.Context, id format.RowID, base *NewBas
 		if try == 2*maxRounds {
 			return fmt.Errorf("%w: changesets come faster than the removal follows", db.ErrUnavailable)
 		}
+		// One writer is enough to keep the switch away, however few it creates.
+		if try == maxRounds && j.phase != "hold" {
+			if err := s.hold(ctx, j); err != nil {
+				return err
+			}
+		}
 		since := now() - scanSlack
 		if _, err := s.round(ctx, j); err != nil {
 			return err
@@ -398,6 +404,7 @@ func (s *Store) RemovalSwitch(ctx context.Context, id format.RowID, base *NewBas
 		if err != nil {
 			return err
 		}
+		fault.Point("removal.switch_round")
 		again := false
 		err = s.removalTx(ctx, func(tx *sql.Tx) error {
 			again = false

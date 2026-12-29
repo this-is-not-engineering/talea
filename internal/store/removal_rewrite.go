@@ -713,31 +713,64 @@ func (s *Store) RemovalHold(ctx context.Context, id format.RowID) error {
 	if err != nil || j.phase == "hold" || found < fewNew {
 		return err
 	}
-	// Open creates end while the pool is held; later ones see the phase.
-	err = s.removalTx(ctx, func(tx *sql.Tx) error {
-		if err := s.holdPool(ctx, tx, j.pool); err != nil {
-			return err
-		}
-		_, err := tx.ExecContext(ctx, `UPDATE removals SET phase='hold' WHERE removal_id=$1 AND state='running'`, id[:])
-		return err
-	})
-	if err != nil {
+	if err := s.hold(ctx, j); err != nil {
 		return err
 	}
-	j.phase = "hold"
 	_, err = s.round(ctx, j)
 	return err
 }
 
-// heldForRewrite refuses a new changeset on a parent that is being rewritten, in the
-// phase hold.
-func heldForRewrite(ctx context.Context, tx *sql.Tx, pool format.RowID, parents []format.ID) error {
+func (s *Store) hold(ctx context.Context, j *job) error {
+	// Open creates end while the pool is held; later ones see the phase.
+	err := s.removalTx(ctx, func(tx *sql.Tx) error {
+		if err := s.holdPool(ctx, tx, j.pool); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `UPDATE removals SET phase='hold' WHERE removal_id=$1 AND state='running'`, j.id[:])
+		return err
+	})
+	if err == nil {
+		j.phase = "hold"
+	}
+	return err
+}
+
+// heldForRewrite refuses, in the phase hold, a new changeset that the switch
+// would have to wait for: one on a parent that is being rewritten, or one that
+// holds a literal which nothing else keeps out.
+func heldForRewrite(ctx context.Context, tx *sql.Tx, pool format.RowID, parents []format.ID, tail []byte, changes []format.Change) error {
+	var id, stored []byte
+	var started int64
+	err := tx.QueryRowContext(ctx, `SELECT removal_id, started_at, request FROM removals
+		WHERE pool_id=$1 AND state='running' AND phase='hold'`, pool[:]).Scan(&id, &started, &stored)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	again := fmt.Errorf("%w: a removal is rewriting the parent: try again", db.ErrUnavailable)
+	req, err := parseRequest(stored)
+	if err != nil {
+		return err
+	}
+	ns := req.needles()
+	if ns.in(tail) || slices.ContainsFunc(changes, func(c format.Change) bool { return ns.in(c.Path) }) {
+		return again
+	}
 	for _, p := range parents {
+		// The parent, and behind it all that is newer than the start: such a one
+		// may have no row yet and still build on one that has.
 		var one int
-		err := tx.QueryRowContext(ctx, `SELECT 1 FROM removals m JOIN removal_rewrites x ON x.removal_id=m.removal_id
-			WHERE m.pool_id=$1 AND m.state='running' AND m.phase='hold' AND x.object_id=$2`, pool[:], p[:]).Scan(&one)
+		err := tx.QueryRowContext(ctx, `WITH RECURSIVE up(id) AS (
+				SELECT changeset_id FROM changesets WHERE pool_id=$1 AND changeset_id=$2
+				UNION SELECT p.parent_id FROM up
+					JOIN changesets c ON c.pool_id=$1 AND c.changeset_id=up.id AND c.created_at>=$3
+					JOIN changeset_parents p ON p.pool_id=c.pool_id AND p.changeset_id=c.changeset_id)
+			SELECT 1 FROM up JOIN removal_rewrites x ON x.removal_id=$4 AND x.object_id=up.id LIMIT 1`,
+			pool[:], p[:], started-scanSlack, id).Scan(&one)
 		if err == nil {
-			return fmt.Errorf("%w: a removal is rewriting the parent: try again", db.ErrUnavailable)
+			return again
 		}
 		if !errors.Is(err, sql.ErrNoRows) {
 			return err

@@ -513,7 +513,7 @@ func insertChangeset(ctx context.Context, tx *sql.Tx, in NewChangeset, p *plan, 
 	if err := refuseText(ctx, tx, p.pool, in.Repo, p.tail, p.changes); err != nil {
 		return false, err
 	}
-	if err := heldForRewrite(ctx, tx, p.pool, in.Parents); err != nil {
+	if err := heldForRewrite(ctx, tx, p.pool, in.Parents, p.tail, p.changes); err != nil {
 		return false, err
 	}
 	for _, n := range sortedByID(p.written) {
