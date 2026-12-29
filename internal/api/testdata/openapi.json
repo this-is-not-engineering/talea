@@ -3486,6 +3486,94 @@
         "summary": "Put a changeset, and the unlanded ones below it, on a branch. Rebases if the branch has moved. Reports conflicts and missing checks."
       }
     },
+    "/v1/lfs_missing": {
+      "post": {
+        "operationId": "lfs_missing",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "repo": {
+                    "type": "string"
+                  },
+                  "cursor": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "repo"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "objects": {
+                      "type": [
+                        "null",
+                        "array"
+                      ],
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "oid": {
+                            "type": "string"
+                          },
+                          "size": {
+                            "type": "integer"
+                          },
+                          "path": {
+                            "type": "string"
+                          },
+                          "changeset_id": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "oid",
+                          "size",
+                          "path",
+                          "changeset_id"
+                        ],
+                        "additionalProperties": false
+                      }
+                    },
+                    "cursor": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "objects"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error object. 401 without a valid credential."
+          }
+        }
+      }
+    },
     "/v1/limit_set": {
       "post": {
         "operationId": "limit_set",
