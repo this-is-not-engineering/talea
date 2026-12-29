@@ -30,7 +30,6 @@ Found while the code was written, from 2026-12-29 on. Each line is a place where
 | `reading.md`, test 12 | A query with `OR` over two paths does not use `changeset_files_by_path`. | `UNION ALL` |
 | `merging.md`, "Tests that prove it", and `quality.md` | `git merge-tree` follows renames and we do not, so the results differ for renames. | Compared without renames |
 | `merging.md`, "Conflicts" | `done` and the paths have no limit, so the 24 KiB of MCP can cut off `next`. | Open |
-| `merging.md`, "Operations" | `combine` advises `merge` or `squash` for a chain with a merge. Both come in step 5. | Open |
 | `merging.md`, "How `land` works", step 2 | The `merged_files` of an earlier result cannot be built again. | Answered empty |
 | `storage.md`, `moveRefs` steps 3 and 4 | Path rules before the check of readability would tell paths of an unreadable changeset. | Readability first |
 | `events.md`, expiry, with `quality.md`, `event_last` | To delete all old events breaks the rule. | The last event stays |
@@ -41,7 +40,6 @@ Found while the code was written, from 2026-12-29 on. Each line is a place where
 | `import.md`, stop | A stop just before the refs move can still let them move: `MoveRefs` does not ask for the state of the import in its own transaction. | Open |
 | `import.md`, staging | A new import uses the staging of a stopped one again, so objects of another source count as sent to this repository. | Open |
 | `import.md`, "Large repositories" | `cat-file` and `ls-remote` of the converter have no memory limit. | Open |
-| `merging.md`, "Security", and `land` step 9 | `land` can answer `already: true` for a changeset whose work is missing: chain A, B; `changeset_combine` of B drops the work of A (`take: branch`, or `since` A); that result lands; then `land` of B. | Open, medium |
 | `access.md`, path rules | A protected tag counts as reached, so a new protected branch from its history skips the path check. | Open |
 | `events.md` | A change of a grant writes no event. | Open |
 | `access.md`, "SSH keys" | No proof that the person has the private key. Whoever registers the public key of somebody else first gets that person's SSH sessions in the own account. | Open |
@@ -59,6 +57,17 @@ Found while the code was written, from 2026-12-29 on. Each line is a place where
 | `git-side.md`, "The door", over SSH | With protocol 0 or 1 a slow reader keeps a slot for up to 10 minutes between rounds. | Open |
 | `git-side.md`, "The door", over SSH | "Within a pack 60 s" cannot be applied as written: the server does not see where the pack ends. No limit is given for the first request of a fetch. | A cut only before `pre-receive`; 10 minutes |
 | `git-side.md`, "SSH details" | "At most 10 open channels" does not say when a channel ends. | When both sides have closed it |
+| `merging.md`, "Security" | A pushed merge that dropped work, as `git merge -s ours` makes it, cannot be seen: a later `land` of the dropped source answers `already: true`. A rebase of a descendant leaves dropped work out, as git does. | As the design says. Open, medium |
+| `merging.md`, "The stable name of a change" | Once a merge with a resolution has landed, the change of a source that it dropped still shows as landed. A version that a move reaches only through a second parent, and that another branch had, stays open. | `land` of that source is `invalid`, `resolved_in_merge`. Open, low |
+| `merging.md`, "How `land` works", step 2 | A used `request_key` with another source that the result only contains, through a merge with a resolution, is answered `already: true`. Without the key the answer is `invalid`, `resolved_in_merge`. Read in the code, not run. | Open, low |
+| `schema.sql`, `changes` | No index of the open changes, so a move of a branch reads all changes of the repository. | As built |
+| `access.md`, "The source can disappear", with `events.md`, visibility | When a public source turns private, the owner of a public fork loses `repo_admin` on it and can no longer archive or delete it. | As the design says. To decide |
+| `checks.md`, "Changesets of a fork" | A refused `land` with `source_repo` and `how=merge` leaves the changeset of a private fork as a draft that readers of the target can read. | As the design says, on purpose. To decide |
+| `access.md`, "First token" | Before sign-in, the first operator has no token for the own account that can use `as`. | As the design says |
+| `large-files.md`, "The pointer rule" | `land` and `changeset_combine` inside one repository do not check pointers. | As the design says. Open, low |
+| `large-files.md`, "How an agent writes a large file" | No rule for `from` that copies an ordinary file onto an LFS path. | It is copied as it is, so history gets the file and no pointer |
+| `large-files.md`, "Limits", with `access.md` | Each LFS batch and download counts for `calls_per_minute`, so a large clone may meet the limit. Not tried. | As the design says |
+| `large-files.md`, "Import" | The first run downloads the objects under the maintenance lock of the repository, so maintenance waits that long. | As built. Fix before heavy use |
 
 ## Settled in the code
 
@@ -71,4 +80,3 @@ Found while the code was written, from 2026-12-29 on. Each line is a place where
 | `large-files.md`, "Attributes" | One shared empty repository needs a directory that the function does not get. | One for each call |
 | `large-files.md`, "Attributes" | A failure of git counts as `invalid`, also when the disk is full. | As the design says |
 | `access.md`, signatures | `x/crypto/ssh` is said to be there already, but it is not in `go.mod`. | The standard library |
-| `writing.md`, "From request to row" 8 | No rule for LFS paths before step 5. | Paths with `filter=lfs` and new pointers are refused |

@@ -4,7 +4,7 @@ This part removes something from the history of a repository: from file contents
 
 A removal does not make a leaked key safe. Clones, CI logs and forges elsewhere have it already. **Change the key first.** Then decide if a removal is still worth its cost. For personal data there is often no other way.
 
-Nothing here is built. `[P]` marks what a probe showed; see the last section.
+No removal can be made yet: only the block list is built, see the end. `[P]` marks what a probe showed; see the last section.
 
 ## Decisions
 
@@ -520,7 +520,7 @@ A repository with 40 commits. Commit 10 added `d/conf` with a key, commit 15 cha
 1. **Rehearsal.** A repository with a secret in contents, in a message, in an author line, in a tag and in a path. After the removal, `grep` over every table, every file of the store and `git cat-file --batch-all-objects --batch` of each copy and base finds nothing.
 2. **Same as git filter-repo.** On a public repository: same literal, same mask, `--preserve-commit-hashes`, and our exchange of ids turned off: all commit and tag ids are equal. The literal must stand in the first commits, because filter-repo also drops signatures before the first affected commit. Then with the exchange: no message of a rewritten commit holds an old id, whole or shortened.
 3. **Native ids.** All verify after it, with exactly the expected parts erased.
-4. **Refusals.** Push from an old clone; push after a merging `git pull`; the old tag; the old file in a new commit; the edited old file; the same through `changeset_create`, an import and an LFS upload. All refused. The advice in the text, run by a script, then succeeds.
+4. **Refusals.** Push from an old clone; push after a merging `git pull`; the old tag; the old file in a new commit; the edited old file; the same through `changeset_create`, an import, an upload to `…/blobs` and an LFS upload. All refused. The advice in the text, run by a script, then succeeds.
 5. **Forks.** Source, fork, a fork with its own commits, and a private split-off. All are clean. No copy names the old base. A `repo_admin` block in the fork leaves the source open. A fork that is half made when the block comes is closed too. A split after the removal: the new pool refuses the old clone as well.
 6. **Emergency.** Start a slow clone, then block. The clone ends within 5 seconds, and `file_read` with the old `ETag` gets `unavailable` and never 304.
 7. **Merge with the secret.** During the block, change another line of the file on two branches and land both: refused, and the text says why. A land that does not touch the file succeeds.
@@ -552,3 +552,5 @@ Run on 2026-12-27 with git 2.43.0, git-lfs 3.8.1, git-filter-repo from PyPI, Go 
 Read on 2026-12-27: GitHub's page on removing sensitive data, which describes the same effects on ids, signatures, forks and old clones (https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/removing-sensitive-data-from-a-repository).
 
 Not checked: the search inside `OpenContent`; the phase `hold`; two removals at once; the rewrite from native rows, and so its speed; several servers; object storage with versions; stopping running git processes; a restore; more than 87,000 commits. All job phases, the lookup and the text columns are text only. No legal reading was made of what an erasure request demands.
+
+**Built (2026-12-29):** the tables, and the checks that read `removal_targets` and `retired_git_ids`: a read of a blocked content or tail, a new changeset, an upload, an LFS object, and a commit from a push or an import. Tests put the rows in by hand, on both databases. Not built: every operation and job phase of this file, and the search for a literal or a print.

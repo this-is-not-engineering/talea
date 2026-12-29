@@ -2,7 +2,7 @@
 
 An open source-control server, written in Go, for teams where people and AI agents work in the same repositories.
 
-**Status: under construction. A server of one machine runs and does what steps 1 to 3 of the plan build: an agent can create, read and land changesets, a stock `git` can clone, fetch and push over HTTPS and SSH, and `tal import` brings in a git repository. A branch can require checks.** [Try it](#try-it).
+**Status: under construction. A server of one machine runs and does what steps 0 to 4 of the plan build, and part of step 5.** An agent can create, read and land changesets, a stock `git` can clone, fetch and push over HTTPS and SSH, and `tal import` brings in a git repository. A branch can require checks. Of step 5 there are also forks and the other repository operations, merge, squash, cherry-pick and revert, names of changes, and Git LFS. Not built yet: the mirror to another forge, sign-in, removal of secrets, the runner for checks, `v1` of the protocol and the client package. No team has used it. [Try it](#try-it).
 
 **Do not put it on the internet or give it your only copy of anything yet.** Known faults are still open; they are listed in the [build notes](docs/research/build-notes.md). No release has been made.
 
@@ -45,8 +45,7 @@ server=$!
 until curl -sf $TAL_SERVER/readyz; do sleep 0.2; done; echo
 
 # A repository and a first changeset.
-api() { curl -s -H "Authorization: Bearer $TAL_TOKEN" -d "$2" $TAL_SERVER/v1/$1; }
-api repo_create '{"repo":"ana/shop"}'
+tal repo create ana/shop
 echo hello > $d/readme
 tal changeset create ana/shop --parent none -m Start --put README.md=$d/readme | tee $d/out
 id=$(tail -n 1 $d/out)
@@ -81,9 +80,8 @@ git -C $d/shop push
 tal log ana/shop
 
 # A token for an agent, which then uses the tools over MCP.
-api principal_create '{"kind":"agent","name":"ana.claude","display":"Claude"}'
-api token_create '{"for":"ana.claude","label":"run","seconds":3600,"scope":[{"in":["ana/shop"],"rights":["read","write"]}]}' > $d/agent
-agent=$(sed 's/.*"token":"\([^"]*\)".*/\1/' $d/agent)
+tal principal create agent ana.claude --display Claude
+agent=$(tal agent token claude --in ana/shop --right read --right write --hours 1)
 echo "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"file_read\",\"arguments\":{\"repo\":\"ana/shop\",\"rev\":\"$id\",\"files\":[{\"path\":\"README.md\"}]}}}" |
   TAL_TOKEN=$agent tal mcp
 
@@ -96,7 +94,7 @@ wait $server
 
 For git over SSH, set `"ssh_addr": "127.0.0.1:8022"` in `tal.json`, register a key with `tal ssh-key add <file.pub>` and use `ssh://git@127.0.0.1:8022/ana/shop.git`.
 
-`tal help` lists all commands. The other operations, such as `repo_create` above, have no command yet and are called on `/v1`.
+`tal help` lists all commands. An operation without a command is called on `/v1`.
 
 ## Plan
 

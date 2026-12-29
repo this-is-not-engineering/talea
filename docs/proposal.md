@@ -4,7 +4,7 @@ Name: Talea (command `tal`). Draft for discussion, 2026-12-26, revised on 2026-1
 
 Why the name: *talea* is Latin for a cutting used to grow a new plant, which is also what a scion is, and this design grows from Scion. It is also the root of *tally*, the notched stick that was split so that each side kept a matching record. The name `scion` itself was already taken by other Go projects.
 
-Steps 0 to 3 of the plan are written and pass their tests on one machine. No team has used them yet, and nothing is measured under real load. The design and this proposal were each reviewed several times by agents; the reviews are in `research/`. The detailed design, one file per part, is in `design/`, and its `README.md` is the index. Tests before a land have a short proposal of their own, `proposal-ci.md`, with two more decisions to take now.
+Steps 0 to 4 of the plan are written and pass their tests on one machine, and part of step 5: required checks, forks and repository operations, merge, squash, cherry-pick and revert, names of changes, and LFS. The outgoing mirror, sign-in, removal of secrets, the runner, `v1` and the client package are not written. No team has used them yet, and nothing is measured under real load. The design and this proposal were each reviewed several times by agents; the reviews are in `research/`. The detailed design, one file per part, is in `design/`, and its `README.md` is the index. Tests before a land have a short proposal of their own, `proposal-ci.md`, with two more decisions to take now.
 
 ## Summary
 
@@ -206,7 +206,7 @@ If a criterion fails, the fallback takes over: the tool API and its tests stay; 
 |---|---|---|
 | Two interfaces on one store | The hardest part. Scion has no git interface and Pando has no native store. Mononoke does both, with its own git protocol server and not with a git copy. We do not copy that at first; see Git interface. | Git's own programs serve the git side. Steps 2 to 4 test it. |
 | The format is permanent | Ids last for ever, and the commit header is stored in git's own syntax. | Every store is disposable until step 3 passes on real repositories. |
-| Several repositories on one server | Designed on 2026-12-27, not built. Forks that share storage are where one repository can leak into another; two such leaks were found in review. | Every read is checked against the repository's own branches, tags and drafts. The git copies share only a frozen base. Step 0 tests the first rule, and step 5, which builds forks, the second. |
+| Several repositories on one server | Designed on 2026-12-27 and built. Forks that share storage are where one repository can leak into another; two such leaks were found in review. | Every read is checked against the repository's own branches, tags and drafts. The git copies share only a frozen base. Tests of steps 0 and 5 cover both rules, on one machine. |
 | Read permission | Permission by directory conflicts with `git clone` and with fetching by hash. No design reviewed solved it. | Per repository only, checked on every read by id. Permission by directory is refused for good (`design/access.md`). |
 | Removing a leaked secret | It changes the git id of every later commit. Old clones keep the secret, as with git today. | Two calls: one blocks the secret at once, one rewrites. The tool API goes on; git pauses for the rebuild. Native ids stay. The server answers with the new git id when asked for an old one, but publishes no list, because an old id is a hash over the removed text and would let a reader test guesses. An old clone cannot push the secret back (`design/removal.md`). |
 | The git copy | A second copy of each repository, on local disk. It is an ordinary git repository and needs repack and prune on a timer. A probe exported the git objects of one 12 MiB repository at 105 to 238 commits a second: 1.2 to 2.6 hours for a million commits. A real rebuild also derives trees, which was not measured. | Seed new servers from snapshots. The replacement, if measurements call for it, generates packs from the native store: about 6,700 lines in a design whose review found holes. It changes no id. |
@@ -215,15 +215,15 @@ If a criterion fails, the fallback takes over: the tool API and its tests stay; 
 
 **Limits of the git interface**, for decision 2:
 
-- A push to `refs/for/<branch>` may rebase: ids change and commit signatures are lost; the server signs what it writes. A merge commit pushed there is refused until step 5 and then lands as a merge.
-- A protected branch accepts only a new tip whose first-parent chain contains the old tip. This is stricter than git's fast-forward: a push after a merging pull (`git pull --no-rebase`) is refused, and the user runs `git pull --rebase`. Before step 5 that merge cannot go to `refs/for/<branch>` either; from step 5 on it lands there as a merge.
+- A push to `refs/for/<branch>` may rebase: ids change and commit signatures are lost; the server signs what it writes. A merge commit pushed there lands as a merge.
+- A protected branch accepts only a new tip whose first-parent chain contains the old tip. This is stricter than git's fast-forward: a push after a merging pull (`git pull --no-rebase`) is refused, and the user runs `git pull --rebase`. That merge can go to `refs/for/<branch>`, where it lands as a merge.
 - The committer line of a pushed commit is a claim, and the verified pusher is recorded beside it. By default the committer email of each new commit must belong to the pusher. Pushing a colleague's commits, or a fork synced from upstream, needs a token with that right.
 - One git server per repository at first. The endpoint refuses, with a request to retry, when the copy is behind after a fault, and answers 503 during the removal of a secret.
 - Not supported on purpose: signed pushes, SHA-256 repositories, server hooks supplied by users.
 - Proposed for branches that are not protected: force push and deletion are allowed to everyone who may land on the branch; the default branch cannot be deleted. Proposed for tags: they can be created and not moved, and only an administrator of the repository deletes one.
 - The email addresses of an account come from its sign-in or from an administrator, and one address belongs to one account.
 
-**Designed since the first draft.** The first draft left these subjects open. Each now has a file in `design/`, with tables, operations, failure cases and tests. They were tried in small probes and reviewed by agents, not built.
+**Designed since the first draft.** The first draft left these subjects open. Each now has a file in `design/`, with tables, operations, failure cases and tests. They were tried in small probes and reviewed by agents before any code. The status at the top says what is built now.
 
 | Subject | Decision in one line | File |
 |---|---|---|
