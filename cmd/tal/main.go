@@ -45,6 +45,8 @@ With TAL_SERVER and TAL_TOKEN:
   ssh-key add <file.pub> [--label <text>] [--days <n>] [--json]
   ssh-key list [<account>] [--json]
   ssh-key revoke <key id>
+  check list <repo> <rev> [--ref <branch>] [--wait] [--json]
+  check set <repo> <changeset> <name> <requested|pass|fail> [--output <file|->] [--source-repo <fork>]
   mcp
 `
 
@@ -117,7 +119,7 @@ func run(ctx context.Context, args []string) error {
 		return errUsage
 	}
 	name, rest := args[0], args[1:]
-	if (name == "admin" || name == "db" || name == "changeset" || name == "ssh-key") && len(rest) > 0 {
+	if (name == "admin" || name == "db" || name == "changeset" || name == "ssh-key" || name == "check") && len(rest) > 0 {
 		name, rest = name+" "+rest[0], rest[1:]
 	}
 	switch name {
@@ -147,6 +149,10 @@ func run(ctx context.Context, args []string) error {
 		return sshKeyList(ctx, rest)
 	case "ssh-key revoke":
 		return sshKeyRevoke(ctx, rest)
+	case "check list":
+		return checkList(ctx, rest)
+	case "check set":
+		return checkSet(ctx, rest)
 	case "mcp":
 		return mcpProxy(ctx, rest, os.Stdin, os.Stdout)
 	case "help", "-h", "--help":
