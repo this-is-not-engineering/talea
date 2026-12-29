@@ -88,7 +88,7 @@ The server accepts `session` channels and the variable `GIT_PROTOCOL` with the v
 - A channel has a window of 2 MiB, and it cannot be changed. So an upload gets at most 2 MiB for each round trip: 20 MiB/s at 100 ms. HTTPS has no such limit if we set the window. This is arithmetic.
 - Identity comes only from `ServerConn.Permissions`, which belongs to the key that signed. The callback also sees keys that a client only offers and cannot use.
 
-At most 100 connections may be before their login, 10 of them from one address, and a connection has at most 10 open channels. On one machine a clone of 333 MB took 39 s over SSH and 39 to 43 s over HTTPS. The client used 37 s of each `[P]`.
+At most 100 connections may be before their login, 10 of them from one address, and a connection has at most 10 open channels. At most 500 connections are logged in: 20 for one account, where an agent counts for its owner, and 10 of those for one agent. A connection with no command for 10 minutes is closed. Every 30 seconds the server asks about the key of an open connection. A revoked key or a disabled account closes it. An expired key closes it only while no command runs. On one machine a clone of 333 MB took 39 s over SSH and 39 to 43 s over HTTPS. The client used 37 s of each `[P]`.
 
 ## Reads
 
@@ -364,3 +364,5 @@ The first ten run with git 2.43 and the newest git, over HTTPS and SSH.
 **Read:** the source of `golang.org/x/crypto/ssh` 0.62.0 for the window, the number of login attempts and the lists of algorithms.
 
 **Not checked:** conversion, `land`, `RefuseRemoved` and `CheckPointers` behind these hooks, so the time of a large push is unknown. The limits for quiet clients, except the 30 s for a login. The limit of unfinished logins. Two servers; only the late reading of the body was run on its own (`servers.md`). A reverse proxy. SSH over a slow line. Other clients: PuTTY, JGit, libgit2, go-git. The count of sent objects over SSH (only HTTPS was run), a gzip body, and `Reachable` for tag objects, for `have` lines and after a force push. The first push of `master`. Pushes of thousands of refs. The numbers 6 hours, 10 minutes, 10,000 commands and 100 connections are guesses.
+
+**Built (2026-12-29):** the limits of logged-in connections and the check of the key while a connection is open, with tests on both databases on one machine. The numbers 500, 20, 10 and 30 seconds are guesses too.

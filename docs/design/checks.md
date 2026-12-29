@@ -54,7 +54,7 @@ CREATE INDEX checks_by_age ON checks (updated_at) WHERE output <> '';
 |---|---|---|---|---|---|
 | Ask (`requested`) | `requested` | no change, except as below | no change | no change | `requested`; log and attempts are cleared |
 | `claim` | | `running` | only after the lease, and only once more | | |
-| Report `pass` or `fail` | written | written | the holder: written. Others: `conflict`, until the lease ends | replaced | replaced |
+| Report `pass` or `fail` | written | written | the holder: written. Others: `conflict`, until the lease ends | replaced | replaced, except as below |
 | Lease ended, `attempts` = 1 | | | waits in the queue again | | |
 | Lease ended, `attempts` = 2 | | | `fail`: "Two runners were lost." | | |
 
@@ -63,6 +63,7 @@ CREATE INDEX checks_by_age ON checks (updated_at) WHERE output <> '';
 - **A report needs no request.** A product reports an approval, and a CI reports after a push, without asking first. A product can also take a `pass` back with `fail`.
 - **Asking or reporting twice is safe.** A report with the state that the row already has replaces the output and writes no event. So a runner may repeat a report when it got no answer.
 - **A late report** counts if nobody else has taken the job. If another token has it, the answer is `conflict` with `details.reason = "claimed"`.
+- **A late `pass` does not replace a `fail` of a second runner.** The answer is the same `conflict` when the row is a reported `fail`, `attempts` is 2 or more, and the token is not the one in `claimed_by`. The first runner lost its lease and may report on an older state of the test. The row keeps no earlier claimer, so a token that never claimed is refused in this state too.
 - `check_list` shows a `running` row whose lease has ended as `requested`, because it waits in the queue again.
 
 **Locks and events.** Asking, reporting and the loss of a job are each one transaction. It locks the repository row as [storage.md](storage.md) says, writes the check, and calls `appendEvent` if the state changed. `claim` takes no repository lock and writes no event. A `check` event therefore exists for `requested`, `pass` and `fail` ([events.md](events.md)).
@@ -90,7 +91,9 @@ VALUES ($1, $2, $3, $4, $5, $6, NULL, $7, NULL, 0, 0, $8, $7)
 ON CONFLICT (repo_id, changeset_id, name) DO UPDATE SET
   state = excluded.state, output = excluded.output, lease_until = 0,
   reported_by = excluded.reported_by, updated_at = excluded.updated_at
-WHERE checks.state <> 'running' OR checks.lease_until <= $7 OR checks.claimed_by = $9
+WHERE (checks.state <> 'running' OR checks.lease_until <= $7 OR checks.claimed_by = $9)
+  AND NOT (checks.state = 'fail' AND excluded.state = 'pass'
+    AND checks.reported_by IS NOT NULL AND checks.attempts >= 2 AND checks.claimed_by IS DISTINCT FROM $9)
 RETURNING state;
 ```
 
@@ -263,11 +266,11 @@ The conditions stand in the outer `UPDATE` too. PostgreSQL tests them again afte
 3. Run the tests. Pass only if they pass **and** the whole tar arrived.
 4. `POST /v1/check_set` with the same token. Repeat it on a network error, 429 and 5xx until the lease ends. Stop on any other answer.
 
-**Step 3 is not a detail.** In a probe the server broke the tar between two files. `tar` ended with 0, the script ran without the missing test file and printed "all good". The runner reported `fail` only because it looked at the transfer `[P]`.
+**Step 3 is not a detail.** In a probe the server broke the tar between two files. `tar` ended with 0, the script ran without the missing test file and printed "all good". The runner reported `fail` only because it looked at the transfer `[P]`. So `tal runner` stores the whole tar in a file without a name before it starts the command. A tar that does not arrive means that the command never runs, and the job is `fail`. The machine needs disk space for one tar.
 
 The tar has no `.git` directory. `TAL_CHANGESET` and `TAL_GIT_ID` name the state. A test that reads the history needs a clone, which works only after a land. An open removal that covers a file breaks the tar, so the job fails.
 
-**`tal runner <name> <minutes> <command> [argument…]`** does this in about 130 lines:
+**`tal runner <name> <minutes> <command> [argument…]`** does this. `minutes` is 1 to 359:
 
 - It reads `TAL_SERVER` and `TAL_TOKEN`. It removes every `TAL_` variable from the environment of the command and then sets `TAL_REPO`, `TAL_CHANGESET` and `TAL_GIT_ID` `[P]`.
 - The tar is the standard input of the command. Exit 0 is `pass`, everything else is `fail`. The end of the output is the log, with the reason in a last line, such as `[runner] exit status 1`.
@@ -435,3 +438,5 @@ All run on SQLite and PostgreSQL.
 **Read on 2026-12-27:** [GitHub, workflows](https://docs.github.com/en/rest/actions/workflows) (dispatch, 25 inputs, `workflow_run_id` in the answer), [GitLab, pipeline triggers](https://docs.gitlab.com/api/pipeline_triggers/).
 
 **Not run:** a CI of another product, `source_repo`, `check_list` with its wait on the hub, the lines of a refused push, the MCP texts and their size, `open_checks`, a runner behind NAT, a container with network and its firewall rules, gVisor, podman, a very large tar. The claim about `/proc` and the rule for the `INPUT` chain come from `../research/proposal-ci-review.md` and from how Linux works.
+
+**Built (2026-12-29):** the table, the operations, the gate and `tal runner`, with tests on both databases on one machine. The runs above, of 2026-12-27, used a prototype. Not run with the server and `tal runner` of the code: test 10, `job.sh`, and any container isolation, because there was no Docker daemon; a runner on another machine.

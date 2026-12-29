@@ -4,7 +4,7 @@ Thank you for your help. Talea is built in the order of the [plan](docs/proposal
 
 ## Set up
 
-You need Linux, Go 1.27, git 2.43 or newer, git-lfs, the PostgreSQL 16 server programs and Python 3. The tests start their own PostgreSQL. "Try it" in the [README](README.md#try-it) runs a server.
+You need Linux, Go 1.27, git 2.43 or newer, git-lfs and the server programs of PostgreSQL 16 or newer. The tests start their own PostgreSQL. "Try it" in the [README](README.md#try-it) runs a server.
 
 ```sh
 go build ./...
@@ -24,12 +24,7 @@ The whole suite takes several minutes. While you work, name the package: `go tes
 
 ## Documents
 
-Write short, plain English sentences. Never write that something works unless you ran it. After a change in `docs/design/`:
-
-```sh
-python3 .claude/skills/change-design/scripts/check.py   # must end with "faults: 0"
-docs/design/schema-test/run.sh                          # only after a change to schema.sql
-```
+Write short, plain English sentences. Never write that something works unless you ran it. After a change to `docs/design/schema.sql`, run `docs/design/schema-test/run.sh`.
 
 Files in `docs/research/` record what was thought at the time. Add new ones, but do not rewrite old ones.
 

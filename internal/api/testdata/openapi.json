@@ -1410,6 +1410,14 @@
                   "source_repo": {
                     "type": "string",
                     "description": "the fork that has the changeset, for requested"
+                  },
+                  "attempt": {
+                    "type": "integer",
+                    "description": "of claim: the report counts only for that job"
+                  },
+                  "requested_at": {
+                    "type": "integer",
+                    "description": "of claim, with attempt"
                   }
                 },
                 "required": [
@@ -1523,6 +1531,9 @@
                         "attempt": {
                           "type": "integer"
                         },
+                        "requested_at": {
+                          "type": "integer"
+                        },
                         "lease_until": {
                           "type": "integer"
                         },
@@ -1536,6 +1547,7 @@
                         "git_id",
                         "name",
                         "attempt",
+                        "requested_at",
                         "lease_until",
                         "tree"
                       ],

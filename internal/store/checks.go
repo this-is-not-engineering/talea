@@ -40,16 +40,15 @@ ON CONFLICT (repo_id, changeset_id, name) DO UPDATE SET
 WHERE checks.state = 'fail'
 RETURNING state`
 
-// No row means that another runner has the job. A runner's fail of a job that
-// was lost once is turned into a pass only by that runner: the table does not
-// keep who lost it.
+// No row means that another runner has the job, or that the report names a job
+// that is not the present one: requested_at and attempts name a claim. The table
+// does not keep who lost one, so a report that names none is not tested.
 const reportCheck = insertCheck + `VALUES ($1,$2,$3,$4,$5,$6,NULL,$7,NULL,0,0,$8,$7)
 ON CONFLICT (repo_id, changeset_id, name) DO UPDATE SET
   state = excluded.state, output = excluded.output, lease_until = 0,
   reported_by = excluded.reported_by, updated_at = excluded.updated_at
 WHERE (checks.state <> 'running' OR checks.lease_until <= $7 OR checks.claimed_by = $9)
-  AND NOT (checks.state = 'fail' AND excluded.state = 'pass'
-    AND checks.reported_by IS NOT NULL AND checks.attempts >= 2 AND checks.claimed_by IS DISTINCT FROM $9)
+  AND (CAST($11 AS BIGINT) = 0 OR checks.requested_at = $10 AND checks.attempts = $11)
 RETURNING state`
 
 // lockChecks takes the repository row, as moveRefs does, so that a result and a
@@ -184,6 +183,8 @@ type CheckSetInput struct {
 	State       string `json:"state" jsonschema:"requested, pass or fail"`
 	Output      string `json:"output,omitempty" jsonschema:"end of the log"`
 	SourceRepo  string `json:"source_repo,omitempty" jsonschema:"the fork that has the changeset, for requested"`
+	Attempt     int64  `json:"attempt,omitempty" jsonschema:"of claim: the report counts only for that job"`
+	RequestedAt int64  `json:"requested_at,omitempty" jsonschema:"of claim, with attempt"`
 }
 
 // CheckSetOutput is the state after the call.
@@ -203,6 +204,8 @@ func (in CheckSetInput) Valid() error {
 		return invalid("name", "name is not the name of a check")
 	case in.State != "requested" && in.State != "pass" && in.State != "fail":
 		return invalid("state", "state is requested, pass or fail")
+	case (in.Attempt == 0) != (in.RequestedAt == 0) || in.Attempt < 0 || in.RequestedAt < 0 || in.Attempt != 0 && in.State == "requested":
+		return invalid("attempt", "attempt and requested_at are those of claim, together, for pass and fail")
 	case in.SourceRepo != "" && in.State != "requested":
 		return invalid("source_repo", "source_repo is for requested only")
 	case len(in.ChangesetID) != 64 && len(in.ChangesetID) != 40 || !isHex(in.ChangesetID):
@@ -316,7 +319,7 @@ func (s *Store) CheckSet(ctx context.Context, c *access.Caller, in CheckSetInput
 		}
 		var state string
 		err = tx.QueryRowContext(ctx, reportCheck, repo.Access.ID[:], id[:], in.Name, repo.Pool[:], in.State,
-			cleanOutput(in.Output), t, c.Principal[:], orNull(c.TokenID)).Scan(&state)
+			cleanOutput(in.Output), t, c.Principal[:], orNull(c.TokenID), in.RequestedAt, in.Attempt).Scan(&state)
 		if errors.Is(err, sql.ErrNoRows) {
 			return noMove(access.ErrConflict, map[string]any{"reason": "claimed"}, "another runner took %s after you", in.Name)
 		}
@@ -560,6 +563,7 @@ type CheckJob struct {
 	GitID       format.GitID `json:"git_id"`
 	Name        string       `json:"name"`
 	Attempt     int64        `json:"attempt"`
+	RequestedAt int64        `json:"requested_at"` // with attempt, names this job in check_set
 	LeaseUntil  int64        `json:"lease_until"`
 	Tree        string       `json:"tree"` // the path of the tar
 }
@@ -695,14 +699,13 @@ func (s *Store) take(ctx context.Context, c *access.Caller, in ClaimInput, repo 
 		}
 		j := &CheckJob{Name: in.Name, LeaseUntil: t + (time.Duration(in.Minutes) * time.Minute).Microseconds()}
 		var id []byte
-		var requested int64
 		err = tx.QueryRowContext(ctx, `UPDATE checks SET state = 'running', claimed_by = $4, lease_until = $5, attempts = attempts + 1, updated_at = $3
 			WHERE repo_id = $1 AND name = $2 AND state IN ('requested', 'running') AND lease_until <= $3 AND attempts < 2
 			  AND changeset_id = (SELECT changeset_id FROM checks
 			    WHERE repo_id = $1 AND name = $2 AND state IN ('requested', 'running') AND lease_until <= $3 AND attempts < 2
 			    ORDER BY requested_at LIMIT 1)
 			RETURNING changeset_id, attempts, requested_at`,
-			repo[:], in.Name, t, orNull(c.TokenID), j.LeaseUntil).Scan(&id, &j.Attempt, &requested)
+			repo[:], in.Name, t, orNull(c.TokenID), j.LeaseUntil).Scan(&id, &j.Attempt, &j.RequestedAt)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
@@ -715,7 +718,7 @@ func (s *Store) take(ctx context.Context, c *access.Caller, in ClaimInput, repo 
 			WHERE r.repo_id=$1 AND c.changeset_id=$2`, repo[:], id).Scan(&git); err != nil {
 			return err
 		}
-		j.GitID, job, waited = format.GitID(git), j, t-requested
+		j.GitID, job, waited = format.GitID(git), j, t-j.RequestedAt
 		return nil
 	})
 	if err != nil {
