@@ -1,6 +1,6 @@
 # Talea
 
-An open source-control server, written in Go, for teams where people and AI agents work in the same repositories. It is meant as a base that forge products can be built on, as GitHub and GitLab were built on git.
+An open source-control server, written in Go, for teams where people and AI agents work in the same repositories.
 
 **Status: under construction. A server of one machine runs and does what steps 1 to 3 of the plan build: an agent can create, read and land changesets, a stock `git` can clone, fetch and push over HTTPS and SSH, and `tal import` brings in a git repository. A branch can require checks.** [Try it](#try-it).
 
