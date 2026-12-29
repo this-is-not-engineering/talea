@@ -883,6 +883,28 @@ func (x *mover) landed(mv *Move, tip format.ID, moveNo int64) error {
 	return nil
 }
 
+// LandCandidates gives the drafts that an earlier land of source has made on
+// this tip for the same caller, newest first (merging.md, "How land works",
+// step 4). Only land's own count: a draft of changeset_combine can hold a
+// resolution that this call did not ask for.
+func (s *Store) LandCandidates(ctx context.Context, repo format.RowID, c *access.Caller, source, onto format.ID, how string) (ids []format.ID, err error) {
+	err = each(ctx, s.db.Read, func(rows *sql.Rows) error {
+		var id []byte
+		err := rows.Scan(&id)
+		if err == nil {
+			ids = append(ids, format.ID(id))
+		}
+		return err
+	}, `SELECT w.changeset_id FROM rewrites w CROSS JOIN drafts d CROSS JOIN origins o
+		WHERE w.repo_id=$1 AND w.from_id=$2 AND w.onto_id=$3 AND w.how=$4
+		  AND d.repo_id=w.repo_id AND d.changeset_id=w.changeset_id AND d.expires_at>$5
+		  AND o.pool_id=w.pool_id AND o.changeset_id=w.changeset_id AND o.repo_id=w.repo_id
+		  AND o.principal_id=$6 AND o.via='land' AND o.launched_by IS NOT DISTINCT FROM $7
+		ORDER BY d.created_at DESC, w.changeset_id`,
+		repo[:], source[:], onto[:], how, now(), c.Principal[:], orNull(c.Launcher))
+	return ids, err
+}
+
 // Earlier is the move that a request_key has made already.
 type Earlier struct {
 	MoveNo, EventNo int64      // EventNo is 0 when the event is gone

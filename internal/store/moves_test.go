@@ -730,3 +730,45 @@ func TestCheckMove(t *testing.T) {
 		noFaults(t, s)
 	})
 }
+
+// A repeated land finds the draft that it made before, and no other.
+func TestLandCandidates(t *testing.T) {
+	eachStore(t, func(t *testing.T, s *Store) {
+		owner(t, s)
+		repo, _ := newRepo(t, s, "r")
+		a := commit(t, s, repo, "a", map[string]string{"f": "1"})
+		source := commit(t, s, repo, "source", map[string]string{"g": "2"}, a)
+		made := func(message, via, how string, by *access.Caller) format.ID {
+			in := input(t, s, repo, message, map[string]string{"g": "2"}, a)
+			in.Via, in.Caller = via, by
+			in.Rewrite = &Rewrite{From: []format.ID{source}, How: how, Onto: a}
+			return store(t, s, in).ID
+		}
+		run := *ana
+		run.Launcher = format.RowID{8}
+		old := made("older", "land", "rebase", ana)
+		next := made("newer", "land", "rebase", ana)
+		made("combined", "mcp", "rebase", ana)
+		made("squashed", "land", "squash", ana)
+		ran := made("of a run", "land", "rebase", &run)
+		find := func(by *access.Caller, onto format.ID) []format.ID {
+			ids, err := s.LandCandidates(ctx, repo, by, source, onto, "rebase")
+			must(t, err)
+			return ids
+		}
+		if got := find(ana, a); !slices.Equal(got, []format.ID{next, old}) {
+			t.Errorf("candidates: %v", got)
+		}
+		if got := find(&run, a); !slices.Equal(got, []format.ID{ran}) {
+			t.Errorf("of the run: %v", got)
+		}
+		if got := find(ana, source); got != nil {
+			t.Errorf("on another tip: %v", got)
+		}
+		exec(t, s, `UPDATE drafts SET expires_at=0 WHERE changeset_id=$1`, next[:])
+		if got := find(ana, a); !slices.Equal(got, []format.ID{old}) {
+			t.Errorf("after expiry: %v", got)
+		}
+		noFaults(t, s)
+	})
+}
