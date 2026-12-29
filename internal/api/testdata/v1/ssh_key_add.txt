@@ -1,0 +1,13 @@
+POST /v1/ssh_key_add
+{
+  "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIC",
+  "label": "laptop",
+  "seconds": 3600
+}
+
+200
+Content-Type: application/json
+{
+  "key_id": "<row1>",
+  "fingerprint": "SHA256:baqJQcVDEweKmw1OiZxGooCG2MGxYtwsQQzzOstxmiA"
+}

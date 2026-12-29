@@ -42,6 +42,9 @@ With TAL_SERVER and TAL_TOKEN:
   land <repo> <changeset> [--to <branch>] [--how rebase|exact] [--dry-run] [--json]
   import <url|directory|bundle> <repo> [--json]
   import --stop <repo>
+  ssh-key add <file.pub> [--label <text>] [--days <n>] [--json]
+  ssh-key list [<account>] [--json]
+  ssh-key revoke <key id>
   mcp
 `
 
@@ -114,7 +117,7 @@ func run(ctx context.Context, args []string) error {
 		return errUsage
 	}
 	name, rest := args[0], args[1:]
-	if (name == "admin" || name == "db" || name == "changeset") && len(rest) > 0 {
+	if (name == "admin" || name == "db" || name == "changeset" || name == "ssh-key") && len(rest) > 0 {
 		name, rest = name+" "+rest[0], rest[1:]
 	}
 	switch name {
@@ -138,6 +141,12 @@ func run(ctx context.Context, args []string) error {
 		return landCommand(ctx, rest)
 	case "import":
 		return importCommand(ctx, rest)
+	case "ssh-key add":
+		return sshKeyAdd(ctx, rest)
+	case "ssh-key list":
+		return sshKeyList(ctx, rest)
+	case "ssh-key revoke":
+		return sshKeyRevoke(ctx, rest)
 	case "mcp":
 		return mcpProxy(ctx, rest, os.Stdin, os.Stdout)
 	case "help", "-h", "--help":

@@ -60,6 +60,9 @@ var inputs = map[string]string{
 	"rule_set":           `{"repo":"$R","ref":"refs/heads/main","protect":true}`,
 	"rule_list":          `{"repo":"$R"}`,
 	"events":             `{"repo":"$R"}`,
+	"ssh_key_add":        `{"public_key":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB","label":"l","seconds":60}`,
+	"ssh_key_list":       `{}`,
+	"ssh_key_revoke":     `{"key_id":"00000000000000000000000000000001"}`,
 }
 
 func input(t testing.TB, o *operation, repo string) string {
