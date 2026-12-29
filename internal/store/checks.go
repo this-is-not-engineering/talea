@@ -270,7 +270,7 @@ func (s *Store) CheckSet(ctx context.Context, c *access.Caller, in CheckSetInput
 			return errors.Join(err, noRevisionIf(!ok))
 		}
 		if in.SourceRepo != "" {
-			if err := showFork(ctx, tx, c, repo, from.Access.ID, id); err != nil {
+			if err := showFork(ctx, tx, c, repo.Pool, repo.Access.ID, from.Access.ID, id); err != nil {
 				return err
 			}
 		}
@@ -339,9 +339,10 @@ func noRevisionIf(missing bool) error {
 	return nil
 }
 
-// showFork makes a changeset of a fork a draft of repo, with the LFS objects
-// that it and the new ones below it name (checks.md, "Changesets of a fork").
-func showFork(ctx context.Context, tx *sql.Tx, c *access.Caller, repo *Repo, from format.RowID, id format.ID) error {
+// showFork makes a changeset of the fork from a draft of repo, with the LFS
+// objects that it and the new ones below it name (checks.md, "Changesets of a
+// fork").
+func showFork(ctx context.Context, tx *sql.Tx, c *access.Caller, pool, repo, from format.RowID, id format.ID) error {
 	var objects int
 	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM (SELECT 1 FROM lfs_objects WHERE repo_id=$1 LIMIT 1) o`,
 		from[:]).Scan(&objects); err != nil {
@@ -351,7 +352,7 @@ func showFork(ctx context.Context, tx *sql.Tx, c *access.Caller, repo *Repo, fro
 	for todo, seen := []format.ID{id}, map[format.ID]bool{id: true}; objects > 0 && len(todo) > 0; {
 		at := todo[len(todo)-1]
 		todo = todo[:len(todo)-1]
-		known, err := readable(ctx, tx, repo.Pool, repo.Access.ID, at)
+		known, err := readable(ctx, tx, pool, repo, at)
 		if err != nil {
 			return err
 		}
@@ -363,7 +364,7 @@ func showFork(ctx context.Context, tx *sql.Tx, c *access.Caller, repo *Repo, fro
 			CROSS JOIN lfs_pointers p CROSS JOIN lfs_objects o
 			WHERE f.pool_id=$4 AND f.changeset_id=$5 AND p.pool_id=f.pool_id AND p.content_id=f.content_id
 			  AND o.repo_id=$6 AND o.oid=p.oid
-			ON CONFLICT (repo_id, oid) DO NOTHING`, repo.Access.ID[:], c.Principal[:], t, repo.Pool[:], at[:], from[:]); err != nil {
+			ON CONFLICT (repo_id, oid) DO NOTHING`, repo[:], c.Principal[:], t, pool[:], at[:], from[:]); err != nil {
 			return err
 		}
 		if err := each(ctx, tx, func(rows *sql.Rows) error {
@@ -374,14 +375,14 @@ func showFork(ctx context.Context, tx *sql.Tx, c *access.Caller, repo *Repo, fro
 				todo = append(todo, format.ID(b))
 			}
 			return err
-		}, `SELECT parent_id FROM changeset_parents WHERE pool_id=$1 AND changeset_id=$2`, repo.Pool[:], at[:]); err != nil {
+		}, `SELECT parent_id FROM changeset_parents WHERE pool_id=$1 AND changeset_id=$2`, pool[:], at[:]); err != nil {
 			return err
 		}
 	}
 	_, err := tx.ExecContext(ctx, `INSERT INTO drafts (repo_id, changeset_id, pool_id, principal_id, created_at, expires_at)
 		VALUES ($1,$2,$3,$4,$5,$6)
 		ON CONFLICT (repo_id, changeset_id) DO UPDATE SET expires_at = excluded.expires_at WHERE drafts.expires_at < excluded.expires_at`,
-		repo.Access.ID[:], id[:], repo.Pool[:], c.Principal[:], t, t+draftLife.Microseconds())
+		repo[:], id[:], pool[:], c.Principal[:], t, t+draftLife.Microseconds())
 	return err
 }
 

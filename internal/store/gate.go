@@ -20,7 +20,8 @@ import (
 // asking is what a refused move asks for, in a transaction of its own.
 type asking struct {
 	ref             string
-	head, source    format.ID // the new value, and the source of a land
+	head, source    format.ID     // the new value, and the source of a land
+	from            *format.RowID // the fork that the source of a land is in
 	names, onSource []string
 
 	found []askedCheck // what the transaction met, for CheckLines
@@ -154,7 +155,7 @@ func (x *mover) gate(mv *Move, head format.ID) error {
 	var onSource map[string]bool
 	same := false
 	if mv.Land != nil {
-		a.source = mv.Land.Source
+		a.source, a.from = mv.Land.Source, mv.Land.SourceRepo
 		// Results of the source count only for what the mapping made from it.
 		same = x.same[mv] && (head == a.source || slices.ContainsFunc(mv.Land.Pairs, func(p Pair) bool { return p.To == head }))
 		if onSource, err = x.passed(a.source); err != nil {
@@ -255,6 +256,18 @@ func (s *Store) askMissing(ctx context.Context, m *MoveCall, refused *MoveError)
 			ok, err := readable(ctx, tx, pool, m.Repo, target)
 			if err != nil {
 				return err
+			}
+			// A source in a fork becomes a draft here, as for check_set with
+			// source_repo. What stays unreadable is not asked for.
+			if !ok && a.from != nil && target == a.source {
+				if ok, err = readable(ctx, tx, pool, *a.from, target); err != nil {
+					return err
+				}
+				if ok {
+					if err := showFork(ctx, tx, m.Caller, pool, m.Repo, *a.from, target); err != nil {
+						return err
+					}
+				}
 			}
 			found := askedCheck{name: name}
 			if found.was, err = checkState(ctx, tx, m.Repo, target, name, t); err != nil {

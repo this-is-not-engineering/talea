@@ -4,6 +4,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"maps"
+	"math/rand/v2"
 	"slices"
 	"strings"
 	"sync"
@@ -318,6 +320,24 @@ func TestClaimQueue(t *testing.T) {
 						return
 					}
 					if out.Job == nil {
+						// Others were faster three times in a row: look again, while
+						// a job of a repository of this runner waits.
+						mine := repos[:2]
+						if n < 4 {
+							mine = repos
+						}
+						left := 0
+						for _, r := range mine {
+							var waiting int
+							if err := s.db.Read.QueryRowContext(ctx, `SELECT count(*) FROM checks WHERE repo_id=$1 AND state='requested'`, r[:]).Scan(&waiting); err != nil {
+								t.Error(err)
+								return
+							}
+							left += waiting
+						}
+						if left > 0 {
+							continue
+						}
 						return
 					}
 					mu.Lock()
@@ -411,6 +431,13 @@ func (g *gated) missing(m MoveCall, missing, onSource []string) {
 func (g *gated) pass(id format.ID, name string) {
 	g.t.Helper()
 	set(g.t, g.s, g.run, "ana/shop", id, name, "pass")
+}
+
+// report is pass for another goroutine: it may not end the test.
+func (g *gated) report(id format.ID, state string) {
+	if _, err := g.s.CheckSet(ctx, g.run, CheckSetInput{Repo: "ana/shop", ChangesetID: id.String(), Name: "test", State: state}); err != nil {
+		g.t.Error(err)
+	}
 }
 
 func TestGate(t *testing.T) {
@@ -597,6 +624,15 @@ func TestCheckFork(t *testing.T) {
 		land := g.land(g.base, id, id)
 		land.Moves[0].Land.SourceRepo = &fork
 		g.missing(land, []string{"test"}, []string{"test"})
+
+		// A refused land shows the source of a fork as check_set does.
+		other := commit(t, s, fork, "g", map[string]string{"b": "2"}, g.base)
+		land = g.land(g.base, other, other)
+		land.Moves[0].Land.SourceRepo = &fork
+		g.missing(land, []string{"test"}, []string{"test"})
+		if got := rowsOf(t, s, g.repo, other); !slices.Equal(got, []string{"test requested caller"}) {
+			t.Error(got)
+		}
 		noFaults(t, s)
 	})
 }
@@ -633,6 +669,128 @@ func TestCheckLines(t *testing.T) {
 		}
 		if got := rowsOf(t, s, g.repo, next); !slices.Equal(got, []string{"test requested caller"}) {
 			t.Error(got)
+		}
+	})
+}
+
+// checks.md, "Tests that prove it", 4: a result and a move come one after the
+// other. A branch never moves to a changeset after its failure is in the log.
+func TestReportRace(t *testing.T) {
+	eachStore(t, func(t *testing.T, s *Store) {
+		g := newGated(t, s)
+		tip, moved := g.base, 0
+		for i := range 100 {
+			next := commit(t, s, g.repo, fmt.Sprint("n", i), map[string]string{"a": fmt.Sprint("n", i)}, tip)
+			g.pass(next, "test")
+			var wg sync.WaitGroup
+			var out []Moved
+			var err error
+			wg.Go(func() { out, err = s.MoveRefs(ctx, callOf(g.repo, to(main_, tip, next))) })
+			wg.Go(func() { g.report(next, "fail") })
+			wg.Wait()
+			if err != nil {
+				if !errors.Is(err, ErrChecksMissing) {
+					t.Fatal(err)
+				}
+				continue
+			}
+			tip = next
+			moved++
+			// The second report has its event after the event of the move.
+			var failed int64
+			must(t, s.db.Read.QueryRowContext(ctx, `SELECT max(event_no) FROM events WHERE repo_id=$1 AND kind='check'`, g.repo[:]).Scan(&failed))
+			if failed < out[0].EventNo {
+				t.Fatalf("round %d: the move %d followed the failure %d", i, out[0].EventNo, failed)
+			}
+		}
+		t.Logf("%d of 100 moves came first", moved)
+		noFaults(t, s)
+	})
+}
+
+// checks.md, "Tests that prove it", 3: the gate's comparison of ids agrees with
+// a comparison of the files, for 1,000 random candidates.
+func TestSameAsSource(t *testing.T) {
+	eachStore(t, func(t *testing.T, s *Store) {
+		repo, pool := newRepo(t, s, "r")
+		// Files and directories that can take each other's place.
+		paths := []string{"a", "b", "d", "d/x", "d/y", "e/z/w"}
+		random := rand.New(rand.NewPCG(1, 2))
+		tree := func() map[string]string {
+			out := map[string]string{}
+			for _, i := range random.Perm(len(paths)) {
+				p := paths[i]
+				if _, file := out["d"]; file && strings.HasPrefix(p, "d/") || p == "d" && (out["d/x"] != "" || out["d/y"] != "") {
+					continue
+				}
+				if random.IntN(2) == 0 {
+					out[p] = fmt.Sprint(random.IntN(2))
+				}
+			}
+			return out
+		}
+		changes := func(from, to map[string]string) map[string]string {
+			out := map[string]string{}
+			for p := range from {
+				if _, ok := to[p]; !ok {
+					out[p] = gone
+				}
+			}
+			for p, v := range to {
+				if from[p] != v {
+					out[p] = v
+				}
+			}
+			return out
+		}
+		made := map[string]format.ID{}
+		child := func(parent format.ID, from, to map[string]string) format.ID {
+			key := fmt.Sprint(parent, to)
+			if id, ok := made[key]; ok {
+				return id
+			}
+			made[key] = commit(t, s, repo, "c", changes(from, to), parent)
+			return made[key]
+		}
+		empty := commit(t, s, repo, "empty", nil)
+		agreed, rounds := [2]int{}, 1000
+		if s.db.Postgres() {
+			rounds = 200 // the comparison is the same; 1,000 commits there cost a minute under -race
+		}
+		for range rounds {
+			onto, source := tree(), tree()
+			// A candidate near its source, so that both answers come often.
+			candidate := maps.Clone(source)
+			if random.IntN(2) == 0 {
+				candidate = tree()
+			}
+			ontoID := child(empty, nil, onto)
+			sourceID, candidateID := child(empty, nil, source), child(ontoID, onto, candidate)
+			if sourceID == candidateID {
+				continue
+			}
+			want := true
+			for p, v := range changes(onto, candidate) {
+				at, there := source[p]
+				if v == gone {
+					want = want && !there
+				} else {
+					want = want && there && at == v
+				}
+			}
+			got, err := s.sameAsSource(ctx, pool, &Move{Land: &Landing{Pairs: []Pair{{From: sourceID, To: candidateID}}}})
+			must(t, err)
+			if got != want {
+				t.Fatalf("onto %v, source %v, candidate %v: same = %v", onto, source, candidate, got)
+			}
+			if got {
+				agreed[0]++
+			} else {
+				agreed[1]++
+			}
+		}
+		if agreed[0] < rounds/20 || agreed[1] < rounds/20 {
+			t.Error("one answer is rare:", agreed)
 		}
 	})
 }
