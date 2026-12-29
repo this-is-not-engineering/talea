@@ -436,14 +436,14 @@ func TestEndToEnd(t *testing.T) {
 			database = emptyDatabase(t, dsn)
 		}
 		other := install(t, database)
+		if out := ok(t, nil, "restore", "--config", other.config, backup); !strings.Contains(out, `"faults":0`) {
+			t.Fatal("restore:", out)
+		}
 		must(t, os.MkdirAll(filepath.Join(other.dataDir, "keys"), 0o700))
 		for _, key := range []string{"signing_key", "credential_key", "ssh_host_ed25519_key"} {
 			b, err := os.ReadFile(filepath.Join(in.dataDir, "keys", key))
 			must(t, err)
 			must(t, os.WriteFile(filepath.Join(other.dataDir, "keys", key), b, 0o600))
-		}
-		if out := ok(t, nil, "restore", "--config", other.config, backup); !strings.Contains(out, `"faults":0`) {
-			t.Fatal("restore:", out)
 		}
 		if _, _, code := tal(t, nil, "", "", "restore", "--config", other.config, backup); code == 0 {
 			t.Error("restore over a database was taken")

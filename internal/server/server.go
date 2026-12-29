@@ -166,7 +166,9 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger, listening func(net.
 		return failed
 	}
 	// A last renewal: the next start takes the same homes within seconds.
-	return s.renew(closing)
+	last, cancelLast := context.WithTimeout(context.Background(), leaseEvery)
+	defer cancelLast()
+	return s.renew(last)
 }
 
 // empty removes what is in a directory that may be missing.

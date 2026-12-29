@@ -187,6 +187,11 @@ func local(ctx context.Context, name string, args []string) error {
 	case "admin key-revoke":
 		return server.KeyRevoke(ctx, cfg, c.arg(0))
 	}
+	if name == "restore" { // a new machine may not have the directory yet
+		if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
+			return err
+		}
+	}
 	if err := server.CheckOwner(cfg.DataDir); err != nil {
 		return err
 	}
