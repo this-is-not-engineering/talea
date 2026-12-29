@@ -31,7 +31,10 @@ type Command struct {
 	Protocol string   // GIT_PROTOCOL as the client sent it
 	Dir      string   // working directory
 	// Stdin must end or fail by itself: Run returns only when it has been read.
-	Stdin  io.Reader
+	Stdin io.Reader
+	// Loose is for input that does not end by itself: Run does not wait for it,
+	// and the read of it ends when the source does.
+	Loose  bool
 	Stdout io.Writer
 	Stderr io.Writer // gets all of standard error; an Error keeps only its head
 	// ExtraFiles hands the lock of data_dir to the programs that write refs, and to repack.
@@ -113,7 +116,18 @@ func Run(ctx context.Context, c Command) error {
 	var in *gate
 	if c.Stdin != nil {
 		in = &gate{r: c.Stdin, open: make(chan struct{})}
-		cmd.Stdin = in
+		if !c.Loose {
+			cmd.Stdin = in
+		} else {
+			pipe, err := cmd.StdinPipe()
+			if err != nil {
+				return &Error{Args: c.Args, Err: err}
+			}
+			go func() {
+				io.Copy(pipe, in)
+				pipe.Close()
+			}()
+		}
 	}
 
 	var kill *time.Timer
@@ -127,6 +141,10 @@ func Run(ctx context.Context, c Command) error {
 	if err := cmd.Start(); err != nil {
 		if ctx.Err() != nil {
 			err = context.Cause(ctx)
+		}
+		if in != nil {
+			in.err = err
+			close(in.open) // or the reader of Loose input waits for ever
 		}
 		return &Error{Args: c.Args, Err: err}
 	}

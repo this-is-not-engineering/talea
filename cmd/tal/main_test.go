@@ -17,6 +17,9 @@ func TestMain(m *testing.M) {
 		// Not main and os.Exit: the race detector sleeps a second before it ends.
 		syscall.Exit(gitcopy.RunHook(os.Args[0], os.Stdin, os.Stdout, os.Stderr))
 	}
+	if os.Getenv("TAL_TEST_AS") == "ssh" {
+		os.Exit(sshClient(os.Args[1:]))
+	}
 	if os.Getenv("TAL_TEST_AS") == "tal" {
 		taltest.SetHook() // reads TAL_TEST_KILL
 		// For the server the end of its input means that the test died. Other

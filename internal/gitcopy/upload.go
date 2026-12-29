@@ -153,24 +153,30 @@ func (c *Copies) door(r *http.Request) (*access.Caller, *store.Repo, *refusal) {
 		return nil, nil, login
 	}
 	name := r.PathValue("owner") + "/" + strings.TrimSuffix(strings.ToLower(r.PathValue("name")), ".git")
+	repo, no := c.openRepo(ctx, caller, name)
+	return caller, repo, no
+}
+
+// open is steps 2 and 4 of the door.
+func (c *Copies) openRepo(ctx context.Context, caller *access.Caller, name string) (*store.Repo, *refusal) {
 	repo, err := c.Store.OpenRepo(ctx, caller, name, "read")
 	switch {
 	case err == nil:
 	case !errors.Is(err, access.ErrNotFound) && !errors.Is(err, access.ErrDenied):
-		return caller, nil, busyRefusal(err)
+		return nil, busyRefusal(err)
 	case caller.Anonymous:
-		return caller, nil, login
+		return nil, &refusal{status: http.StatusUnauthorized, text: "login needed"}
 	case errors.Is(err, access.ErrNotFound):
-		return caller, nil, &refusal{status: http.StatusNotFound, text: "no such repository, or you may not read it"}
+		return nil, &refusal{status: http.StatusNotFound, text: "no such repository, or you may not read it"}
 	default:
-		return caller, nil, &refusal{status: http.StatusForbidden, text: err.Error()}
+		return nil, &refusal{status: http.StatusForbidden, text: err.Error()}
 	}
 	if repo.Mode == "removing" {
 		db.GitRefused.Add(1, "removal")
-		return caller, nil, &refusal{status: http.StatusServiceUnavailable, after: 600,
+		return nil, &refusal{status: http.StatusServiceUnavailable, after: 600,
 			text: "data is being removed from this repository; try again in 10 minutes"}
 	}
-	return caller, repo, nil
+	return repo, nil
 }
 
 func (c *Copies) view(ctx context.Context, f func(*sql.Tx) error) error {
@@ -264,7 +270,11 @@ func (c *Copies) log(ctx context.Context, operation string, caller *access.Calle
 		}
 	}
 	c.Log.InfoContext(ctx, "git", attrs...)
-	db.Requests.Add(1, operation, "git_https", codeOf(no))
+	via := "git_https"
+	if caller != nil && caller.Via != "" {
+		via = caller.Via
+	}
+	db.Requests.Add(1, operation, via, codeOf(no))
 }
 
 // infoRefs is GET info/refs: the abilities of the server, or the list of refs.

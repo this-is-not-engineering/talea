@@ -64,7 +64,7 @@ func TestConfig(t *testing.T) {
 		`{` + base + `,"surprise":1}`, `{` + base + `}{}`, `{` + base + `,"tls":{"cert":"a"}}`,
 		`{` + base + `,"tls":{"ca":"a"}}`, `{` + base + `,"database":"mysql://x"}`, `{` + base + `,"trusted_proxies":["x"]}`,
 		`{` + base + `,"contents":{"bucket":"b"}}`, `{` + base + `,"internal_addr":"10.0.0.1:7443"}`,
-		`{` + base + `,"ssh_addr":":22"}`, `{` + base + `,"issuers":[{"url":"https://login.example"}]}`,
+		`{` + base + `,"issuers":[{"url":"https://login.example"}]}`,
 	} {
 		if _, err := load(t, text); err == nil {
 			t.Error("accepted", text)

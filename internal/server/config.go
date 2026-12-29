@@ -1,5 +1,5 @@
 // Package server runs one Talea server: the configuration, the lock on the data
-// directory, start and stop, health, the HTTP listener and the job loop.
+// directory, start and stop, health, the listeners for HTTPS and SSH and the job loop.
 // docs/design/servers.md is the specification.
 package server
 
@@ -101,8 +101,6 @@ func (c *Config) check() error {
 		return errors.New(`contents: only "disk" is built`)
 	case c.InternalAddr != "":
 		return errors.New("internal_addr: several servers are not built")
-	case c.SSHAddr != "":
-		return errors.New("ssh_addr: git over SSH is not built")
 	case len(c.Issuers) > 0:
 		return errors.New("issuers: sign-in is not built")
 	}

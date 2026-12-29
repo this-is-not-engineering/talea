@@ -164,7 +164,23 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger, listening func(net.
 	keptDone := make(chan struct{})
 	go func() { defer close(keptDone); copies.KeepCurrent(jobs) }()
 	go func() { defer close(leaseDone); s.keepLease(run, fail) }()
-	served := make(chan error, 1)
+	served := make(chan error, 2)
+	var overSSH *sshServer
+	if cfg.SSHAddr != "" {
+		host, err := readKey(cfg.DataDir, hostKey)
+		if err == nil {
+			overSSH, err = listenSSH(cfg.SSHAddr, host, d, copies, log)
+		}
+		if err != nil {
+			listener.Close()
+			return err
+		}
+		go func() {
+			if err := overSSH.serve(); err != nil {
+				served <- err
+			}
+		}()
+	}
 	go func() {
 		if cfg.TLS.Cert != "" {
 			served <- web.ServeTLS(listener, cfg.TLS.Cert, cfg.TLS.Key)
@@ -191,10 +207,18 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger, listening func(net.
 	st.StopEvents() // waiting calls return with what they have
 	closing, cancel := context.WithTimeout(context.Background(), requestWait)
 	defer cancel()
+	sshClosed := make(chan struct{})
+	go func() {
+		defer close(sshClosed)
+		if overSSH != nil {
+			overSSH.close(closing)
+		}
+	}()
 	if err := web.Shutdown(closing); err != nil {
 		log.Warn("requests did not end", "cause", err.Error())
 		web.Close()
 	}
+	<-sshClosed
 	stopJobs()
 	<-jobsDone
 	<-keptDone
