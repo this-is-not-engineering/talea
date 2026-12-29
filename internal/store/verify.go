@@ -444,8 +444,8 @@ func (v *verifier) kept(ctx context.Context, id format.ID) (*format.Proof, error
 	return p, nil
 }
 
-// changesetBytes applies the stored changes to the tree of the first parent and
-// computes all that is derived again. The chain is a rule about rows.
+// changesetBytes compares the stored changes with the trees and computes all
+// that is derived again. The chain is a rule about rows.
 func (v *verifier) changesetBytes(ctx context.Context, id format.ID) (bool, error) {
 	var tail, fix, git, tree []byte
 	var generation, depth, committed int64
@@ -510,14 +510,25 @@ func (v *verifier) changesetBytes(ctx context.Context, id format.ID) (bool, erro
 			return false, err
 		}
 	}
-	root, _, err := format.Apply(old, c.Changes, load, func(id format.ID) (format.Blob, error) { return v.blob(ctx, id) })
+	// Apply of the changes is not always the stored tree: an imported commit can
+	// differ from its parent in the form of a tree only. So the changes must be
+	// the exact difference, and the tree must have the form that the record says.
+	root, err := load(format.ID(tree))
+	var changes []format.Change
+	if err == nil {
+		changes, err = format.Diff(old, root, load)
+	}
 	if damage(err) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
 	}
-	if root.ID() != format.ID(tree) {
+	sameChange := func(a, b format.Change) bool {
+		return bytes.Equal(a.Path, b.Path) && a.Mode == b.Mode && a.Blob == b.Blob && a.Link == b.Link
+	}
+	if form := root.GitTree(); !slices.EqualFunc(changes, c.Changes, sameChange) ||
+		(form == nil) != (fix == nil) || form != nil && !bytes.Equal(form[:], fix) {
 		return false, nil
 	}
 
