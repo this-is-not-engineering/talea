@@ -381,3 +381,38 @@ func TestRemovalScanOpensBeforeReady(t *testing.T) {
 		}
 	})
 }
+
+// Two blocks hold one repository: git opens only after the last one, with the
+// mode from before the first, whichever ends first (removal.md, test 10).
+func TestRemovalTwoBlocks(t *testing.T) {
+	eachStore(t, func(t *testing.T, s *Store) {
+		owner(t, s)
+		serverAdminAccount(t, s, ana)
+		app, err := s.RepoCreate(ctx, ana, format.RowID{}, RepoCreateInput{Repo: "ana/app"})
+		must(t, err)
+		admins := []*access.Caller{holder(t, s, 8, "bob", app.ID, "repo_admin"), holder(t, s, 9, "eve", app.ID, "repo_admin")}
+		yes := true
+		_, err = s.RepoSet(ctx, ana, RepoSetInput{Repo: "ana/app", Archived: &yes})
+		must(t, err)
+		mode := func() string { return one[string](t, s, `SELECT mode FROM repos WHERE repo_id=$1`, app.ID[:]) }
+		for _, order := range [][2]int{{0, 1}, {1, 0}} {
+			var ids [2]format.RowID
+			for i, admin := range admins {
+				made, err := s.RemovalCreate(ctx, admin, RemovalCreateInput{Repo: "ana/app",
+					Literals: []RemovalLiteral{{Find: fmt.Sprintf("leaked-%d-%d-abcdefghijklmnop", order[0], i)}}})
+				must(t, err)
+				ids[i] = made.RemovalID
+			}
+			for n, i := range order {
+				if got := mode(); got != "removing" {
+					t.Errorf("order %v, before cancel %d: mode %s", order, n, got)
+				}
+				_, err := s.RemovalCancel(ctx, admins[i], RemovalRef{ids[i]})
+				must(t, err)
+			}
+			if got := mode(); got != "archived" {
+				t.Errorf("order %v: mode %s", order, got)
+			}
+		}
+	})
+}
