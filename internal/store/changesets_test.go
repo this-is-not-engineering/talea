@@ -364,3 +364,33 @@ func TestContents(t *testing.T) {
 		noFaults(t, s)
 	})
 }
+
+// One Content in two calls must not cost a file that a row names, and no row may
+// name a file that a first call deleted.
+func TestContentUsedTwice(t *testing.T) {
+	eachStore(t, func(t *testing.T, s *Store) {
+		repo, _ := newRepo(t, s, "r")
+		in := input(t, s, repo, "x", map[string]string{"a": "kept"})
+		first := store(t, s, in)
+		store(t, s, in) // the changeset is there: no new row
+		in.Tail, in.Parents = tail(t, "on top"), []format.ID{first.ID}
+		in.Changes[0].Path = []byte("b")
+		store(t, s, in) // the content row is there
+		if data, _, _ := fileBytes(t, s, in.Contents[0].ID); string(data) != "kept" {
+			t.Errorf("content = %q", data)
+		}
+
+		unused := input(t, s, repo, "y", map[string]string{"c": "dropped"})
+		change := unused.Changes
+		unused.Changes = nil
+		store(t, s, unused) // nothing names the content: its file goes
+		unused.Tail, unused.Changes = tail(t, "z"), change
+		if _, err := s.StoreChangeset(ctx, unused); !errors.Is(err, db.ErrUnavailable) {
+			t.Errorf("a deleted file: %v", err)
+		}
+		if count(t, s, "contents") != 1 {
+			t.Errorf("a row names a missing file")
+		}
+		noFaults(t, s)
+	})
+}

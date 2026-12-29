@@ -172,9 +172,21 @@ func (s *Store) writeFile(pool format.RowID, r io.Reader, size int64) (*Content,
 	return c, syncDir(filepath.Dir(path))
 }
 
-// insertContent writes the row of c, if the pool lacks it. used tells that the
-// row names the file of c; else the file is not needed.
-func insertContent(ctx context.Context, tx *sql.Tx, pool format.RowID, c *Content) (used bool, err error) {
+// named tells whether a row names the file of c. Only a file that no row names
+// may be deleted: a caller can pass one Content to two calls.
+func named(ctx context.Context, q querier, c *Content) (bool, error) {
+	var one int
+	err := q.QueryRowContext(ctx, `SELECT 1 FROM contents WHERE pool_id=$1 AND content_id=$2 AND file_name=$3`,
+		c.pool[:], c.ID[:], c.name).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// insertContent writes the row of c, if the pool lacks it. used tells that a row
+// names the file of c; else the file is not needed.
+func (s *Store) insertContent(ctx context.Context, tx *sql.Tx, pool format.RowID, c *Content) (used bool, err error) {
 	if c.pool != pool {
 		return false, fmt.Errorf("%w: the content was written for another pool", db.ErrUnavailable)
 	}
@@ -186,9 +198,13 @@ func insertContent(ctx context.Context, tx *sql.Tx, pool format.RowID, c *Conten
 	case err == nil && format.ID(other) != c.ID:
 		return false, fmt.Errorf("%w: another content has the git id %s", format.ErrInvalid, c.Git)
 	case err == nil:
-		return false, nil
+		return named(ctx, tx, c)
 	case !errors.Is(err, sql.ErrNoRows):
 		return false, err
+	}
+	// An earlier call can have deleted it. A row must never name a missing file.
+	if _, err := os.Stat(s.contentPath(c)); err != nil {
+		return false, disk(err)
 	}
 	res, err := tx.ExecContext(ctx, `INSERT INTO contents (pool_id, content_id, git_id, size, file_name, stored_size, created_at)
 		VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (pool_id, content_id) DO NOTHING`,
@@ -196,8 +212,12 @@ func insertContent(ctx context.Context, tx *sql.Tx, pool format.RowID, c *Conten
 	if err != nil {
 		return false, err
 	}
-	if n, err := res.RowsAffected(); err != nil || n == 0 {
+	n, err := res.RowsAffected()
+	if err != nil {
 		return false, err
+	}
+	if n == 0 {
+		return named(ctx, tx, c)
 	}
 	if c.pointer != nil {
 		_, err = tx.ExecContext(ctx, `INSERT INTO lfs_pointers (pool_id, content_id, oid, size) VALUES ($1,$2,$3,$4)`,
@@ -238,7 +258,7 @@ func (s *Store) Upload(ctx context.Context, repo, principal format.RowID, r io.R
 			if err := s.db.LockPool(ctx, tx, c.pool); err != nil {
 				return err
 			}
-			used, err := insertContent(ctx, tx, c.pool, c)
+			used, err := s.insertContent(ctx, tx, c.pool, c)
 			if err != nil {
 				return err
 			}

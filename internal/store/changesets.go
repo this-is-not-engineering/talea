@@ -341,12 +341,15 @@ func (s *Store) write(ctx context.Context, tx *sql.Tx, in NewChangeset, p *plan,
 		}
 	}
 	for _, c := range contents {
-		used := false
+		var used bool
 		// A content without a change would be a row that nothing owns.
 		if !stored && wanted[c.ID] {
-			if used, err = insertContent(ctx, tx, p.pool, c); err != nil {
-				return err
-			}
+			used, err = s.insertContent(ctx, tx, p.pool, c)
+		} else {
+			used, err = named(ctx, tx, c)
+		}
+		if err != nil {
+			return err
 		}
 		if !used {
 			out.unused = append(out.unused, s.contentPath(c))
