@@ -216,7 +216,6 @@ func (c *Copies) Repack(ctx context.Context, j *store.Job) (time.Duration, error
 			return 0, unavailable(err)
 		}
 	}
-	start := time.Now()
 	// -l keeps the objects of the base of a pool out of a fork.
 	how := []string{"--geometric=2"}
 	if full {
@@ -232,7 +231,9 @@ func (c *Copies) Repack(ctx context.Context, j *store.Job) (time.Duration, error
 			return 0, err
 		}
 		marker := filepath.Join(filepath.Dir(dir), lastFull)
-		if err := errors.Join(os.WriteFile(marker, nil, 0o600), os.Chtimes(marker, start, start)); err != nil {
+		// The time of the end: what the repack wrote itself is not new next week.
+		now := time.Now()
+		if err := errors.Join(os.WriteFile(marker, nil, 0o600), os.Chtimes(marker, now, now)); err != nil {
 			return 0, unavailable(err)
 		}
 	}

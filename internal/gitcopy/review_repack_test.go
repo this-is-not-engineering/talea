@@ -116,3 +116,29 @@ func TestFollowRunWhileARunEnds(t *testing.T) {
 		}
 	})
 }
+
+// What the full repack wrote itself is not new a week later (servers.md,
+// "Repack and prune": a tenth of the bytes or more is new).
+func TestRepackOwnPackIsNotNew(t *testing.T) {
+	eachServed(t, func(t *testing.T, e *served) {
+		repo := e.repo("ana/app")
+		e.history(repo)
+		dir := e.copyDir(repo)
+		full(t, dir)
+		e.must(e.repack(repo))
+		files, err := filepath.Glob(filepath.Join(dir, "objects", "pack", "*"))
+		e.must(err)
+		// A week passes: every time goes back by the same.
+		for _, f := range append(files, filepath.Join(filepath.Dir(dir), lastFull)) {
+			info, err := os.Stat(f)
+			e.must(err)
+			then := info.ModTime().Add(-8 * 24 * time.Hour)
+			e.must(os.Chtimes(f, then, then))
+		}
+		packs, err := packsOf(dir)
+		e.must(err)
+		if fullDue(dir, packs) {
+			t.Error("another full repack is due, and nothing is new")
+		}
+	})
+}
