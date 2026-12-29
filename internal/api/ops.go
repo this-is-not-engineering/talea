@@ -174,6 +174,10 @@ func operations() []*operation {
 			return a.merge.Create(ctx, c, in)
 		}).tool("Make a changeset (commit) from edits, without a checkout. All changes apply to parent_id at once. " +
 			"The result is a draft until land puts it on a branch."),
+		op("draft_keep", func(in store.DraftKeepInput) (string, []string) { return in.Repo, nil },
+			func(ctx context.Context, a *api, c *access.Caller, in store.DraftKeepInput) (store.DraftKeepOutput, error) {
+				return a.Store.DraftKeep(ctx, c, in)
+			}),
 		op("draft_list", func(in read.DraftList) (string, []string) { return in.Repo, nil },
 			func(ctx context.Context, a *api, c *access.Caller, in read.DraftList) (read.DraftListOutput, error) {
 				return a.read.DraftList(ctx, c, in)

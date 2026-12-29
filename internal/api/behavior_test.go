@@ -32,6 +32,7 @@ var inputs = map[string]string{
 	"changeset_get":      `{"repo":"$R","rev":"main"}`,
 	"changeset_create":   `{"repo":"$R","parent_id":null,"message":"m","changes":[{"path":"a","text":"a"}]}`,
 	"draft_list":         `{"repo":"$R"}`,
+	"draft_keep":         `{"repo":"$R","changeset_id":"0000000000000000000000000000000000000000000000000000000000000000","days":1}`,
 	"repo_create":        `{"repo":"$R"}`,
 	"repo_get":           `{"repo":"$R"}`,
 	"repo_fork":          `{"repo":"$R","to":"ana/forked"}`,
