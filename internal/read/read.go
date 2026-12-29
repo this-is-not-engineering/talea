@@ -38,10 +38,13 @@ var (
 )
 
 // Reader runs the read operations of one server.
-type Reader struct{ store *store.Store }
+type Reader struct {
+	store  *store.Store
+	graphs graphs
+}
 
 // New gives the reader of a store.
-func New(s *store.Store) *Reader { return &Reader{s} }
+func New(s *store.Store) *Reader { return &Reader{store: s} }
 
 // timed limits a call to callTime. The function that it returns is deferred and
 // turns the error of a call that ran out of time into "unavailable".
@@ -193,6 +196,9 @@ func readPath(s string) ([]byte, error) {
 const (
 	opDirList   = 1
 	opDraftList = 2
+	opHistory   = 3
+	opDiff      = 4
+	opSearch    = 5
 )
 
 const cursorHead = 2 + 32 + 8
@@ -211,7 +217,7 @@ func encodeCursor(op byte, changeset format.ID, inputs any, position []byte) str
 func decodeCursor(s string, op byte, inputs any) (format.ID, []byte, error) {
 	var changeset format.ID
 	b, err := base64.RawURLEncoding.DecodeString(s)
-	if err != nil || len(b) < cursorHead || len(b) > cursorHead+format.MaxPath+1 || b[0] != 1 || b[1] != op {
+	if err != nil || len(b) < cursorHead || len(b) > cursorHead+format.MaxPath+64 || b[0] != 1 || b[1] != op {
 		return changeset, nil, fmt.Errorf("%w: the cursor cannot be read", format.ErrInvalid)
 	}
 	copy(changeset[:], b[2:])

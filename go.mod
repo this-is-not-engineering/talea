@@ -10,6 +10,7 @@ require (
 	golang.org/x/sys v0.49.0
 	golang.org/x/text v0.42.0
 	modernc.org/sqlite v1.64.0
+	znkr.io/diff v1.1.4
 )
 
 require (
