@@ -328,6 +328,25 @@ func TestPushForBranchEndToEnd(t *testing.T) {
 		f.commit(f.work, "mine", "two.txt", "mine\n")
 		f.refused(f.work, []string{"conflict: two.txt changed on main too"}, "origin", "HEAD:refs/for/main")
 		f.refused(f.work, []string{"refs/for cannot create one"}, "origin", "HEAD:refs/for/nowhere")
+
+		// A merge in the chain, behind the tip: the server merges it in.
+		merger := f.clone(f.admin, "ana/shop")
+		f.commit(merger, "side", "side.txt", "s\n")
+		taltest.Git(t, merger, "checkout", "--quiet", "-b", "feature", "HEAD~1")
+		f.commit(merger, "feature", "feature.txt", "f\n")
+		taltest.Git(t, merger, "merge", "--quiet", "--no-ff", "-m", "both", "main")
+		pushed := f.head(merger, "HEAD")
+		taltest.Git(t, other, "pull", "--quiet", "--rebase")
+		f.commit(other, "later", "later.txt", "l\n")
+		f.push(other, "origin", "HEAD:refs/for/main")
+		out = f.push(merger, "origin", "HEAD:refs/for/main")
+		if !strings.Contains(out, ", merged.") || strings.Contains(out, "error:") {
+			t.Errorf("a merged land:\n%s", out)
+		}
+		taltest.Git(t, merger, "fetch", "--quiet")
+		if f.head(merger, "origin/main^2") != pushed {
+			t.Errorf("the second parent is %s, pushed %s", f.head(merger, "origin/main^2"), pushed)
+		}
 		verify(t, f.in.config)
 	})
 }
