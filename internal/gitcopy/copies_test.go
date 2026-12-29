@@ -1139,7 +1139,7 @@ func TestCopyForkBorrows(t *testing.T) {
 		run := func(kind string) {
 			t.Helper()
 			works := map[string]func(context.Context, *store.Job) (time.Duration, error){"base": e.c.Base,
-				"git_copy": e.c.ForkCopy, "repack": e.c.Repack}
+				"git_copy": e.c.ForkCopy, "repack": e.c.Repack, "split_pool": e.s.Work, "unborrow": e.c.Unborrow}
 			j, err := e.s.TakeJob(bg, kind)
 			e.must(err)
 			if j == nil {
@@ -1216,6 +1216,19 @@ func TestCopyForkBorrows(t *testing.T) {
 		if count := trimmed(t, other, "count-objects", "-v"); !strings.Contains(count, "in-pack: 3\n") {
 			t.Error("the fork copied its base:", count)
 		}
+
+		// A fork that leaves the pool borrows nothing any more.
+		public := "public"
+		_, err = e.s.RepoSet(bg, e.ana, store.RepoSetInput{Repo: "ana/two", Visibility: &public,
+			ConfirmForks: []string{source.String(), first.String()}})
+		e.must(err)
+		run("split_pool")
+		run("unborrow")
+		if _, err := os.Stat(filepath.Join(other, "objects", "info", "alternates")); !errors.Is(err, fs.ErrNotExist) {
+			t.Error("still borrows:", err)
+		}
+		fsck(t, other)
+		taltest.Git(t, t.TempDir(), "clone", "--quiet", e.url(name), "c")
 
 		// A base without a row goes once no copy borrows from it.
 		bases := func() int {

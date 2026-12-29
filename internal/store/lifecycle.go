@@ -114,9 +114,12 @@ func (s *Store) RepoRename(ctx context.Context, c *access.Caller, in RepoRenameI
 
 // RepoSetInput is the input of repo_set.
 type RepoSetInput struct {
-	Repo          string  `json:"repo"`
-	DefaultBranch *string `json:"default_branch,omitempty"`
-	Archived      *bool   `json:"archived,omitempty"`
+	Repo       string  `json:"repo"`
+	Visibility *string `json:"visibility,omitempty"`
+	// The ids of the repositories that share the pool, to change the visibility.
+	ConfirmForks  []string `json:"confirm_forks,omitempty"`
+	DefaultBranch *string  `json:"default_branch,omitempty"`
+	Archived      *bool    `json:"archived,omitempty"`
 	// Only null: it removes the link to the source of a fork.
 	ForkedFrom json.RawMessage `json:"forked_from,omitempty"`
 }
@@ -141,6 +144,12 @@ func (s *Store) RepoSet(ctx context.Context, c *access.Caller, in RepoSetInput) 
 		event := func(data map[string]any) error {
 			_, err := s.AppendEvent(ctx, tx, repo, "repo", nil, &c.Principal, data)
 			return err
+		}
+		split := false
+		if in.Visibility != nil {
+			if split, err = s.setVisibility(ctx, tx, c, &r, *in.Visibility, in.ConfirmForks); err != nil {
+				return repo, err
+			}
 		}
 		if in.ForkedFrom != nil {
 			if err := access.Require(ctx, tx, c, access.Ask{Right: "server_admin"}, &r.Access, r.Name); err != nil {
@@ -179,7 +188,9 @@ func (s *Store) RepoSet(ctx context.Context, c *access.Caller, in RepoSetInput) 
 				return repo, fmt.Errorf("%w: the repository is %s", access.ErrConflict, r.Mode)
 			}
 		}
-		return repo, changed(ctx, tx, c, repo, "repo_set", in, &out)
+		err = changed(ctx, tx, c, repo, "repo_set", in, &out)
+		out.Splitting = split
+		return repo, err
 	})
 	if err != nil {
 		return Repository{}, err
