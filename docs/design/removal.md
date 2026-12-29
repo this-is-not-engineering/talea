@@ -4,7 +4,7 @@ This part removes something from the history of a repository: from file contents
 
 A removal does not make a leaked key safe. Clones, CI logs and forges elsewhere have it already. **Change the key first.** Then decide if a removal is still worth its cost. For personal data there is often no other way.
 
-Nothing here is built. `[P]` marks what a probe showed; see the last section.
+No removal can be made yet: only the block list is built, see the end. `[P]` marks what a probe showed; see the last section.
 
 ## Decisions
 
@@ -552,3 +552,5 @@ Run on 2026-12-27 with git 2.43.0, git-lfs 3.8.1, git-filter-repo from PyPI, Go 
 Read on 2026-12-27: GitHub's page on removing sensitive data, which describes the same effects on ids, signatures, forks and old clones (https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/removing-sensitive-data-from-a-repository).
 
 Not checked: the search inside `OpenContent`; the phase `hold`; two removals at once; the rewrite from native rows, and so its speed; several servers; object storage with versions; stopping running git processes; a restore; more than 87,000 commits. All job phases, the lookup and the text columns are text only. No legal reading was made of what an erasure request demands.
+
+**Built (2026-12-29):** the tables, and the checks that read `removal_targets` and `retired_git_ids`: a read of a blocked content or tail, a new changeset, an upload, an LFS object, and a commit from a push or an import. Tests put the rows in by hand, on both databases. Not built: every operation and job phase of this file, and the search for a literal or a print.

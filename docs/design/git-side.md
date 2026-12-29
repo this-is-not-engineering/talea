@@ -270,6 +270,7 @@ For the whole push, with `remote:` in front, and `pre-receive hook declined` beh
 | Named object is not here | `missing object <id>`. For a clone with `--depth`: `Your clone is shallow. Run: git fetch --unshallow` |
 | Committer | `Commit d97db2d has the committer other@y.org, which is not an address of ana.` Then: `Run: git config user.email <your address>` and `git rebase --force-rebase <remote>/<branch>` |
 | Path of a token | `Your token may not change src/a.go. It allows: docs.` |
+| Too many paths in one commit | `Commit <id> changes more paths than one commit may.` |
 | Removed data, LFS pointer | As in `removal.md` and `large-files.md` |
 | Too large | `This push unpacks to more than 8 GiB. Push older commits first, or use an import.` |
 | A fault of the server | `The server could not take the push. Nothing was moved. Try again.` |
