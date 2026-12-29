@@ -4,7 +4,7 @@ Thank you for your help. Talea is built in the order of the [plan](docs/proposal
 
 ## Set up
 
-You need Linux, Go 1.27, git 2.43 or newer, git-lfs, the PostgreSQL 16 server programs and Python 3. The tests start their own PostgreSQL. "Try it" in the [README](README.md#try-it) runs a server.
+You need Linux, Go 1.27, git 2.43 or newer, git-lfs and the server programs of PostgreSQL 16 or newer. The tests start their own PostgreSQL. Python 3 is needed only for the check of the design documents; the server does not use it. "Try it" in the [README](README.md#try-it) runs a server.
 
 ```sh
 go build ./...
