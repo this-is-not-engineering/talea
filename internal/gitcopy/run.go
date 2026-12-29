@@ -33,6 +33,7 @@ type Command struct {
 	// Stdin must end or fail by itself: Run returns only when it has been read.
 	Stdin  io.Reader
 	Stdout io.Writer
+	Stderr io.Writer // gets all of standard error; an Error keeps only its head
 	// ExtraFiles hands the lock of data_dir to the programs that write refs, and to repack.
 	ExtraFiles []*os.File
 	DataLimit  uint64        // RLIMIT_DATA, for a program that reads a pack from outside; 0 sets none
@@ -105,6 +106,9 @@ func Run(ctx context.Context, c Command) error {
 	}
 	stderr := &head{}
 	cmd.Stderr = stderr
+	if c.Stderr != nil {
+		cmd.Stderr = io.MultiWriter(stderr, c.Stderr)
+	}
 	var in *gate
 	if c.Stdin != nil {
 		in = &gate{r: c.Stdin, open: make(chan struct{})}
