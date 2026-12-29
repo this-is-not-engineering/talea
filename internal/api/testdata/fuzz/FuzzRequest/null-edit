@@ -1,0 +1,4 @@
+go test fuzz v1
+string("changeset_create")
+string("{\"repo\":\"ana/app\",\"parent_id\":null,\"message\":\"m\",\"changes\":[{\"path\":\"a\",\"from\":null,\"edits\":[null]}],\"time\":-9223372036854775808}")
+bool(true)

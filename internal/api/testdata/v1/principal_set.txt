@@ -1,0 +1,17 @@
+POST /v1/principal_set
+{
+  "name": "bob",
+  "display": "Bob Example"
+}
+
+200
+Content-Type: application/json
+{
+  "account": {
+    "id": "<row1>",
+    "kind": "person",
+    "name": "bob",
+    "display": "Bob Example",
+    "disabled": false
+  }
+}

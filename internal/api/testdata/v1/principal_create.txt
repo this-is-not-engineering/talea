@@ -1,0 +1,16 @@
+POST /v1/principal_create
+{
+  "kind": "person",
+  "name": "bob",
+  "display": "Bob"
+}
+
+200
+Content-Type: application/json
+{
+  "id": "<row1>",
+  "kind": "person",
+  "name": "bob",
+  "display": "Bob",
+  "disabled": false
+}

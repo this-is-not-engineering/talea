@@ -1,0 +1,20 @@
+tools/call file_read
+{
+  "repo": "ana/app",
+  "files": [
+    {
+      "path": "a.txt"
+    }
+  ]
+}
+
+401
+Content-Type: application/json
+WWW-Authenticate: Bearer
+{
+  "error": {
+    "code": "denied",
+    "message": "send Authorization: Bearer with a token",
+    "retry": false
+  }
+}

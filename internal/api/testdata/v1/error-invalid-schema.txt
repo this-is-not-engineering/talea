@@ -1,0 +1,20 @@
+POST /v1/file_read
+{
+  "repo": "ana/app",
+  "revv": "main",
+  "files": [
+    {
+      "path": "a.txt"
+    }
+  ]
+}
+
+400
+Content-Type: application/json
+{
+  "error": {
+    "code": "invalid",
+    "message": "validating root: unexpected additional properties [\"revv\"]",
+    "retry": false
+  }
+}

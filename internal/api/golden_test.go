@@ -1,0 +1,267 @@
+package api
+
+import (
+	"bytes"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+)
+
+var update = flag.Bool("update", false, "write the golden files in testdata/")
+
+func golden(t *testing.T, name, got string) {
+	t.Helper()
+	path := filepath.Join("testdata", filepath.FromSlash(name))
+	if *update {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(got), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(want) != got {
+		t.Errorf("%s differs. Got:\n%s\nWant:\n%s", path, got, want)
+	}
+}
+
+// scrub replaces what differs from run to run: ids by their order of first
+// appearance, times and cursors by their kind.
+func scrub(s string) string {
+	for _, r := range []struct{ pattern, name string }{
+		{`tal_[a-z2-7]{58}`, "token"}, {`\b[0-9a-f]{64}\b`, "id"}, {`\b[0-9a-f]{40}\b`, "git"}, {`\b[0-9a-f]{32}\b`, "row"},
+	} {
+		seen := map[string]string{}
+		s = regexp.MustCompile(r.pattern).ReplaceAllStringFunc(s, func(v string) string {
+			if seen[v] == "" {
+				seen[v] = fmt.Sprintf("<%s%d>", r.name, len(seen)+1)
+			}
+			return seen[v]
+		})
+	}
+	for _, r := range []struct{ pattern, with string }{
+		{`\b\d{16}\b`, "<micros>"},
+		{`\b1[6-9]\d{8}\b`, "<seconds>"},
+		{`\d{4}-\d{2}-\d{2}T[0-9:.]+(Z|[+-]\d\d:\d\d)`, "<time>"},
+		{`\d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC`, "<minute>"},
+		{`\d{4}-\d{2}-\d{2}`, "<day>"},
+		{`("cursor": ")[^"]+`, "${1}<cursor>"},
+		{`(more: cursor )\S+`, "${1}<cursor>"},
+		{`("retry_after_ms": ?)\d+`, "${1}<ms>"},
+		{`(Retry-After: )\d+`, "${1}<s>"},
+		{`a{100,}`, "<many a>"},
+	} {
+		s = regexp.MustCompile(r.pattern).ReplaceAllString(s, r.with)
+	}
+	return s
+}
+
+func pretty(s string) string {
+	var b bytes.Buffer
+	if json.Indent(&b, []byte(strings.TrimSpace(s)), "", "  ") != nil {
+		return s
+	}
+	return b.String()
+}
+
+func record(a answer, names ...string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%d\n", a.status)
+	for _, name := range append([]string{"Content-Type", "Retry-After", "WWW-Authenticate"}, names...) {
+		if v := a.header.Get(name); v != "" {
+			fmt.Fprintf(&b, "%s: %s\n", name, v)
+		}
+	}
+	return b.String() + pretty(a.body) + "\n"
+}
+
+// TestGolden keeps one request and one answer for each operation and each error,
+// on /v1 and over MCP (quality.md).
+func TestGolden(t *testing.T) {
+	each(t, func(t *testing.T, e *env) {
+		vars := map[string]string{}
+		fill := func(s string) string {
+			for k, v := range vars {
+				s = strings.ReplaceAll(s, "$"+k, v)
+			}
+			return s
+		}
+		used := map[string]bool{}
+		v1 := func(name, token, op, body string) obj {
+			t.Helper()
+			body = fill(body)
+			a := e.v1(token, op, body)
+			used["v1/"+name+".txt"] = true
+			golden(t, "v1/"+name+".txt", scrub("POST /v1/"+op+"\n"+pretty(body)+"\n\n"+record(a)))
+			var out obj
+			json.Unmarshal([]byte(a.body), &out)
+			return out
+		}
+		call := func(name, token, tool, arguments string) {
+			t.Helper()
+			arguments = fill(arguments)
+			a := e.tool(token, tool, arguments)
+			got := record(a.answer)
+			if a.status == 200 && a.text != "" {
+				got = fmt.Sprintf("200 isError=%t\n%s", a.isError, a.text)
+			}
+			used["mcp/"+name+".txt"] = true
+			golden(t, "mcp/"+name+".txt", scrub("tools/call "+tool+"\n"+pretty(arguments)+"\n\n"+got))
+		}
+		text := func(out obj, key string) string {
+			t.Helper()
+			s, ok := out[key].(string)
+			if !ok {
+				t.Fatalf("no %s in %v", key, out)
+			}
+			return s
+		}
+
+		v1("repo_create", e.ana, "repo_create", `{"repo":"ana/app"}`)
+
+		const path = "/v1/repos/ana/app/blobs"
+		up := e.send("PUT", path, e.ana, strings.NewReader("hello\n"))
+		used["v1/upload.txt"] = true
+		golden(t, "v1/upload.txt", scrub("PUT "+path+"\nhello\n\n"+record(up)))
+		var uploaded struct {
+			ContentID string `json:"content_id"`
+		}
+		e.must(json.Unmarshal([]byte(up.body), &uploaded))
+		vars["content"] = uploaded.ContentID
+
+		out := v1("changeset_create", e.ana, "changeset_create", `{"repo":"ana/app","parent_id":null,"message":"Add files",
+			"changes":[{"path":"a.txt","content_id":"$content"},{"path":"docs/b.txt","text":"one\r\ntwo\r\n"}]}`)
+		vars["tip"] = text(out, "changeset_id")
+		e.branch("ana/app", "refs/heads/main", vars["tip"])
+
+		v1("whoami", e.ana, "whoami", `{}`)
+		v1("repo_get", e.ana, "repo_get", `{"repo":"ana/app"}`)
+		v1("repo_list", e.ana, "repo_list", `{}`)
+		v1("file_read", e.ana, "file_read", `{"repo":"ana/app","files":[{"path":"a.txt"},{"path":"docs/b.txt"},{"path":"none"}]}`)
+		v1("dir_list", e.ana, "dir_list", `{"repo":"ana/app","limit":1}`)
+		v1("changeset_get", e.ana, "changeset_get", `{"repo":"ana/app","rev":"main"}`)
+		v1("draft_list", e.ana, "draft_list", `{"repo":"ana/app"}`)
+
+		raw := e.send("GET", "/v1/repos/ana/app/raw/main/docs/b.txt", e.ana, nil)
+		used["v1/raw.txt"] = true
+		golden(t, "v1/raw.txt", scrub("GET /v1/repos/ana/app/raw/main/docs/b.txt\n\n"+record(raw, "Cache-Control",
+			"Content-Security-Policy", "ETag", "Talea-Changeset", "X-Content-Type-Options")))
+
+		v1("principal_create", e.ana, "principal_create", `{"kind":"person","name":"bob","display":"Bob"}`)
+		v1("principal_set", e.ana, "principal_set", `{"name":"bob","display":"Bob Example"}`)
+		v1("email_set", e.ana, "email_set", `{"principal":"ana","email":"ana@example.com","primary":true,"remove":false}`)
+		v1("grant_set", e.ana, "grant_set", `{"principal":"bob","in":"ana/app","right":"read","expires":4000000000000000}`)
+		v1("grant_list", e.ana, "grant_list", `{"principal":"bob"}`)
+		v1("limit_set", e.ana, "limit_set", `{"principal":"bob","name":"calls_per_minute","value":5}`)
+
+		out = v1("token_create", e.ana, "token_create",
+			`{"for":"ana.reader","scope":[{"in":["ana/app"],"rights":["read"]}],"label":"reader","seconds":3600}`)
+		reader := text(out, "token")
+		vars["reader"] = text(out, "id")
+		v1("token_list", e.ana, "token_list", `{"principal":"ana.reader"}`)
+		v1("access_change_list", e.ana, "access_change_list", `{"repo":"ana/app"}`)
+
+		call("repo_list", e.ana, "repo_list", `{}`)
+		call("file_read", e.ana, "file_read", `{"repo":"ana/app","files":[{"path":"a.txt"},{"path":"docs/b.txt"}]}`)
+		call("dir_list", e.ana, "dir_list", `{"repo":"ana/app","glob":"**/*.txt"}`)
+		call("changeset_get", e.ana, "changeset_get", `{"repo":"ana/app","rev":"$tip"}`)
+		call("changeset_create", e.ana, "changeset_create", `{"repo":"ana/app","parent_id":"$tip","message":"Change a line",
+			"changes":[{"path":"docs/b.txt","edits":[{"old":"two","new":"2"}]}]}`)
+
+		// The errors. Both doors get the same input.
+		both := func(name, token, op, body string) {
+			t.Helper()
+			v1("error-"+name, token, op, body)
+			call("error-"+name, token, op, body)
+		}
+		v1("error-invalid-json", e.ana, "repo_get", "{\"repo\":\"ana/\xe9\"}")
+		call("error-invalid-json", e.ana, "file_read", "{\"repo\":\"ana/app\",\"repo\":\"ana/app\",\"files\":[]}")
+		both("invalid-schema", e.ana, "file_read", `{"repo":"ana/app","revv":"main","files":[{"path":"a.txt"}]}`)
+		both("invalid", e.ana, "changeset_create", `{"repo":"ana/app","parent_id":"$tip","message":"","changes":[{"path":"c","text":"c"}]}`)
+		both("denied-401", "", "file_read", `{"repo":"ana/app","files":[{"path":"a.txt"}]}`)
+		both("denied-403", reader, "changeset_create", `{"repo":"ana/app","parent_id":"$tip","message":"m","changes":[{"path":"c","text":"c"}]}`)
+		both("not_found", e.ana, "file_read", `{"repo":"ana/none","files":[{"path":"a.txt"}]}`)
+		both("conflict", e.ana, "changeset_create", `{"repo":"ana/app","parent_id":"$tip","message":"m",
+			"changes":[{"path":"a.txt","text":"new","base_content_id":"`+strings.Repeat("0", 64)+`"}]}`)
+		both("too_large", e.ana, "changeset_create", `{"repo":"ana/app","parent_id":"$tip","message":"`+
+			strings.Repeat("a", 1<<16+1)+`","changes":[{"path":"c","text":"c"}]}`)
+
+		v1("token_revoke", e.ana, "token_revoke", `{"token_id":"$reader","only_this":false}`)
+
+		var slow struct{ Token string }
+		e.get(e.ana, "token_create", obj{"for": "ana.slow", "label": "slow", "seconds": 600,
+			"scope": []obj{{"in": []string{"ana/app"}, "rights": []string{"read"}}}}, &slow)
+		e.get(e.ana, "limit_set", obj{"principal": "ana.slow", "name": "calls_per_minute", "value": 1}, nil)
+		e.get(slow.Token, "repo_get", obj{"repo": "ana/app"}, nil)
+		both("rate_limited", slow.Token, "repo_list", `{}`)
+
+		// The bytes of every file go away: nothing about the disk reaches the caller.
+		e.must(filepath.WalkDir(e.dir, func(path string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return err
+			}
+			return os.Remove(path)
+		}))
+		both("unavailable", e.ana, "changeset_create", `{"repo":"ana/app","parent_id":"$tip","message":"m",
+			"changes":[{"path":"a.txt","edits":[{"old":"hello","new":"bye"}]}]}`)
+
+		// Every operation of the table has its files, and no file is left over.
+		for _, o := range operations() {
+			if !used["v1/"+o.name+".txt"] {
+				t.Errorf("no golden file for %s on /v1", o.name)
+			}
+			if o.text != "" && !used["mcp/"+o.name+".txt"] {
+				t.Errorf("no golden file for %s over MCP", o.name)
+			}
+		}
+		for _, door := range []string{"v1", "mcp"} {
+			entries, err := os.ReadDir(filepath.Join("testdata", door))
+			e.must(err)
+			for _, f := range entries {
+				if !used[door+"/"+f.Name()] {
+					t.Errorf("testdata/%s/%s is of no case", door, f.Name())
+				}
+			}
+		}
+	})
+}
+
+// reading.md, test 13: the size of tools/list, and the name of every field and
+// the text of every tool against a saved copy.
+func TestToolList(t *testing.T) {
+	each(t, func(t *testing.T, e *env) {
+		var res struct {
+			Result struct{ Tools []json.RawMessage }
+		}
+		e.must(json.Unmarshal([]byte(e.rpc(e.ana, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`).body), &res))
+		size := 0
+		kept := instructions + "\n\n"
+		for _, tool := range res.Result.Tools {
+			size += len(tool)
+			kept += pretty(string(tool)) + "\n"
+		}
+		if size > 12_000 {
+			t.Errorf("tools/list has %d bytes, above 12,000", size)
+		}
+		t.Logf("tools/list: %d bytes", size)
+		golden(t, "tools.txt", kept)
+	})
+}
+
+func TestOpenAPI(t *testing.T) {
+	got := OpenAPI()
+	if !json.Valid(got) {
+		t.Fatal("not JSON")
+	}
+	golden(t, "openapi.json", string(got))
+}

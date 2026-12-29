@@ -1,0 +1,17 @@
+POST /v1/repo_get
+{
+  "repo": "ana/app"
+}
+
+200
+Content-Type: application/json
+{
+  "repo_id": "<row1>",
+  "repo": "ana/app",
+  "visibility": "private",
+  "default_branch": "refs/heads/main",
+  "mode": "normal",
+  "created_at": <micros>,
+  "event_no": 0,
+  "stored_bytes": 16
+}

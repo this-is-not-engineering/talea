@@ -1,0 +1,16 @@
+tools/call changeset_create
+{
+  "repo": "ana/app",
+  "parent_id": "<id1>",
+  "message": "m",
+  "changes": [
+    {
+      "path": "c",
+      "text": "c"
+    }
+  ]
+}
+
+200 isError=true
+== denied: the token has no right write on ana/app
+{"lacks":"token","right":"write"}

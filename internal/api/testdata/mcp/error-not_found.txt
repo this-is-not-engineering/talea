@@ -1,0 +1,12 @@
+tools/call file_read
+{
+  "repo": "ana/none",
+  "files": [
+    {
+      "path": "a.txt"
+    }
+  ]
+}
+
+200 isError=true
+== not_found: no such repository

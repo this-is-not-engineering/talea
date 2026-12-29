@@ -29,6 +29,9 @@ type NewChangeset struct {
 	// Parents, first parent first. Each must be readable in Repo.
 	Parents []format.ID
 	Tail    []byte // the git commit from "author " on, signed if it is to be signed
+	// Sign, if set, gets the git commit that Tail makes and returns the
+	// signature that goes into it as the header gpgsig.
+	Sign func(commit []byte) ([]byte, error)
 	// Changes against the first parent, in any order. One that changes nothing
 	// is dropped.
 	Changes []format.Change
@@ -36,6 +39,12 @@ type NewChangeset struct {
 	// has: the caller has checked that it may use it, by an upload of its own or
 	// a file of a readable revision.
 	Contents []*Content
+	// Check, if set, runs in the transaction of the write, before anything is
+	// written, and again on each repeat. The caller reads there what must still
+	// hold: its right, the mode of the repository. An error stores nothing.
+	Check func(*sql.Tx) error
+	// Rewrite, if set, says what the changeset was made from (merging.md).
+	Rewrite *Rewrite
 }
 
 // Stored is what StoreChangeset did.
@@ -54,7 +63,9 @@ func (r *Stored) Cleanup() { removeFiles(r.unused) }
 var errStale = fmt.Errorf("%w: the pool changed during the call", db.ErrUnavailable)
 
 // StoreChangeset stores one changeset of a repository as a draft of 14 days:
-// its contents, trees, files, origin and draft, in one transaction.
+// its contents, trees, files, origin and draft, in one transaction. It refuses
+// what a removal keeps out (RemovedError) and a draft above open_drafts
+// (LimitError).
 func (s *Store) StoreChangeset(ctx context.Context, in NewChangeset) (*Stored, error) {
 	if in.Caller == nil {
 		return nil, access.ErrDenied
@@ -74,6 +85,15 @@ func (s *Store) StoreChangeset(ctx context.Context, in NewChangeset) (*Stored, e
 		}
 	}
 	if err != nil {
+		// What was removed must not wait on disk for the sweep.
+		var removed *RemovedError
+		if errors.As(err, &removed) {
+			for _, c := range in.Contents {
+				if used, err := named(ctx, s.db.Read, c); err == nil && !used {
+					removeFiles([]string{s.contentPath(c)})
+				}
+			}
+		}
 		return nil, err
 	}
 	fault.Point("changeset.committed")
@@ -171,6 +191,7 @@ type plan struct {
 	root      *format.Node
 	written   []*format.Node
 	bases     map[format.ID]*format.Node
+	tail      []byte // in.Tail, signed
 	gitID     format.GitID
 	id        format.ID
 	committed int64
@@ -267,13 +288,21 @@ func (s *Store) plan(ctx context.Context, in NewChangeset) (*plan, error) {
 	if err := s.db.Read.QueryRowContext(ctx, `SELECT salt_key FROM pools WHERE pool_id=$1`, pool[:]).Scan(&p.key); err != nil {
 		return nil, err
 	}
-	c := &format.Changeset{Parents: in.Parents, Tail: in.Tail, GitTree: p.root.GitTree(), Changes: p.changes}
+	p.tail = in.Tail
+	if in.Sign != nil {
+		signature, err := in.Sign(format.CommitBytes(p.root.GitID(), parentGits, in.Tail))
+		if err != nil {
+			return nil, err
+		}
+		p.tail = format.AppendHeader(in.Tail, "gpgsig", signature)
+	}
+	c := &format.Changeset{Parents: in.Parents, Tail: p.tail, GitTree: p.root.GitTree(), Changes: p.changes}
 	proof, err := c.Seal(p.key)
 	if err != nil {
 		return nil, err
 	}
 	p.id = proof.ID()
-	p.gitID = format.GitHash("commit", format.CommitBytes(p.root.GitID(), parentGits, in.Tail))
+	p.gitID = format.GitHash("commit", format.CommitBytes(p.root.GitID(), parentGits, p.tail))
 	return p, nil
 }
 
@@ -281,6 +310,11 @@ func (s *Store) plan(ctx context.Context, in NewChangeset) (*plan, error) {
 func (s *Store) write(ctx context.Context, tx *sql.Tx, in NewChangeset, p *plan, out *Stored) error {
 	if err := s.db.LockPool(ctx, tx, p.pool); err != nil {
 		return err
+	}
+	if in.Check != nil {
+		if err := in.Check(tx); err != nil {
+			return err
+		}
 	}
 	var key []byte
 	if err := tx.QueryRowContext(ctx, `SELECT salt_key FROM pools WHERE pool_id=$1`, p.pool[:]).Scan(&key); err != nil {
@@ -310,7 +344,7 @@ func (s *Store) write(ctx context.Context, tx *sql.Tx, in NewChangeset, p *plan,
 	case err != nil:
 		return err
 	case format.ID(found) != p.id:
-		mine := format.CommitBytes(p.root.GitID(), parentGits(p.parents), in.Tail)
+		mine := format.CommitBytes(p.root.GitID(), parentGits(p.parents), p.tail)
 		theirs, err := commitBytes(ctx, tx, p.pool, format.ID(found))
 		if err != nil {
 			return err
@@ -324,6 +358,24 @@ func (s *Store) write(ctx context.Context, tx *sql.Tx, in NewChangeset, p *plan,
 	}
 	if stored {
 		if out.Existed, err = readable(ctx, tx, p.pool, in.Repo, out.ID); err != nil {
+			return err
+		}
+	}
+
+	if !stored {
+		if err := refuseRemoved(ctx, tx, p.pool, in.Repo, p.changes); err != nil {
+			return err
+		}
+	}
+	// A draft that exists already does not count again, and a push is never
+	// refused by this limit (access.md).
+	if in.Via != "git" {
+		var one int
+		err := tx.QueryRowContext(ctx, `SELECT 1 FROM drafts WHERE repo_id=$1 AND changeset_id=$2`, in.Repo[:], out.ID[:]).Scan(&one)
+		if errors.Is(err, sql.ErrNoRows) {
+			err = roomForDraft(ctx, tx, in.Caller)
+		}
+		if err != nil {
 			return err
 		}
 	}
@@ -357,11 +409,22 @@ func (s *Store) write(ctx context.Context, tx *sql.Tx, in NewChangeset, p *plan,
 	}
 
 	if !stored {
-		if err := insertChangeset(ctx, tx, in, p, generation+1); err != nil {
+		inserted, err := insertChangeset(ctx, tx, in, p, generation+1)
+		if err != nil {
 			return err
 		}
+		// PostgreSQL: a call at the same time wrote it. The insert waited for
+		// its commit.
+		if !inserted {
+			if out.Existed, err = readable(ctx, tx, p.pool, in.Repo, out.ID); err != nil {
+				return err
+			}
+		}
 	}
-	return s.show(ctx, tx, in, p.pool, out)
+	if err := s.show(ctx, tx, in, p.pool, out); err != nil {
+		return err
+	}
+	return insertRewrite(ctx, tx, in, p.pool, out.ID)
 }
 
 func parentGits(parents []parent) []format.GitID {
@@ -402,10 +465,10 @@ const chainToContinue = `SELECT p.chain_id FROM changesets p WHERE p.pool_id=$1 
   AND NOT EXISTS (SELECT 1 FROM reached h WHERE h.repo_id=$3 AND h.chain_id=p.chain_id AND h.depth>=p.depth)
   AND NOT EXISTS (SELECT 1 FROM changesets c WHERE c.pool_id=p.pool_id AND c.chain_id=p.chain_id AND c.depth=p.depth+1)`
 
-func insertChangeset(ctx context.Context, tx *sql.Tx, in NewChangeset, p *plan, generation int64) error {
+func insertChangeset(ctx context.Context, tx *sql.Tx, in NewChangeset, p *plan, generation int64) (inserted bool, err error) {
 	for _, n := range sortedByID(p.written) {
 		if err := insertTree(ctx, tx, p.pool, n, p.bases[n.ID()]); err != nil {
-			return err
+			return false, err
 		}
 	}
 	chain, depth := rand.Int64(), int64(1)
@@ -414,24 +477,24 @@ func insertChangeset(ctx context.Context, tx *sql.Tx, in NewChangeset, p *plan, 
 		depth = p.parents[0].depth + 1
 		err := tx.QueryRowContext(ctx, chainToContinue, p.pool[:], in.Parents[0][:], in.Repo[:]).Scan(&chain)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return err
+			return false, err
 		}
 	}
 	root := p.root.ID()
 	res, err := tx.ExecContext(ctx, `INSERT INTO changesets
 		(pool_id, changeset_id, tail, git_id, tree_id, generation, chain_id, depth, committed_at, created_at)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT (pool_id, changeset_id) DO NOTHING`,
-		p.pool[:], p.id[:], in.Tail, p.gitID[:], root[:], generation, chain, depth, p.committed, now())
+		p.pool[:], p.id[:], p.tail, p.gitID[:], root[:], generation, chain, depth, p.committed, now())
 	if err != nil {
-		return err
+		return false, err
 	}
 	if n, err := res.RowsAffected(); err != nil || n == 0 {
-		return err
+		return false, err
 	}
 	for i, id := range in.Parents {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO changeset_parents (pool_id, changeset_id, position, parent_id) VALUES ($1,$2,$3,$4)`,
 			p.pool[:], p.id[:], i, id[:]); err != nil {
-			return err
+			return false, err
 		}
 	}
 	for _, c := range p.changes {
@@ -445,17 +508,17 @@ func insertChangeset(ctx context.Context, tx *sql.Tx, in NewChangeset, p *plan, 
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO changeset_files (pool_id, changeset_id, path, mode, content_id, submodule_id)
 			VALUES ($1,$2,$3,$4,$5,$6)`, p.pool[:], p.id[:], c.Path, int(c.Mode), content, submodule); err != nil {
-			return err
+			return false, err
 		}
 	}
 	for _, n := range p.written {
 		tree := n.ID()
 		if _, err := tx.ExecContext(ctx, `INSERT INTO changeset_trees (pool_id, changeset_id, tree_id) VALUES ($1,$2,$3)
 			ON CONFLICT (pool_id, changeset_id, tree_id) DO NOTHING`, p.pool[:], p.id[:], tree[:]); err != nil {
-			return err
+			return false, err
 		}
 	}
-	return nil
+	return true, nil
 }
 
 // show writes what makes the changeset readable in the repository: the origin,

@@ -1,0 +1,16 @@
+tools/call changeset_create
+{
+  "repo": "ana/app",
+  "parent_id": "<id1>",
+  "message": "",
+  "changes": [
+    {
+      "path": "c",
+      "text": "c"
+    }
+  ]
+}
+
+200 isError=true
+== invalid: a message is UTF-8 without NUL, and its first line is not blank
+{"field":"message","reason":"message"}

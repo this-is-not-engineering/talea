@@ -1,0 +1,30 @@
+POST /v1/token_list
+{
+  "principal": "ana.reader"
+}
+
+200
+Content-Type: application/json
+{
+  "tokens": [
+    {
+      "id": "<row1>",
+      "account": "ana.reader",
+      "parent": "<row2>",
+      "scope": [
+        {
+          "in": [
+            "repo:<row3>"
+          ],
+          "rights": [
+            "read"
+          ]
+        }
+      ],
+      "label": "reader",
+      "created_by": "ana",
+      "created_at": <micros>,
+      "expires_at": <micros>
+    }
+  ]
+}

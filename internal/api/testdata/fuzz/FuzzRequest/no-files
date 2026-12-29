@@ -1,0 +1,4 @@
+go test fuzz v1
+string("file_read")
+string("{\"repo\":\"ana/app\",\"rev\":\"0000000000000000000000000000000000000000\",\"files\":null}")
+bool(false)

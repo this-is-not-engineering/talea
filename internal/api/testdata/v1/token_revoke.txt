@@ -1,0 +1,11 @@
+POST /v1/token_revoke
+{
+  "token_id": "<row1>",
+  "only_this": false
+}
+
+200
+Content-Type: application/json
+{
+  "stopped": 1
+}

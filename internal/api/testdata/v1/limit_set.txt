@@ -1,0 +1,14 @@
+POST /v1/limit_set
+{
+  "principal": "bob",
+  "name": "calls_per_minute",
+  "value": 5
+}
+
+200
+Content-Type: application/json
+{
+  "principal": "bob",
+  "name": "calls_per_minute",
+  "value": 5
+}

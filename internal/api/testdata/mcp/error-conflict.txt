@@ -1,0 +1,17 @@
+tools/call changeset_create
+{
+  "repo": "ana/app",
+  "parent_id": "<id1>",
+  "message": "m",
+  "changes": [
+    {
+      "path": "a.txt",
+      "text": "new",
+      "base_content_id": "<id2>"
+    }
+  ]
+}
+
+200 isError=false
+== conflict: a.txt: this is not what you read. Read it at parent_id and send the call again
+{"next":{"arguments":{"files":[{"path":"a.txt"}],"repo":"ana/app","rev":"<id1>"},"operation":"file_read","text":"Read these files at parent_id and send the call again."},"paths":[{"path":"a.txt","reason":"base_changed"}]}

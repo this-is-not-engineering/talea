@@ -29,6 +29,8 @@ type Store struct {
 	mu        sync.Mutex // guards the two below
 	trees     map[treeKey]*format.Node
 	treeBytes int
+
+	events hub // the calls that wait for events
 }
 
 // New gives the store of a migrated database. Content files go below dataDir,

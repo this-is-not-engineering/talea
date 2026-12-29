@@ -1,0 +1,26 @@
+POST /v1/changeset_create
+{
+  "repo": "ana/app",
+  "parent_id": "<id1>",
+  "message": "",
+  "changes": [
+    {
+      "path": "c",
+      "text": "c"
+    }
+  ]
+}
+
+400
+Content-Type: application/json
+{
+  "error": {
+    "code": "invalid",
+    "message": "a message is UTF-8 without NUL, and its first line is not blank",
+    "retry": false,
+    "details": {
+      "field": "message",
+      "reason": "message"
+    }
+  }
+}

@@ -1,0 +1,26 @@
+POST /v1/changeset_create
+{
+  "repo": "ana/app",
+  "parent_id": null,
+  "message": "Add files",
+  "changes": [
+    {
+      "path": "a.txt",
+      "content_id": "<id1>"
+    },
+    {
+      "path": "docs/b.txt",
+      "text": "one\r\ntwo\r\n"
+    }
+  ]
+}
+
+200
+Content-Type: application/json
+{
+  "changeset_id": "<id2>",
+  "git_id": "<git1>",
+  "time": <seconds>,
+  "existed": false,
+  "expires_at": <micros>
+}

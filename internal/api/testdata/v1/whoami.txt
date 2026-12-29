@@ -1,0 +1,10 @@
+POST /v1/whoami
+{}
+
+200
+Content-Type: application/json
+{
+  "account": "ana",
+  "label": "admin init",
+  "expires_at": <micros>
+}
