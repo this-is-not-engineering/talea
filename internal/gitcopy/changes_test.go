@@ -25,6 +25,12 @@ func TestChangeRefNames(t *testing.T) {
 	for _, ref := range []string{"refs/changes/" + name + "/1", "refs/tags/kept"} {
 		taltest.Git(t, dir, "update-ref", ref, tree)
 	}
+	// A draft is no value of a ref: a base does not take it.
+	blob := strings.TrimSpace(taltest.Git(t, dir, "hash-object", "-w", "--stdin"))
+	taltest.Git(t, dir, "update-ref", "refs/changes/"+name+"/2", blob)
+	if values, err := refValues(t.Context(), dir); err != nil || len(values) != 1 {
+		t.Fatal(values, err)
+	}
 	if err := new(Copies).dropChangeRefs(t.Context(), dir); err != nil {
 		t.Fatal(err)
 	}
