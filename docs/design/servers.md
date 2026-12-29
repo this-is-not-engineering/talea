@@ -232,6 +232,8 @@ RETURNING epoch;
 
 One row: this server is the home with that epoch. No row: somebody else is. In a probe 20 servers tried at once, and the epoch rose by exactly 1 `[P]`.
 
+A server that is the only one, without internal ports, takes at start every home that names no server, for example after `tal restore`. It also takes the homes of an earlier server with its own name.
+
 `s.name <> :my_name` makes a restart fast. The new process holds the lock on `data_dir`, so the old process with this name is dead, and there is no need to wait for its lease.
 
 If less than 10 % of the disk is free, the server does not take the home for itself. It runs the same statement with the id and the name of the live server that has the most free space, and forwards the request there. If no server has space, the answer is `unavailable`.
@@ -685,7 +687,7 @@ The home does this as the job `repack`, under the maintenance lock of the reposi
 
 ## Start, stop and health
 
-**Start.** 1. Read the configuration. Stop if a key file is missing or others can read it. 2. Take `lock`. Wait up to 30 seconds for it, because a git program of the last server may still write; then stop with a message. 3. Empty `tmp/` and `cache/packs/`. 4. Connect to the database; compare clocks and collation; run migrations. 5. Open the hook socket and the internal ports. 6. Insert the row in `servers`. 7. Take the homes that belong to this `server_name`, and put the new `server_id` into its rows in `copies`. If a directory in `git/` has a higher epoch than its row, the database went back in time: refuse to start and name `tal db restored`. 8. Open the public ports. 9. Start the job loop. Copies are opened when somebody needs them, first those whose events wait. A repository whose copy cannot be repaired answers git with `unavailable` and does not stop the start.
+**Start.** 1. Read the configuration. Stop if a key file is missing or others can read it. 2. Take `lock`. Wait up to 30 seconds for it, because a git program of the last server may still write; then stop with a message. 3. Empty `tmp/` and `cache/packs/`. 4. Connect to the database; compare clocks and collation; run migrations. 5. Open the hook socket and the internal ports. 6. Insert the row in `servers`. 7. Take the homes that belong to this `server_name` and, without internal ports, those that name no server, and put the new `server_id` into its rows in `copies`. If a directory in `git/` has a higher epoch than its row, the database went back in time: refuse to start and name `tal db restored`. 8. Open the public ports. 9. Start the job loop. Copies are opened when somebody needs them, first those whose events wait. A repository whose copy cannot be repaired answers git with `unavailable` and does not stop the start.
 
 If a live row has the same name but another `addr`, the data directory was probably copied to a second machine. The server waits 20 seconds. If that row is still renewed, it refuses to start and says that `server_name` must be deleted on the copy.
 

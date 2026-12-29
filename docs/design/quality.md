@@ -196,11 +196,11 @@ The probe did this with 12 points, a real git copy and real pushes. In three com
 | `copy.deletes_done`, `copy.refs_set`, `move.shown` | Half of the refs; all refs, event hidden; all done, no answer sent | 2 |
 | `import.batch`, `import.before_refs` | Changesets that only drafts hold | 3 |
 | `rebuild.temp_ready`, `rebuild.renamed` | A new copy under a temporary name; the renamed copy | 3 |
-| `follow.moves_done`, `follow.mode_set` | Refs moved, state not; `following` together with `out` | 3, 5 |
+| `follow.moves_done`, `follow.mode_set`, `follow.compared` | Refs moved, state not; `following` together with `out`; a switch that has compared and not switched | 3, 5 |
 | `push.accepted`, `push.between_refs` | Changesets as drafts, no ref; one of two refs moved | 4 |
 | `fork.committed` | A repository without a git copy | 5 |
 | `split.batch`, `split.before_switch` | Half a pool | 5 |
-| `removal.scan`, `removal.rewrite`, `removal.copies`, `removal.in_switch`, `removal.open_renamed`, `removal.purge_files` | As in `removal.md` | 5 |
+| `removal.scan`, `removal.rewrite`, `removal.copies`, `removal.switch_round`, `removal.in_switch`, `removal.open_repaired`, `removal.open_renamed`, `removal.purge_files` | As in `removal.md` | 5 |
 | `snapshot.put`, `home.claimed`, `home.given` | Files without a row; a home without a copy; a home that moved | 6 |
 
 `Attributes` and the strict check have no point, because they write nothing that stays.
@@ -821,7 +821,7 @@ All on 2026-12-27, with Go 1.27.5, git 2.43.0, PostgreSQL 16.16, `modernc.org/sq
 - The points of steps 3, 5 and 6, and the rules for removal, erasure and homes on real data: only their damages were tried.
 - The two races with the weekly repack. Only the damage without the maintenance lock was seen, in the probes of `merging.md`, `git-side.md` and `events.md`.
 - The rules after `erased_known`, and the present text of `event_of_move`, beside a working server.
-- `no_erased_text`, `no_retired` and `other_repo_sees_nothing` as code.
+- `other_repo_sees_nothing` as code. `no_erased_text` and `no_retired` are in the code since 2026-12-29 (`removal.md`). `copy_refs` and `copy_objects` are not in `tal verify` yet.
 - In the probe `advance` and `release` were replaced by a complete computation, a changeset had one parent, and all files were in one directory.
 - All limits in the gates without `=` are proposals, and nothing of ours was measured against them.
 - Each rule was tried with one damage only. A rule with several conditions can still have one that never fires.

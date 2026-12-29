@@ -41,7 +41,7 @@ func TestRunner(t *testing.T) {
 					return
 				}
 				io.WriteString(w, `{"job":{"repo":"ana/app","name":"test","changeset_id":"`+strings.Repeat("ab", 32)+
-					`","git_id":"`+strings.Repeat("cd", 20)+`","tree":"/tree"}}`)
+					`","git_id":"`+strings.Repeat("cd", 20)+`","attempt":2,"requested_at":7,"tree":"/tree"}}`)
 			case "/tree":
 				serve(w, stop)
 			case "/v1/check_set":
@@ -71,7 +71,7 @@ func TestRunner(t *testing.T) {
 	t.Run("pass", func(t *testing.T) {
 		got, err := one(t, files, 1, "sh", "-c", "cat; env")
 		denied(t, err)
-		if got.State != "pass" || got.ChangesetID != strings.Repeat("ab", 32) || got.Repo != "ana/app" {
+		if got.State != "pass" || got.ChangesetID != strings.Repeat("ab", 32) || got.Repo != "ana/app" || got.Attempt != 2 || got.RequestedAt != 7 {
 			t.Fatalf("report: %+v", got)
 		}
 		for _, want := range []string{"the files\n", "TAL_REPO=ana/app\n", "TAL_CHANGESET=" + got.ChangesetID, "TAL_GIT_ID=" + strings.Repeat("cd", 20)} {

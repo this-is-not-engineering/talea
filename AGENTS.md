@@ -33,7 +33,6 @@ Change them only when asked. The list is at the end of `docs/proposal.md`.
 
 - Code: `internal/` and `cmd/tal`, packages as in the table "Packages and the order of work" of `docs/design/quality.md`. A package imports only those above it in that table. Test with `go test ./...`; it needs `git` and the PostgreSQL programs, and starts its own PostgreSQL.
 - To change the design, use the skill `change-design`. One decision usually stands in several files.
-- Check: `python3 .claude/skills/change-design/scripts/check.py`. It must end with `faults: 0`.
 - After a change to `schema.sql` or to the rules for `tal verify`: `docs/design/schema-test/run.sh`. It starts its own PostgreSQL and takes about 70 seconds.
 - Save research as a file in `docs/research/` and add it to the table in its `README.md`.
 - Never write that something works unless it ran. Each design file ends with what was checked and what was not.

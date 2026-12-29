@@ -68,7 +68,8 @@ func runner(ctx context.Context, args []string) error {
 // runJob runs one claimed job and reports it. An error is a refused token.
 func (c *client) runJob(ctx context.Context, job *store.CheckJob, limit time.Duration, command []string) error {
 	start := time.Now()
-	in := store.CheckSetInput{Repo: job.Repo, ChangesetID: job.ChangesetID.String(), Name: job.Name, State: "pass"}
+	in := store.CheckSetInput{Repo: job.Repo, ChangesetID: job.ChangesetID.String(), Name: job.Name, State: "pass",
+		Attempt: job.Attempt, RequestedAt: job.RequestedAt}
 	log, err := c.test(ctx, job, start.Add(limit), command)
 	var e *apiError
 	if errors.As(err, &e) && e.Code == "denied" {

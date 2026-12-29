@@ -244,7 +244,14 @@ func TestMirror(t *testing.T) {
 			}
 		}
 		// An old value is no leave to overwrite.
-		e.must(run(store.Overwrite{Ref: "refs/heads/back", Found: p.Diverged[0].Expected}))
+		old := store.Overwrite{Ref: "refs/heads/back", Found: p.Diverged[0].Expected}
+		e.must(run(old))
+		// Until its run, only the same list again is taken.
+		if err := run(same); !errors.Is(err, access.ErrConflict) {
+			t.Fatal("a second list before the run:", err)
+		}
+		e.must(run(old))
+		e.must(run())
 		wantFollow(t, e.mirrored(im, "ana/app"), "failing", "diverged")
 		e.must(run(store.Overwrite{Ref: "refs/heads/back", Found: theirs}))
 		wantFollow(t, e.mirrored(im, "ana/app"), "running", "")
@@ -536,8 +543,9 @@ func TestMirrorLFS(t *testing.T) {
 	})
 }
 
-// removed runs the removal of a text from a repository to its end.
-func (e *served) removed(name, text string) {
+// removed runs the removal of a text from a repository to its end; during runs
+// while the repository is blocked and nothing is rewritten yet.
+func (e *served) removed(name, text string, during ...func()) {
 	e.t.Helper()
 	r, err := e.s.RemovalCreate(bg, e.ana, store.RemovalCreateInput{Repo: name,
 		Literals: []store.RemovalLiteral{{Find: text}}})
@@ -562,6 +570,9 @@ func (e *served) removed(name, text string) {
 		return store.RemovalGetOutput{}
 	}
 	plan := jobs("ready")
+	for _, f := range during {
+		f()
+	}
 	_, err = e.s.RemovalStart(bg, e.ana, store.RemovalStartInput{RemovalID: r.RemovalID, PlanID: *plan.PlanID})
 	e.must(err)
 	jobs("done")
@@ -609,6 +620,60 @@ func TestMirrorAfterRemoval(t *testing.T) {
 	})
 }
 
+// After a removal the old ids of a deleted branch are not known. The forge may
+// still hold the secret under its name, or a commit that somebody put back:
+// both are reported, and only overwrite deletes them.
+func TestMirrorDeletedAcrossRemoval(t *testing.T) {
+	eachServed(t, func(t *testing.T, e *served) {
+		secret := "not-a-secret " + oidOf("of this test")
+		r := newRemote(t)
+		r.password = "s3cret-password"
+		forge := emptyForge(t, r, "forge.git")
+		source := t.TempDir()
+		taltest.Git(t, source, "init", "-q", "-b", "main")
+		write := func(name, text string) {
+			t.Helper()
+			e.must(os.WriteFile(filepath.Join(source, name), []byte(text+"\n"), 0o600))
+			taltest.Git(t, source, "add", "-A")
+			taltest.Git(t, source, "commit", "-q", "-m", name)
+		}
+		write("plain", "plain")
+		taltest.Git(t, source, "branch", "gone")
+		taltest.Git(t, source, "checkout", "-q", "-b", "leak")
+		write("key", secret)
+		taltest.Git(t, source, "checkout", "-q", "main")
+		repo := e.repo("ana/app")
+		im := e.importer(r.host())
+		e.bundle(im, "ana/app", repo, source)
+		e.wantDone(im, "ana/app")
+		e.mirrorStart("ana/app", r.URL+"/forge.git", r.password)
+		wantFollow(t, e.mirrored(im, "ana/app"), "running", "")
+		leak, plain := trimmed(t, forge, "rev-parse", "leak"), trimmed(t, forge, "rev-parse", "main")
+
+		// Deleted on both sides, then put back on the forge.
+		e.move("ana/app", "refs/heads/gone", "")
+		wantFollow(t, e.mirrored(im, "ana/app"), "running", "")
+		taltest.Git(t, forge, "update-ref", "refs/heads/gone", plain)
+
+		e.removed("ana/app", secret, func() { e.move("ana/app", "refs/heads/leak", "") })
+		_, err := e.s.FollowRun(bg, e.ana, store.FollowRunInput{Repo: "ana/app"})
+		e.must(err)
+		f := e.mirrored(im, "ana/app")
+		wantFollow(t, f, "failing", "diverged")
+		p := problemOf(t, f)
+		slices.SortFunc(p.Diverged, func(a, b divergedRef) int { return strings.Compare(a.Ref, b.Ref) })
+		if len(p.Diverged) != 2 || p.Diverged[0].Ref != "refs/heads/gone" || p.Diverged[0].Found != plain ||
+			p.Diverged[1].Ref != "refs/heads/leak" || p.Diverged[1].Found != leak {
+			t.Fatalf("diverged: %s", f.Problem)
+		}
+		_, err = e.s.FollowRun(bg, e.ana, store.FollowRunInput{Repo: "ana/app", Overwrite: []store.Overwrite{
+			{Ref: "refs/heads/gone", Found: plain}, {Ref: "refs/heads/leak", Found: leak}}})
+		e.must(err)
+		wantFollow(t, e.mirrored(im, "ana/app"), "running", "")
+		e.matches(forge, "ana/app")
+	})
+}
+
 // A forge that does not take an object holds back the refs that reach it, and
 // no other; and nothing counts as uploaded that did not arrive.
 func TestMirrorLFSRefused(t *testing.T) {
@@ -626,8 +691,8 @@ func TestMirrorLFSRefused(t *testing.T) {
 			mu.Unlock()
 			switch {
 			case strings.HasSuffix(q.URL.Path, "/info/lfs/objects/batch"):
-				if now == "batch" {
-					w.WriteHeader(404)
+				if code := map[string]int{"batch": 404, "501": 501, "507": 507, "509": 509}[now]; code != 0 {
+					w.WriteHeader(code)
 					return
 				}
 				var in struct{ Objects []lfsObject }
@@ -638,6 +703,8 @@ func TestMirrorLFSRefused(t *testing.T) {
 					switch now {
 					case "error":
 						a.Actions, a.Error = nil, &lfsFault{422, "no"}
+					case "wordless":
+						a.Actions, a.Error = nil, &lfsFault{422, ""}
 					case "silent":
 						continue
 					case "private":
@@ -652,6 +719,8 @@ func TestMirrorLFSRefused(t *testing.T) {
 				switch now {
 				case "forbidden":
 					w.WriteHeader(403)
+				case "full":
+					w.WriteHeader(507)
 				case "found":
 					http.Redirect(w, q, "/lfs/elsewhere", http.StatusFound)
 				case "temporary":
@@ -712,7 +781,7 @@ func TestMirrorLFSRefused(t *testing.T) {
 		}
 		onForge := func() string { return taltest.Git(t, forge, "for-each-ref", "--format=%(refname:short)") }
 
-		for _, m := range []string{"error", "silent", "batch", "forbidden", "verify", "found"} {
+		for _, m := range []string{"error", "wordless", "silent", "batch", "501", "507", "509", "full", "forbidden", "verify", "found"} {
 			f := run(m)
 			wantFollow(t, f, "failing", "refused")
 			p := problemOf(t, f)

@@ -12,7 +12,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
 	"strconv"
 	"strings"
 
@@ -108,6 +107,15 @@ func (s *Store) mirrorRun(ctx context.Context, tx *sql.Tx, repo repoRow, f Follo
 	if err != nil {
 		return err
 	}
+	// A list that no run has used is not replaced: its caller was told that it
+	// is taken.
+	var waits string
+	if err := tx.QueryRowContext(ctx, `SELECT payload FROM jobs WHERE job_key=$1`, MirrorJobKey(id)).Scan(&waits); err != nil {
+		return err
+	}
+	if waits != "{}" && waits != string(payload) {
+		return fmt.Errorf("%w: an earlier overwrite waits for its run: try again after it", access.ErrConflict)
+	}
 	_, err = tx.ExecContext(ctx, `UPDATE jobs SET payload=$2 WHERE job_key=$1`, MirrorJobKey(id), string(payload))
 	return err
 }
@@ -146,10 +154,10 @@ func keepSwitch(old []byte, next []byte) any {
 // is an absent ref.
 type MirrorRef struct {
 	Ref    string
-	Expect string   // before the first move
-	Known  bool     // false: the changeset of Expect is gone
-	Want   string   // after the last one
-	Given  []string // every value that a move gave it
+	Expect string          // before the first move
+	Known  bool            // false: the changeset of Expect is gone
+	Want   string          // after the last one
+	Given  map[string]bool // every value that a move gave it
 }
 
 // MirrorMoves gives the refs that moved after the move number after, up to upTo:
@@ -181,13 +189,11 @@ func (s *Store) MirrorMoves(ctx context.Context, repo format.RowID, after int64)
 			}
 			m := at[name]
 			if m == nil {
-				m = &MirrorRef{Ref: name, Expect: hexOf(oldGit), Known: oldID == nil || oldGit != nil}
+				m = &MirrorRef{Ref: name, Expect: hexOf(oldGit), Known: oldID == nil || oldGit != nil, Given: map[string]bool{}}
 				at[name], refs = m, append(refs, m)
 			}
 			m.Want = hexOf(newGit)
-			if !slices.Contains(m.Given, m.Want) {
-				m.Given = append(m.Given, m.Want)
-			}
+			m.Given[m.Want] = true
 			return nil
 		}, `SELECT m.ref, m.old_id, m.new_id,
 			CASE WHEN m.old_tag_id IS NULL THEN oc.git_id ELSE ot.git_id END,
