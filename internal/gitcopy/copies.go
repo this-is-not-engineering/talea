@@ -206,6 +206,7 @@ func (c *Copies) Open(ctx context.Context, repo format.RowID) (string, error) {
 // calls it when the ref is set in the copy, or when it gives up. held: the
 // caller has the lock already.
 func (c *Copies) Bring(ctx context.Context, repo format.RowID, held bool, ids ...format.ID) (release func(), err error) {
+	defer c.Reading(repo)()
 	dir, _ := c.copyOf(repo).opened()
 	if dir == "" {
 		return nil, nil

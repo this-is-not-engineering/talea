@@ -332,7 +332,7 @@ func (s *instance) register(ctx context.Context, name string) error {
 				return err
 			}
 			_, err = tx.ExecContext(ctx, `UPDATE homes SET server_id = $1, epoch = epoch + 1
-				WHERE server_id IN (SELECT server_id FROM servers WHERE name = $2 AND server_id <> $1)`, s.id[:], name)
+				WHERE server_id IS NULL OR server_id IN (SELECT server_id FROM servers WHERE name = $2 AND server_id <> $1)`, s.id[:], name)
 			return err
 		})
 	})
