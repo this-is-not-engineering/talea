@@ -4,6 +4,8 @@ An open source-control server, written in Go, for teams where people and AI agen
 
 **Status: under construction. A server of one machine runs and does what steps 1 to 3 of the plan build: an agent can create, read and land changesets, a stock `git` can clone, fetch and push over HTTPS and SSH, and `tal import` brings in a git repository. A branch can require checks.** [Try it](#try-it).
 
+**Do not put it on the internet or give it your only copy of anything yet.** Known faults are still open; they are listed in the [build notes](docs/research/build-notes.md). No release has been made.
+
 ## What it will be
 
 - **A native store.** History is kept as changesets in SQL: embedded SQLite, or PostgreSQL. Trees, history and blame are computed from them.
