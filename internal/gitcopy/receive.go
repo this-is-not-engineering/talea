@@ -33,9 +33,11 @@ import (
 const (
 	pushMemory      = 1 << 30 // RLIMIT_DATA of receive-pack
 	maxCommandBytes = 16 << 20
-	firstByte       = 10 * time.Minute // from the commands to the pack
 	dropTime        = 30 * time.Second // the rest of a push that was refused
 )
+
+// firstByte is from the commands to the pack; a variable only for the tests.
+var firstByte = 10 * time.Minute
 
 // receiver is what the copies keep for pushes. The zero value takes none.
 type receiver struct {

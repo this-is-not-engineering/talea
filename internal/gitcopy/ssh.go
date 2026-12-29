@@ -46,12 +46,20 @@ type sshRun struct {
 
 	mu   sync.Mutex
 	wait time.Duration // for the next block of input; 0: none
+	then time.Duration // the wait once a byte has come; 0: as before
 }
 
 func (s *sshRun) limit(d time.Duration) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.wait = d
+	s.wait, s.then = d, 0
+}
+
+// begin gives the client d to start to speak; then it may not stop.
+func (s *sshRun) begin(d time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.wait, s.then = d, quiet
 }
 
 // Read cuts a client that says nothing for the time of limit.
@@ -65,6 +73,9 @@ func (s *sshRun) Read(p []byte) (int, error) {
 	n, err := s.In.Read(p)
 	s.mu.Lock()
 	s.in += int64(n)
+	if n > 0 && s.then > 0 {
+		s.wait, s.then = s.then, 0
+	}
 	s.mu.Unlock()
 	return n, err
 }
@@ -381,19 +392,20 @@ func (c *Copies) sshUploadOne(ctx context.Context, s *sshRun, caller *access.Cal
 			cancel()
 			return nil, err
 		}
-		s.limit(firstByte)
+		// After "done" the client says nothing while the pack comes.
+		if bytes.HasSuffix(bytes.TrimSuffix(body, []byte("\n")), []byte("done")) {
+			s.limit(runLimit)
+		} else {
+			s.limit(firstByte)
+		}
 		no := func() *refusal {
 			_, ids, err := parseUpload(body, false)
 			if err != nil {
 				return &refusal{text: "this is not a fetch request", cause: err}
 			}
-			if len(ids) == 0 {
-				return nil
-			}
-			var who *access.Caller
-			var here *store.Repo
-			var no *refusal
-			if who, here, no = c.sshDoor(ctx, s); no != nil {
+			// Also for "done", which names no id and yet brings the pack.
+			who, here, no := c.sshDoor(ctx, s)
+			if no != nil || len(ids) == 0 {
 				return no
 			}
 			mu.Lock()
@@ -467,7 +479,7 @@ func (c *Copies) sshReceive(ctx context.Context, s *sshRun) int {
 		return c.no(ctx, op, caller, s, busyRefusal(err))
 	}
 
-	s.limit(firstCommand) // a pre-push hook may run tests now
+	s.begin(firstCommand) // a pre-push hook may run tests now
 	large := c.growing(ctx, caller, s)
 	head, req, err := readCommands(large, maxCommandBytes)
 	large.end()
@@ -509,7 +521,7 @@ func (c *Copies) sshReceive(ctx context.Context, s *sshRun) int {
 	run := &pushRun{r: s.r, caller: caller, repo: repo, dir: dir, shallow: req.shallow, state: "new"}
 	if req.sends() {
 		header := make([]byte, 12)
-		s.limit(firstByte)
+		s.begin(firstByte)
 		if _, err := io.ReadFull(s, header); err != nil {
 			return refuse(&refusal{text: "the pack did not come", cause: err})
 		}
