@@ -698,14 +698,22 @@ func TestReportRace(t *testing.T) {
 	eachStore(t, func(t *testing.T, s *Store) {
 		g := newGated(t, s)
 		tip, moved := g.base, 0
-		for i := range 100 {
+		for i := range 200 {
 			next := commit(t, s, g.repo, fmt.Sprint("n", i), map[string]string{"a": fmt.Sprint("n", i)}, tip)
 			g.pass(next, "test")
 			var wg sync.WaitGroup
 			var out []Moved
 			var err error
-			wg.Go(func() { out, err = s.MoveRefs(ctx, callOf(g.repo, to(main_, tip, next))) })
-			wg.Go(func() { g.report(next, "fail") })
+			both := []func(){
+				func() { out, err = s.MoveRefs(ctx, callOf(g.repo, to(main_, tip, next))) },
+				func() { g.report(next, "fail") },
+			}
+			if i%2 == 1 { // so that each comes first in some rounds
+				slices.Reverse(both)
+			}
+			for _, f := range both {
+				wg.Go(f)
+			}
 			wg.Wait()
 			if err != nil {
 				if !errors.Is(err, ErrChecksMissing) {
@@ -722,7 +730,7 @@ func TestReportRace(t *testing.T) {
 				t.Fatalf("round %d: the move %d followed the failure %d", i, out[0].EventNo, failed)
 			}
 		}
-		t.Logf("%d of 100 moves came first", moved)
+		t.Logf("%d of 200 moves came first", moved)
 		noFaults(t, s)
 	})
 }

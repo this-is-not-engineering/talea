@@ -1,6 +1,8 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -30,11 +32,18 @@ func TestChecksAtEveryDoor(t *testing.T) {
 			"Your commits are kept for 14 days."}, "origin", "HEAD:main")
 		f.refused(f.work, []string{`main needs the check "test". It is requested.`}, "origin", "HEAD:main")
 
-		ok(t, []string{"TAL_SERVER=" + f.p.url, "TAL_TOKEN=" + runner}, "check", "set", "ana/shop", head, "test", "fail")
+		log := filepath.Join(t.TempDir(), "log")
+		must(t, os.WriteFile(log, []byte("\x1b[31mred\x1b[0m line\n"), 0o600))
+		ok(t, []string{"TAL_SERVER=" + f.p.url, "TAL_TOKEN=" + runner}, "check", "set", "ana/shop", head, "test", "fail", "--output", log)
 		var job struct {
 			Job *struct{ Name string } `json:"job"`
 		}
-		f.refused(f.work, []string{"It failed, and is requested again. Its log ends:"}, "origin", "HEAD:refs/for/main")
+		// The log of a program reaches a terminal without its escape sequences.
+		out, err := f.git(f.work, "push", "origin", "HEAD:refs/for/main")
+		if err == nil || !strings.Contains(out, "It failed, and is requested again. Its log ends:") ||
+			!strings.Contains(out, "red") || strings.Contains(out, "\x1b[31m") {
+			t.Errorf("refs/for after a fail: %v\n%q", err, out)
+		}
 		must200(t, f.p.url, runner, "claim", `{"name":"test","minutes":5}`, &job)
 		if job.Job == nil {
 			t.Fatal("no job after a refused push")
