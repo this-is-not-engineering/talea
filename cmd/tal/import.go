@@ -59,12 +59,14 @@ func importCommand(ctx context.Context, args []string) error {
 	source := f.arg(0)
 	isURL := strings.Contains(source, "://")
 	bundle := source
+	lfsDir := "" // of a directory source: its LFS objects are sent first
 	if !isURL {
 		info, err := os.Stat(source)
 		if err != nil {
 			return fmt.Errorf("%s is no directory, no bundle file and no https URL: %w", source, err)
 		}
 		if info.IsDir() {
+			lfsDir = source
 			dir, err := os.MkdirTemp("", "tal-import-*")
 			if err != nil {
 				return err
@@ -96,6 +98,11 @@ func importCommand(ctx context.Context, args []string) error {
 			return err
 		})
 	} else {
+		if lfsDir != "" {
+			if err := c.sendObjects(ctx, lfsDir, repo); err != nil {
+				return err
+			}
+		}
 		row, err = c.sendBundle(ctx, repo, bundle)
 	}
 	if err != nil {
@@ -255,7 +262,10 @@ func printReport(w io.Writer, report []byte) error {
 			Message string
 			Count   int
 		}
-		LFS     struct{ Pointers int }
+		LFS struct {
+			Pointers, Fetched int
+			Missing           []string
+		}
 		Problem *struct{ Reason, Text, Object string }
 	}
 	if err := json.Unmarshal(report, &r); err != nil {
@@ -283,8 +293,8 @@ func printReport(w io.Writer, report []byte) error {
 	for _, x := range r.Warnings {
 		fmt.Fprintf(&b, "warning: %s in %d objects\n", read.Show(x.Message), x.Count)
 	}
-	if r.LFS.Pointers > 0 {
-		fmt.Fprintf(&b, "%d LFS pointers: the large files were not fetched\n", r.LFS.Pointers)
+	if r.LFS.Pointers > 0 || r.LFS.Fetched > 0 || len(r.LFS.Missing) > 0 {
+		fmt.Fprintf(&b, "%d LFS pointers, %d large files fetched, %d missing at the source\n", r.LFS.Pointers, r.LFS.Fetched, len(r.LFS.Missing))
 	}
 	if p := r.Problem; p != nil {
 		fmt.Fprintf(&b, "%s: %s\n", read.Show(p.Reason), read.Show(p.Text))

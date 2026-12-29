@@ -178,6 +178,7 @@ func (c *Copies) takeObjects(ctx context.Context, run *pushRun, name string, kep
 		return err
 	}
 	var made, last []format.ID
+	var reviews []store.Review
 	for _, id := range fresh {
 		if n, ok := ids[id]; ok {
 			made = append(made, n)
@@ -195,8 +196,11 @@ func (c *Copies) takeObjects(ctx context.Context, run *pushRun, name string, kep
 		}
 		k.id, k.head = ids[k.new], ids[head]
 		last = append(last, k.head)
+		if branch, ok := strings.CutPrefix(k.Ref, "refs/for/"); ok {
+			reviews = append(reviews, store.Review{Head: k.head, Branch: "refs/heads/" + branch})
+		}
 	}
-	if err := c.Store.Pushed(ctx, repo, run.caller, made, last); err != nil {
+	if err := c.Store.Pushed(ctx, repo, run.caller, made, last, reviews); err != nil {
 		return err
 	}
 

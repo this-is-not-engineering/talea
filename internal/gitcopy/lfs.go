@@ -456,25 +456,35 @@ func (c *Copies) sshAuthenticate(ctx context.Context, s *sshRun) int {
 }
 
 // LFSElsewhere tells whether this .lfsconfig file names another LFS server
-// (large-files.md, "The pointer rule"). git reads it, as git-lfs does.
+// (large-files.md, "The pointer rule").
 func LFSElsewhere(ctx context.Context, config []byte) (bool, error) {
+	url, err := lfsURL(ctx, config)
+	return url != "", err
+}
+
+// lfsURL is lfs.url of a .lfsconfig file, "" if it has none. git reads it, as
+// git-lfs does.
+func lfsURL(ctx context.Context, config []byte) (string, error) {
 	f, err := os.CreateTemp("", "tal-lfsconfig-*")
 	if err != nil {
-		return false, unavailable(err)
+		return "", unavailable(err)
 	}
 	defer os.Remove(f.Name())
 	_, err = f.Write(config)
 	if err = errors.Join(err, f.Close()); err != nil {
-		return false, unavailable(err)
+		return "", unavailable(err)
 	}
 	var out bytes.Buffer
 	err = Run(ctx, Command{Plain: true, Args: []string{"config", "--file", f.Name(), "--get", "lfs.url"},
 		Stdout: &out, MaxOutput: 1 << 20, Timeout: 10 * time.Second})
 	var exit *exec.ExitError // no key, or no configuration that git can read
 	if errors.As(err, &exit) && ctx.Err() == nil {
-		return false, nil
+		return "", nil
 	}
-	return err == nil && len(bytes.TrimSpace(out.Bytes())) > 0, err
+	if err != nil {
+		return "", err
+	}
+	return string(bytes.TrimSpace(out.Bytes())), nil
 }
 
 // pushPointers is the pointer rule for a push: each pointer file that a new

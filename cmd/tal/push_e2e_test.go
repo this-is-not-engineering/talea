@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 
@@ -39,6 +40,9 @@ type forge struct {
 	p     *process
 	admin string
 	work  string // a clone of ana/shop by ana
+
+	cut    atomic.Bool // the next download of a large file is cut
+	ranges sync.Map    // the Range fields of the downloads
 }
 
 func newForge(t *testing.T, dsn string) *forge {
@@ -346,6 +350,62 @@ func TestPushForBranchEndToEnd(t *testing.T) {
 		taltest.Git(t, merger, "fetch", "--quiet")
 		if f.head(merger, "origin/main^2") != pushed {
 			t.Errorf("the second parent is %s, pushed %s", f.head(merger, "origin/main^2"), pushed)
+		}
+
+		// A refused push stays as a change; the amended commit is its next
+		// version, by the trailer.
+		taltest.Git(t, other, "pull", "--quiet", "--rebase")
+		f.commit(other, "ours", "clash.txt", "ours\n")
+		f.push(other, "origin", "HEAD:refs/for/main")
+		f.commit(merger, "theirs\n\nChange-Id: Ie2e", "clash.txt", "theirs\n")
+		for _, subject := range []string{"theirs", "theirs, said better"} {
+			taltest.Git(t, merger, "commit", "--quiet", "--amend", "-m", subject+"\n\nChange-Id: Ie2e")
+			f.refused(merger, []string{"conflict"}, "origin", "HEAD:refs/for/main")
+		}
+		var open struct {
+			Changes []struct {
+				ID    string `json:"change_id"`
+				Label string
+			}
+		}
+		must200(t, f.p.url, f.admin, "change_list", `{"repo":"ana/shop"}`, &open)
+		var got struct {
+			Target   string
+			Versions []struct{ Version int }
+		}
+		for _, c := range open.Changes {
+			if c.Label == "Ie2e" {
+				must200(t, f.p.url, f.admin, "change_get", fmt.Sprintf(`{"repo":"ana/shop","change_id":%q}`, c.ID), &got)
+			}
+		}
+		if got.Target != "refs/heads/main" || len(got.Versions) != 2 {
+			t.Errorf("the change of the trailer: %+v of %+v", got, open)
+		}
+		// Its drafts are fetched by name and listed nowhere.
+		for _, c := range open.Changes {
+			if c.Label != "Ie2e" {
+				continue
+			}
+			taltest.Git(t, other, "fetch", "--quiet", "origin", "refs/changes/"+c.ID+"/2")
+			if got := f.head(other, "FETCH_HEAD"); got != f.head(merger, "HEAD") {
+				t.Errorf("fetched %s, pushed %s", got, f.head(merger, "HEAD"))
+			}
+			taltest.Git(t, other, "fetch", "--quiet", "origin", "refs/changes/"+c.ID+"/*:refs/remotes/named/*")
+			if got := f.head(other, "named/2"); got != f.head(merger, "HEAD") {
+				t.Errorf("named/2 is %s", got)
+			}
+			f.head(other, "named/1")
+		}
+		for _, ask := range [][]string{{"ls-remote", "origin"}, {"ls-remote", "origin", "refs/changes/*"}} {
+			if out := taltest.Git(t, other, ask...); strings.Contains(out, "refs/changes") {
+				t.Errorf("%v lists a draft:\n%s", ask, out)
+			}
+		}
+		// A mirror of the clone asks to delete nothing.
+		mirror := filepath.Join(t.TempDir(), "mirror.git")
+		taltest.Git(t, t.TempDir(), "clone", "--quiet", "--bare", f.url(f.admin, "ana/shop"), mirror)
+		if out := f.push(mirror, "--mirror"); !strings.Contains(out, "Everything up-to-date") {
+			t.Errorf("push --mirror:\n%s", out)
 		}
 		verify(t, f.in.config)
 	})

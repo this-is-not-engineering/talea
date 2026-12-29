@@ -327,13 +327,18 @@ type MissingObject struct {
 }
 
 // MissingObjects gives the pointers that the refs reach and whose object the
-// repository was not given, in the order of oid, from after on.
-func (s *Store) MissingObjects(ctx context.Context, repo format.RowID, after []byte, limit int) ([]MissingObject, error) {
-	const reachedPointer = ` FROM lfs_pointers p
+// repository was not given, in the order of oid, from after on. drafts: those
+// of drafts too, for an import whose refs have not moved yet.
+func (s *Store) MissingObjects(ctx context.Context, repo format.RowID, after []byte, limit int, drafts bool) ([]MissingObject, error) {
+	held := `EXISTS (SELECT 1 FROM reached r WHERE r.repo_id = $1 AND r.chain_id = c.chain_id AND r.depth >= c.depth)`
+	if drafts {
+		held = `(` + held + ` OR EXISTS (SELECT 1 FROM drafts d WHERE d.repo_id = $1 AND d.changeset_id = c.changeset_id))`
+	}
+	reachedPointer := ` FROM lfs_pointers p
 		JOIN changeset_files cf ON cf.pool_id = p.pool_id AND cf.content_id = p.content_id
 		JOIN changesets c ON c.pool_id = cf.pool_id AND c.changeset_id = cf.changeset_id
-		JOIN reached r ON r.repo_id = $1 AND r.chain_id = c.chain_id AND r.depth >= c.depth
-		JOIN repos o ON o.repo_id = r.repo_id AND o.pool_id = p.pool_id `
+		JOIN repos o ON o.repo_id = $1 AND o.pool_id = p.pool_id
+		WHERE ` + held
 	var out []MissingObject
 	err := each(ctx, s.db.Read, func(rows *sql.Rows) error {
 		var oid []byte
@@ -344,7 +349,7 @@ func (s *Store) MissingObjects(ctx context.Context, repo format.RowID, after []b
 			out = append(out, m)
 		}
 		return err
-	}, `SELECT p.oid, min(p.size)`+reachedPointer+`WHERE p.oid > $2
+	}, `SELECT p.oid, min(p.size)`+reachedPointer+` AND p.oid > $2
 		AND NOT EXISTS (SELECT 1 FROM lfs_objects l WHERE l.repo_id = $1 AND l.oid = p.oid)
 		GROUP BY p.oid ORDER BY p.oid LIMIT $3`, repo[:], append([]byte{}, after...), limit)
 	if err != nil {
@@ -352,7 +357,7 @@ func (s *Store) MissingObjects(ctx context.Context, repo format.RowID, after []b
 	}
 	for i := range out {
 		var path, id []byte
-		if err := s.db.Read.QueryRowContext(ctx, `SELECT cf.path, cf.changeset_id`+reachedPointer+`WHERE p.oid = $2
+		if err := s.db.Read.QueryRowContext(ctx, `SELECT cf.path, cf.changeset_id`+reachedPointer+` AND p.oid = $2
 			ORDER BY c.generation DESC, cf.path LIMIT 1`, repo[:], out[i].OID[:]).Scan(&path, &id); err != nil {
 			return nil, err
 		}
@@ -391,7 +396,7 @@ func (s *Store) LFSMissing(ctx context.Context, c *access.Caller, in LFSMissingI
 	}); err != nil {
 		return out, err
 	}
-	list, err := s.MissingObjects(ctx, repo, last, limit+1)
+	list, err := s.MissingObjects(ctx, repo, last, limit+1, false)
 	if err != nil {
 		return out, err
 	}

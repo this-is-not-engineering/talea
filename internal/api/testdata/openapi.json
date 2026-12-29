@@ -374,6 +374,267 @@
         "summary": "Show which changeset last changed each line of a file."
       }
     },
+    "/v1/change_get": {
+      "post": {
+        "operationId": "change_get",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "repo": {
+                    "type": "string"
+                  },
+                  "change_id": {
+                    "type": "string"
+                  },
+                  "changeset_id": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "repo"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "change_id": {
+                      "type": "string"
+                    },
+                    "label": {
+                      "type": "string"
+                    },
+                    "target": {
+                      "type": "string"
+                    },
+                    "landed_id": {
+                      "type": [
+                        "null",
+                        "string"
+                      ]
+                    },
+                    "on": {
+                      "type": [
+                        "null",
+                        "array"
+                      ],
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "change_id": {
+                            "type": "string"
+                          },
+                          "version": {
+                            "type": "integer"
+                          },
+                          "latest": {
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "change_id",
+                          "version",
+                          "latest"
+                        ],
+                        "additionalProperties": false
+                      }
+                    },
+                    "versions": {
+                      "type": [
+                        "null",
+                        "array"
+                      ],
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "version": {
+                            "type": "integer"
+                          },
+                          "changeset_id": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "version",
+                          "changeset_id"
+                        ],
+                        "additionalProperties": false
+                      }
+                    }
+                  },
+                  "required": [
+                    "change_id"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error object. 401 without a valid credential."
+          }
+        }
+      }
+    },
+    "/v1/change_list": {
+      "post": {
+        "operationId": "change_list",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "repo": {
+                    "type": "string"
+                  },
+                  "state": {
+                    "type": "string",
+                    "description": "open (default) or landed"
+                  },
+                  "cursor": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "repo"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "changes": {
+                      "type": [
+                        "null",
+                        "array"
+                      ],
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "change_id": {
+                            "type": "string"
+                          },
+                          "label": {
+                            "type": "string"
+                          },
+                          "target": {
+                            "type": "string"
+                          },
+                          "landed_id": {
+                            "type": [
+                              "null",
+                              "string"
+                            ]
+                          },
+                          "on": {
+                            "type": [
+                              "null",
+                              "array"
+                            ],
+                            "items": {
+                              "type": "object",
+                              "properties": {
+                                "change_id": {
+                                  "type": "string"
+                                },
+                                "version": {
+                                  "type": "integer"
+                                },
+                                "latest": {
+                                  "type": "integer"
+                                }
+                              },
+                              "required": [
+                                "change_id",
+                                "version",
+                                "latest"
+                              ],
+                              "additionalProperties": false
+                            }
+                          },
+                          "versions": {
+                            "type": [
+                              "null",
+                              "array"
+                            ],
+                            "items": {
+                              "type": "object",
+                              "properties": {
+                                "version": {
+                                  "type": "integer"
+                                },
+                                "changeset_id": {
+                                  "type": "string"
+                                }
+                              },
+                              "required": [
+                                "version",
+                                "changeset_id"
+                              ],
+                              "additionalProperties": false
+                            }
+                          }
+                        },
+                        "required": [
+                          "change_id"
+                        ],
+                        "additionalProperties": false
+                      }
+                    },
+                    "cursor": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "changes"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error object. 401 without a valid credential."
+          }
+        }
+      }
+    },
     "/v1/changeset_combine": {
       "post": {
         "operationId": "changeset_combine",
@@ -719,6 +980,10 @@
                       "additionalProperties": false
                     },
                     "description": "one for each path, with one of edits, text, content_id, from, submodule_id, delete"
+                  },
+                  "replaces": {
+                    "type": "string",
+                    "description": "draft that this is a new version of"
                   },
                   "time": {
                     "type": [

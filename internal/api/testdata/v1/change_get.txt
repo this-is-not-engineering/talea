@@ -1,0 +1,25 @@
+POST /v1/change_get
+{
+  "repo": "ana/app",
+  "changeset_id": "<id1>"
+}
+
+200
+Content-Type: application/json
+{
+  "change_id": "<change1>",
+  "landed_id": "<id1>",
+  "on": [
+    {
+      "change_id": "<change2>",
+      "version": 1,
+      "latest": 1
+    }
+  ],
+  "versions": [
+    {
+      "version": 1,
+      "changeset_id": "<id1>"
+    }
+  ]
+}

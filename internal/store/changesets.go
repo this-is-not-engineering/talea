@@ -47,6 +47,8 @@ type NewChangeset struct {
 	Check func(*sql.Tx) error
 	// Rewrite, if set, says what the changeset was made from (merging.md).
 	Rewrite *Rewrite
+	// Replaces is the draft that this one is a new version of; zero: none.
+	Replaces format.ID
 }
 
 // Stored is what StoreChangeset did.
@@ -450,6 +452,21 @@ func (s *Store) write(ctx context.Context, tx *sql.Tx, in NewChangeset, p *plan,
 	}
 	if err := s.show(ctx, tx, in, p.pool, out); err != nil {
 		return err
+	}
+	if !out.Existed {
+		n := naming{before: in.Replaces, replaces: in.Replaces != format.ID{}}
+		if r := in.Rewrite; r != nil {
+			n.how = r.How
+			switch {
+			case r.How == "rebase" && len(r.From) > 0:
+				n.before = r.From[0] // what follows was dropped
+			case r.How == "squash" && len(r.From) > 0:
+				n.before = r.From[len(r.From)-1] // the source; the rest stands below it
+			}
+		}
+		if err := nameChange(ctx, tx, in.Repo, p.pool, out.ID, p.tail, n); err != nil {
+			return err
+		}
 	}
 	return insertRewrite(ctx, tx, in, p.pool, out.ID)
 }

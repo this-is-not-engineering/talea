@@ -5,12 +5,22 @@ package main
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
 	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/this-is-not-engineering/talea/internal/format"
 	"github.com/this-is-not-engineering/talea/internal/taltest"
@@ -25,9 +35,32 @@ func (f *forge) reachable() {
 	must(f.t, err)
 	addr := l.Addr().String()
 	must(f.t, l.Close())
+	// A proxy in front that can cut a download in the middle.
+	proxy := httptest.NewServer(&httputil.ReverseProxy{
+		Rewrite: func(r *httputil.ProxyRequest) {
+			r.SetURL(&url.URL{Scheme: "http", Host: addr})
+			r.Out.Host = r.In.Host
+		},
+		ModifyResponse: func(res *http.Response) error {
+			q := res.Request
+			if q.Method != "GET" || !strings.Contains(q.URL.Path, "/info/lfs/objects/") {
+				return nil
+			}
+			if part := q.Header.Get("Range"); part != "" {
+				f.ranges.Store(part, true)
+			}
+			if f.cut.CompareAndSwap(true, false) {
+				res.Body = io.NopCloser(io.MultiReader(io.LimitReader(res.Body, res.ContentLength/2), iotest.ErrReader(io.ErrUnexpectedEOF)))
+			}
+			return nil
+		},
+		ErrorLog: log.New(io.Discard, "", 0),
+	})
+	f.t.Cleanup(proxy.Close)
+	public := proxy.Listener.Addr().String()
 	b, err := os.ReadFile(f.in.config)
 	must(f.t, err)
-	b = bytes.Replace(b, []byte(`"https://tal.example"`), []byte(`"http://`+addr+`"`), 1)
+	b = bytes.Replace(b, []byte(`"https://tal.example"`), []byte(`"http://`+public+`"`), 1)
 	b = bytes.Replace(b, []byte(`"http_addr":"127.0.0.1:0"`), []byte(`"http_addr":"`+addr+`"`), 1)
 	must(f.t, os.WriteFile(f.in.config, b, 0o600))
 	f.start()
@@ -77,8 +110,17 @@ func TestLFSEndToEnd(t *testing.T) {
 		copyDir := f.clone(f.admin, "ana/shop")
 		sameFiles(t, copyDir, map[string]string{"big.bin": pointerOf(large)})
 		run(copyDir, "lfs", "install", "--local")
-		run(copyDir, "lfs", "pull")
+		// The first download is cut in the middle: git-lfs asks for the rest.
+		f.cut.Store(true)
+		if out, err := f.git(copyDir, "lfs", "pull"); err != nil {
+			t.Log("the cut pull:", out)
+			run(copyDir, "lfs", "pull")
+		}
 		sameFiles(t, copyDir, map[string]string{"big.bin": large})
+		if _, asked := f.ranges.Load("bytes=" + strconv.Itoa(len(large)/2) + "-" + strconv.Itoa(len(large)-1)); !asked {
+			f.ranges.Range(func(k, _ any) bool { t.Log("range:", k); return true })
+			t.Error("no Range request after a cut download")
+		}
 
 		// A pointer without its object: the push says what to do.
 		bare := f.clone(f.admin, "ana/shop")
@@ -91,6 +133,52 @@ func TestLFSEndToEnd(t *testing.T) {
 		taltest.Git(t, bare, "reset", "--quiet", "--soft", "HEAD~2")
 		taltest.Git(t, bare, "commit", "--quiet", "-m", "both")
 		f.push(bare, "origin", "HEAD:side")
+
+		// changeset_create on a path that goes to LFS: a stock clone lists it
+		// and is clean.
+		written := strings.Repeat("written by a tool\n", 20_000)
+		var list struct {
+			Refs []struct {
+				ChangesetID string `json:"changeset_id"`
+			}
+		}
+		must200(t, f.p.url, f.admin, "email_set", `{"principal":"ana","email":"test@tal.invalid","primary":true,"remove":false}`, nil)
+		must200(t, f.p.url, f.admin, "ref_list", `{"repo":"ana/shop","prefix":"refs/heads/main"}`, &list)
+		change, err := json.Marshal(map[string]any{"repo": "ana/shop", "parent_id": list.Refs[0].ChangesetID, "message": "by a tool",
+			"changes": []any{map[string]any{"path": "tool.bin", "text": written}}})
+		must(t, err)
+		var draft struct {
+			ID string `json:"changeset_id"`
+		}
+		must200(t, f.p.url, f.admin, "changeset_create", string(change), &draft)
+		must200(t, f.p.url, f.admin, "ref_set", fmt.Sprintf(`{"repo":"ana/shop","ref":"refs/heads/tool","expect":null,"to":%q}`, draft.ID), nil)
+		after := f.clone(f.admin, "ana/shop")
+		run(after, "lfs", "install", "--local")
+		run(after, "checkout", "--quiet", "tool")
+		run(after, "lfs", "pull")
+		sameFiles(t, after, map[string]string{"tool.bin": written})
+		if files := run(after, "lfs", "ls-files"); !strings.Contains(files, "tool.bin") {
+			t.Error("ls-files:", files)
+		}
+		if status := run(after, "status", "--porcelain"); status != "" {
+			t.Error("status:", status)
+		}
+
+		// tal import of a directory sends the large files before the history.
+		local := filepath.Join(t.TempDir(), "local")
+		taltest.Git(t, t.TempDir(), "init", "--quiet", "--initial-branch=main", local)
+		run(local, "lfs", "install", "--local")
+		run(local, "lfs", "track", "*.bin")
+		other := strings.Repeat("\x00imported ", 50_000)
+		f.commit(local, "large", "asset.bin", other)
+		out := ok(t, []string{"TAL_SERVER=" + f.p.url, "TAL_TOKEN=" + f.admin}, "import", local, "ana/imported")
+		if !strings.Contains(out, "1 LFS pointers") {
+			t.Error(out)
+		}
+		imported := f.clone(f.admin, "ana/imported")
+		run(imported, "lfs", "install", "--local")
+		run(imported, "lfs", "pull")
+		sameFiles(t, imported, map[string]string{"asset.bin": other})
 
 		verify(t, f.in.config)
 	})

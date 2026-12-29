@@ -268,6 +268,9 @@ func (x *importRun) followRun(ctx context.Context, repo *store.Repo) (err error)
 	if len(take) == 0 && ours > 0 {
 		return failure("source_empty", "the source has no branch and no tag that can be held here, and this repository has %d", ours)
 	}
+	if err := x.objects(ctx, take); err != nil {
+		return err
+	}
 	// Step 6.
 	if err := x.lock(ctx); err != nil {
 		return err
