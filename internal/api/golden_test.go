@@ -330,6 +330,7 @@ func TestGolden(t *testing.T) {
 		v1("ssh_key_revoke", e.ana, "ssh_key_revoke", `{"key_id":"$key"}`)
 
 		v1("repo_fork", e.ana, "repo_fork", `{"repo":"ana/app","to":"ana/app-fork"}`)
+		v1("repo_set-forks", e.ana, "repo_set", `{"repo":"ana/app","visibility":"public"}`)
 		v1("repo_create-rename", e.ana, "repo_create", `{"repo":"ana/old"}`)
 		v1("repo_rename", e.ana, "repo_rename", `{"repo":"ana/old","to":"ana/new"}`)
 		v1("repo_set", e.ana, "repo_set", `{"repo":"ana/new","default_branch":"refs/heads/trunk","archived":true}`)

@@ -1,0 +1,20 @@
+POST /v1/repo_set
+{
+  "repo": "ana/app",
+  "visibility": "public"
+}
+
+409
+Content-Type: application/json
+{
+  "error": {
+    "code": "conflict",
+    "message": "the repository shares its objects with these repositories: send their ids as confirm_forks",
+    "retry": false,
+    "details": {
+      "forks": [
+        "<row1>"
+      ]
+    }
+  }
+}

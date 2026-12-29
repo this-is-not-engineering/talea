@@ -3,6 +3,7 @@ package main
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/this-is-not-engineering/talea/internal/taltest"
 )
@@ -35,6 +36,31 @@ func TestRepoCommandsEndToEnd(t *testing.T) {
 		} {
 			if got := ok(t, env, step.args...); !strings.Contains(got, step.want) {
 				t.Errorf("%v: %q, want %q", step.args, got, step.want)
+			}
+		}
+		// ana/copy shares the objects of ana/site.
+		if _, errs, code := tal(t, env, "", "", "repo", "set", "ana/site", "--public"); code == 0 || !strings.Contains(errs, `"forks"`) {
+			t.Error("without --confirm-forks:", code, errs)
+		}
+		var fork struct {
+			ID string `json:"repo_id"`
+		}
+		must200(t, server.url, admin, "repo_get", `{"repo":"ana/copy"}`, &fork)
+		got := ok(t, env, "repo", "set", "ana/site", "--public", "--confirm-forks", fork.ID)
+		if !strings.Contains(got, "pool of its own") {
+			t.Error("--public:", got)
+		}
+		// The job of the server ends the split.
+		for end := time.Now().Add(20 * time.Second); ; time.Sleep(100 * time.Millisecond) {
+			var repo struct {
+				Visibility string `json:"visibility"`
+			}
+			must200(t, server.url, admin, "repo_get", `{"repo":"ana/site"}`, &repo)
+			if repo.Visibility == "public" {
+				break
+			}
+			if time.Now().After(end) {
+				t.Fatal("the split did not end")
 			}
 		}
 		if _, _, code := tal(t, env, "", "", "repo", "set", "ana/site", "--archive", "--unarchive"); code != 2 {

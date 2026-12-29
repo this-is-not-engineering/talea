@@ -4313,6 +4313,10 @@
                       "type": "string",
                       "description": "the old name, which works no more"
                     },
+                    "splitting": {
+                      "type": "boolean",
+                      "description": "the pool is being split; a repository that becomes public is public after it"
+                    },
                     "follow": {
                       "type": [
                         "null",
@@ -4495,6 +4499,10 @@
                       "type": "string",
                       "description": "the old name, which works no more"
                     },
+                    "splitting": {
+                      "type": "boolean",
+                      "description": "the pool is being split; a repository that becomes public is public after it"
+                    },
                     "follow": {
                       "type": [
                         "null",
@@ -4616,6 +4624,10 @@
                     "renamed_from": {
                       "type": "string",
                       "description": "the old name, which works no more"
+                    },
+                    "splitting": {
+                      "type": "boolean",
+                      "description": "the pool is being split; a repository that becomes public is public after it"
                     },
                     "follow": {
                       "type": [
@@ -4752,6 +4764,10 @@
                           "renamed_from": {
                             "type": "string",
                             "description": "the old name, which works no more"
+                          },
+                          "splitting": {
+                            "type": "boolean",
+                            "description": "the pool is being split; a repository that becomes public is public after it"
                           },
                           "follow": {
                             "type": [
@@ -4890,6 +4906,10 @@
                       "type": "string",
                       "description": "the old name, which works no more"
                     },
+                    "splitting": {
+                      "type": "boolean",
+                      "description": "the pool is being split; a repository that becomes public is public after it"
+                    },
                     "follow": {
                       "type": [
                         "null",
@@ -5012,6 +5032,10 @@
                       "type": "string",
                       "description": "the old name, which works no more"
                     },
+                    "splitting": {
+                      "type": "boolean",
+                      "description": "the pool is being split; a repository that becomes public is public after it"
+                    },
                     "follow": {
                       "type": [
                         "null",
@@ -5078,6 +5102,21 @@
                 "properties": {
                   "repo": {
                     "type": "string"
+                  },
+                  "visibility": {
+                    "type": [
+                      "null",
+                      "string"
+                    ]
+                  },
+                  "confirm_forks": {
+                    "type": [
+                      "null",
+                      "array"
+                    ],
+                    "items": {
+                      "type": "string"
+                    }
                   },
                   "default_branch": {
                     "type": [
@@ -5146,6 +5185,10 @@
                     "renamed_from": {
                       "type": "string",
                       "description": "the old name, which works no more"
+                    },
+                    "splitting": {
+                      "type": "boolean",
+                      "description": "the pool is being split; a repository that becomes public is public after it"
                     },
                     "follow": {
                       "type": [

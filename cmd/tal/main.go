@@ -51,7 +51,7 @@ With TAL_SERVER and TAL_TOKEN:
   check set <repo> <changeset> <name> <requested|pass|fail> [--output <file|->] [--source-repo <fork>]
   repo fork <repo> <owner/name>
   repo rename <repo> <owner/name>
-  repo set <repo> [--default-branch <branch>] [--archive|--unarchive] [--unfork]
+  repo set <repo> [--public|--private] [--confirm-forks <id,id>] [--default-branch <branch>] [--archive|--unarchive] [--unfork]
   repo delete <repo>
   repo restore <repo>
   member set <group> <account> [--remove]

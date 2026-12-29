@@ -219,3 +219,36 @@ func (c *Copies) dropBases(ctx context.Context) {
 		}
 	}
 }
+
+// Unborrow is the job "unborrow": the copy of a repository that left its pool
+// takes in what it borrows from the base of the old one.
+func (c *Copies) Unborrow(ctx context.Context, j *store.Job) (time.Duration, error) {
+	info, err := c.info(ctx, j.Repo)
+	if errors.Is(err, access.ErrNotFound) || err == nil && info.Mode == "purging" {
+		return store.Once, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	dir, err := c.Open(ctx, j.Repo)
+	if err != nil {
+		return 0, err
+	}
+	release, err := c.Maintenance(ctx, j.Repo)
+	if err != nil {
+		return 0, err
+	}
+	defer release()
+	alternates := filepath.Join(dir, "objects", "info", "alternates")
+	if _, err := os.Stat(alternates); errors.Is(err, fs.ErrNotExist) {
+		return store.Once, nil
+	}
+	// Without -l, so that the borrowed objects come into the new pack.
+	if err := Run(ctx, Command{GitDir: dir, Args: []string{"repack", "-a", "-d", "-q"}, ExtraFiles: c.held()}); err != nil {
+		return 0, err
+	}
+	if err := os.Remove(alternates); err != nil {
+		return 0, busy("%w", err)
+	}
+	return store.Once, nil
+}

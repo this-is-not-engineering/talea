@@ -239,6 +239,9 @@ type expiredRow struct {
 	principal  []byte // set for an upload
 }
 
+// A repository whose pool is being split is left alone (storage.md).
+const notSplit = ` AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.kind='split_pool' AND j.repo_id=d.repo_id)`
+
 // Expire deletes the drafts and uploads that have ended, at most 100 of each,
 // and what only they named. It also deletes old tokens and keys. full tells that
 // more may wait.
@@ -257,7 +260,7 @@ func (s *Store) Expire(ctx context.Context) (full bool, err error) {
 			rows = append(rows, expiredRow{repo: format.RowID(repo), pool: format.RowID(pool), id: format.ID(id)})
 		}
 		return err
-	}, `SELECT repo_id, changeset_id, pool_id FROM drafts WHERE expires_at<=$1 ORDER BY expires_at LIMIT $2`, t, expireBatch)
+	}, `SELECT repo_id, changeset_id, pool_id FROM drafts d WHERE expires_at<=$1`+notSplit+` ORDER BY expires_at LIMIT $2`, t, expireBatch)
 	if err != nil {
 		return false, err
 	}
@@ -269,7 +272,7 @@ func (s *Store) Expire(ctx context.Context) (full bool, err error) {
 			rows = append(rows, expiredRow{repo: format.RowID(repo), pool: format.RowID(pool), id: format.ID(id), principal: principal})
 		}
 		return err
-	}, `SELECT repo_id, content_id, principal_id, pool_id FROM uploads WHERE expires_at<=$1 ORDER BY expires_at LIMIT $2`, t, expireBatch)
+	}, `SELECT repo_id, content_id, principal_id, pool_id FROM uploads d WHERE expires_at<=$1`+notSplit+` ORDER BY expires_at LIMIT $2`, t, expireBatch)
 	if err != nil {
 		return false, err
 	}

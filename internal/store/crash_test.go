@@ -72,6 +72,12 @@ func crashStep(s *Store, point, dsn, extra string) error {
 	case "fork.committed":
 		_, err := s.RepoFork(ctx, ana, format.RowID{}, RepoForkInput{Repo: "ana/r", To: "ana/copy"})
 		return err
+	case "split.batch", "split.before_switch":
+		j, err := s.TakeJob(ctx, "split_pool")
+		if err != nil || j == nil {
+			return errors.Join(errors.New("no job"), err)
+		}
+		return s.RunJob(ctx, j, s.Work)
 	case "job.done", "collect.committed", "unlink.half":
 		kind := map[string]string{"job.done": "expire", "collect.committed": "collect", "unlink.half": "unlink"}[point]
 		j, err := s.TakeJob(ctx, kind)
@@ -124,7 +130,7 @@ func sound(t *testing.T, s *Store) {
 
 func TestCrash(t *testing.T) {
 	points := []string{"content.temp_written", "content.renamed", "changeset.in_tx", "changeset.committed", "job.done",
-		"collect.committed", "unlink.half", "fork.committed", "backup.db_copied", "backup.before_rename", "restore.contents_copied"}
+		"collect.committed", "unlink.half", "fork.committed", "split.batch", "split.before_switch", "backup.db_copied", "backup.before_rename", "restore.contents_copied"}
 	for _, point := range points {
 		t.Run(point, func(t *testing.T) {
 			eachBackup(t, func(t *testing.T, s *Store, dsn string) { crashAt(t, s, dsn, point) })
@@ -152,6 +158,14 @@ func crashAt(t *testing.T, s *Store, dsn, point string) {
 	case "fork.committed":
 		owner(t, s)
 		move(t, s, repo, "refs/heads/main", kept)
+	case "split.batch", "split.before_switch":
+		owner(t, s)
+		move(t, s, repo, "refs/heads/main", kept)
+		_, err := s.RepoFork(ctx, ana, format.RowID{}, RepoForkInput{Repo: "ana/r", To: "ana/copy"})
+		must(t, err)
+		fork := format.RowID(one[[]byte](t, s, `SELECT repo_id FROM repos WHERE name='copy'`))
+		_, err = visibility(t, s, "ana/r", "public", fork.String())
+		must(t, err)
 	case "unlink.half":
 		addCollect(commit(t, s, repo, "dropped", map[string]string{"x": "one", "y": "two", "z": "three"}))
 		runJobs(t, s, "collect")
@@ -210,6 +224,17 @@ func crashAt(t *testing.T, s *Store, dsn, point string) {
 		if err := crashStep(s, point, dsn, backups); !errors.Is(err, access.ErrConflict) {
 			t.Error("the call again:", err)
 		}
+	case "split.batch", "split.before_switch":
+		if one[string](t, s, `SELECT visibility FROM repos WHERE repo_id=$1`, repo[:]) != "private" {
+			t.Fatal("public before the switch")
+		}
+		sound(t, s)
+		exec(t, s, `UPDATE jobs SET lease_until=0, run_after=0 WHERE kind='split_pool'`)
+		runJobs(t, s, "split_pool")
+		if poolID(t, s, repo) == pool || one[string](t, s, `SELECT visibility FROM repos WHERE repo_id=$1`, repo[:]) != "public" {
+			t.Error("the split did not end")
+		}
+		sound(t, s)
 	case "changeset.committed":
 		// A draft that nobody heard about. The same call gives the same one.
 		must(t, crashStep(s, point, dsn, backups))

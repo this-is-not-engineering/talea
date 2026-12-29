@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/this-is-not-engineering/talea/internal/access"
@@ -47,13 +48,27 @@ func repoSet(ctx context.Context, args []string) error {
 	archive := f.Bool("archive", false, "")
 	unarchive := f.Bool("unarchive", false, "")
 	unfork := f.Bool("unfork", false, "")
+	public, private := f.Bool("public", false, ""), f.Bool("private", false, "")
+	confirm := f.String("confirm-forks", "", "")
 	if err := f.parse(args, 1, 1); err != nil {
 		return err
 	}
 	if *archive && *unarchive {
 		return fmt.Errorf("%w: --archive or --unarchive", errUsage)
 	}
+	if *public && *private {
+		return fmt.Errorf("%w: --public or --private", errUsage)
+	}
 	in := store.RepoSetInput{Repo: f.arg(0)}
+	switch {
+	case *public:
+		in.Visibility = new("public")
+	case *private:
+		in.Visibility = new("private")
+	}
+	if *confirm != "" {
+		in.ConfirmForks = strings.Split(*confirm, ",")
+	}
 	if *branch != "" {
 		in.DefaultBranch = branch
 	}
@@ -72,8 +87,11 @@ func repoShown(ctx context.Context, op string, in any) error {
 	if err := send(ctx, op, in, &out); err != nil {
 		return err
 	}
-	_, err := fmt.Printf("%s %s %s %s\n", out.Repo, out.Visibility, out.Mode, out.DefaultBranch)
-	return err
+	fmt.Printf("%s %s %s %s\n", out.Repo, out.Visibility, out.Mode, out.DefaultBranch)
+	if out.Splitting {
+		fmt.Println("its objects are being moved to a pool of its own; a repository that becomes public is public after that")
+	}
+	return nil
 }
 
 func repoDelete(ctx context.Context, args []string) error {

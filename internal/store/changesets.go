@@ -337,6 +337,10 @@ func (s *Store) write(ctx context.Context, tx *sql.Tx, in NewChangeset, p *plan,
 	if !bytes.Equal(key, p.key) {
 		return errStale
 	}
+	// A split keeps the key and moves the repository.
+	if now, err := poolOf(ctx, tx, in.Repo); err != nil || now != p.pool {
+		return cmp.Or(err, errStale)
+	}
 	var generation int64
 	for i, id := range in.Parents {
 		par, err := readParent(ctx, tx, p.pool, id)
