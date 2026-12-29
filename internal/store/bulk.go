@@ -259,6 +259,9 @@ func (b *Bulk) plan(ctx context.Context, in Batch) ([]*plan, error) {
 		if p.changes, err = format.Diff(orEmpty(old), c.Root, load); err != nil {
 			return nil, fmt.Errorf("commit %s: %w", c.Git, err)
 		}
+		if p.text, err = searchText(ctx, b.s.db.Read, b.pool, b.repo, c.Tail, p.changes); err != nil {
+			return nil, err
+		}
 		if p.written, p.bases, err = newDirs(c.Root, old, load); err != nil {
 			return nil, err
 		}

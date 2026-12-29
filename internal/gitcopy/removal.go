@@ -66,6 +66,13 @@ func (c *Copies) openClean(ctx context.Context, id format.RowID, clean []format.
 			return err
 		}
 		has, err := c.holds(ctx, repo, old)
+		// One damaged copy must not stop the removal: its repository stays
+		// closed, and the switch gives it a new copy.
+		if err != nil && ctx.Err() == nil {
+			c.Log.Error("removal: the git copy cannot be read", "repo_id", repo.String(), "cause", err.Error())
+			release()
+			continue
+		}
 		if err == nil && !has {
 			err = c.Store.RemovalOpenClean(ctx, id, repo)
 		}

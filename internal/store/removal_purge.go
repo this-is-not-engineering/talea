@@ -161,10 +161,32 @@ func (s *Store) exchangeTexts(ctx context.Context, j *job) error {
 // has no index, each write would read the whole table.
 func (s *Store) exchangeColumn(ctx context.Context, j *job, col textColumn, clean func(string) string, tokens map[string]string) error {
 	keys := strings.Split(col.key, ", ")
-	var changed [][]any // the new value and the key
-	err := each(ctx, s.db.Read, func(rows *sql.Rows) error {
+	where := make([]string, len(keys))
+	for i, k := range keys {
+		where[i] = k + "=$" + strconv.Itoa(i+2)
+	}
+	// Only the value that was read: repositories are open again, and a newer
+	// one must not be lost.
+	stmt := `UPDATE ` + col.table + ` SET ` + col.column + `=$1 WHERE ` + strings.Join(where, " AND ") +
+		` AND ` + col.column + `=$` + strconv.Itoa(len(keys)+2)
+	for range exchangeTries {
+		lost, err := s.exchangeOnce(ctx, j, col, stmt, len(keys), clean, tokens)
+		if err != nil || !lost {
+			return err
+		}
+	}
+	return fmt.Errorf("%w: the values change faster than they are exchanged", db.ErrUnavailable)
+}
+
+const exchangeTries = 5
+
+// exchangeOnce says whether a row had another value when it was written.
+func (s *Store) exchangeOnce(ctx context.Context, j *job, col textColumn, stmt string, keys int,
+	clean func(string) string, tokens map[string]string) (lost bool, err error) {
+	var changed [][]any // the new value, the key and the old value
+	err = each(ctx, s.db.Read, func(rows *sql.Rows) error {
 		var v string
-		key := make([]any, len(keys))
+		key := make([]any, keys)
 		into := []any{&v}
 		for i := range key {
 			into = append(into, &key[i])
@@ -190,30 +212,31 @@ func (s *Store) exchangeColumn(ctx context.Context, j *job, col textColumn, clea
 		default:
 			next = clean(v)
 		}
-		changed = append(changed, append([]any{next}, key...))
+		changed = append(changed, append(append([]any{next}, key...), v))
 		return nil
 	}, `SELECT `+col.column+`, `+col.key+` FROM `+col.table+` WHERE `+col.column+` IS NOT NULL AND `+col.scope, j.id[:])
-	if err != nil || len(changed) == 0 {
-		return err
+	if err != nil {
+		return false, err
 	}
-	where := make([]string, len(keys))
-	for i, k := range keys {
-		where[i] = k + "=$" + strconv.Itoa(i+2)
-	}
-	stmt := `UPDATE ` + col.table + ` SET ` + col.column + `=$1 WHERE ` + strings.Join(where, " AND ")
 	for part := range slices.Chunk(changed, 1000) {
 		if err := s.update(ctx, func(tx *sql.Tx) error {
 			for _, args := range part {
-				if _, err := tx.ExecContext(ctx, stmt, args...); err != nil {
+				res, err := tx.ExecContext(ctx, stmt, args...)
+				if err != nil {
 					return err
 				}
+				n, err := res.RowsAffected()
+				if err != nil {
+					return err
+				}
+				lost = lost || n == 0
 			}
 			return nil
 		}); err != nil {
-			return err
+			return false, err
 		}
 	}
-	return nil
+	return lost, nil
 }
 
 // dropTreesAndContents deletes the contents that were targets and every tree

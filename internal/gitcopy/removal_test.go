@@ -3,6 +3,7 @@ package gitcopy
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/base64"
 	"fmt"
 	"io"
@@ -239,5 +240,89 @@ func TestRemovalLeftovers(t *testing.T) {
 		if found := holding(t, e.c.DataDir, secret); len(found) > 0 {
 			t.Error("the text is still in", found)
 		}
+	})
+}
+
+// forkOfClean is ana/app and ana/fork, made before the secret came to app: the
+// scan has nothing to do with the fork.
+func (e *served) forkOfClean(secret string) (app, fork format.RowID, clean format.ID) {
+	e.t.Helper()
+	app = e.repo("ana/app")
+	clean = e.commit(app, "clean", map[string]string{"f": "1\n"})
+	e.set(app, "refs/heads/main", format.ID{}, clean)
+	made, err := e.s.RepoFork(bg, e.ana, e.server, store.RepoForkInput{Repo: "ana/app", To: "ana/fork"})
+	e.must(err)
+	for _, x := range []struct {
+		kind string
+		work func(context.Context, *store.Job) (time.Duration, error)
+	}{{"base", e.c.Base}, {"git_copy", e.c.ForkCopy}} {
+		e.exec(`UPDATE jobs SET run_after=0 WHERE kind=$1`, x.kind)
+		for {
+			j, err := e.s.TakeJob(bg, x.kind)
+			e.must(err)
+			if j == nil {
+				break
+			}
+			e.must(e.s.RunJob(bg, j, x.work))
+		}
+	}
+	e.set(app, "refs/heads/main", clean, e.commit(app, "secret", map[string]string{"s.env": "S=" + secret}, clean))
+	return app, made.ID, clean
+}
+
+// A fork that the scan opened and that gets the text before the start is closed
+// again and rewritten.
+func TestRemovalForkOpenedByScan(t *testing.T) {
+	eachServed(t, func(t *testing.T, e *served) {
+		const secret = "pw-4711-abc"
+		e.forkOfClean(secret)
+		e.must(e.c.Hooks())
+		was := t.TempDir()
+		trimmed(t, was, "clone", "--quiet", e.url("ana/fork"), "was")
+		id := e.block(secret)
+		if mode := e.repoNow("ana/fork").Mode; mode != "normal" {
+			t.Fatal("the scan did not open the fork:", mode)
+		}
+		e.must(os.WriteFile(filepath.Join(was, "was", "t.env"), []byte("T="+secret+"\n"), 0o600))
+		trimmed(t, was+"/was", "add", "t.env")
+		trimmed(t, was+"/was", "-c", "user.name=ana", "-c", "user.email=ana@example.com", "commit", "--quiet", "-m", "in the fork")
+		trimmed(t, was+"/was", "push", "--quiet", "origin", "HEAD:main")
+		e.startRemoval(id)
+		e.removalJobs()
+		e.removalDone(id)
+		dir := t.TempDir()
+		trimmed(t, dir, "clone", "--quiet", e.url("ana/fork"), "now")
+		if log := trimmed(t, dir+"/now", "log", "--all", "-p"); strings.Contains(log, secret) || !strings.Contains(log, "in the fork") {
+			t.Error("the clone of the fork:", log)
+		}
+		faults, err := NoRetired(bg, e.s, e.c.DataDir, func(f store.Fault) { t.Error(f) })
+		e.must(err)
+		if faults != 0 {
+			t.Error(faults, "faults")
+		}
+	})
+}
+
+// A damaged copy of one unchanged fork leaves that one closed and does not stop
+// the removal.
+func TestRemovalDamagedForkCopy(t *testing.T) {
+	eachServed(t, func(t *testing.T, e *served) {
+		const secret = "leaked-0123456789-abcdefgh"
+		_, fork, _ := e.forkOfClean(secret)
+		trimmed(t, t.TempDir(), "clone", "--quiet", e.url("ana/fork"), "was")
+		heads, err := filepath.Glob(filepath.Join(e.c.DataDir, "git", fork.String(), "*", "r.git", "HEAD"))
+		e.must(err)
+		if len(heads) != 1 {
+			t.Fatal("no copy of the fork:", heads)
+		}
+		e.must(os.Remove(heads[0]))
+		id := e.block(secret)
+		if mode := e.repoNow("ana/fork").Mode; mode != "removing" {
+			t.Error("the fork with the damaged copy is", mode)
+		}
+		e.startRemoval(id)
+		e.removalJobs()
+		e.removalDone(id)
+		trimmed(t, t.TempDir(), "clone", "--quiet", e.url("ana/fork"), "now")
 	})
 }

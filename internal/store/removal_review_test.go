@@ -1,0 +1,298 @@
+package store
+
+import (
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/this-is-not-engineering/talea/internal/db"
+	"github.com/this-is-not-engineering/talea/internal/fault"
+	"github.com/this-is-not-engineering/talea/internal/format"
+)
+
+// shortSecret has no fingerprint: it is under 20 bytes.
+const shortSecret = "pw-4711-abc"
+
+// removalOf is a server_admin, a repository and its block of one literal.
+func removalOf(t *testing.T, s *Store, files map[string]string, in RemovalCreateInput) (repo, id format.RowID, tip format.ID) {
+	t.Helper()
+	owner(t, s)
+	serverAdminAccount(t, s, ana)
+	app, err := s.RepoCreate(ctx, ana, format.RowID{}, RepoCreateInput{Repo: "ana/app"})
+	must(t, err)
+	tip = commit(t, s, app.ID, "one", files)
+	move(t, s, app.ID, main_, tip)
+	in.Repo = "ana/app"
+	made, err := s.RemovalCreate(ctx, ana, in)
+	must(t, err)
+	return app.ID, made.RemovalID, tip
+}
+
+func startNow(t *testing.T, s *Store, id format.RowID) {
+	t.Helper()
+	got, err := s.RemovalGet(ctx, ana, RemovalRef{id})
+	must(t, err)
+	_, err = s.RemovalStart(ctx, ana, RemovalStartInput{RemovalID: id, PlanID: *got.PlanID})
+	must(t, err)
+}
+
+var theText = RemovalCreateInput{Literals: []RemovalLiteral{{Find: shortSecret}}}
+
+// A scan that runs again finds what was made after its first start, also below
+// the content that it searched last.
+func TestRemovalScanAgain(t *testing.T) {
+	eachStore(t, func(t *testing.T, s *Store) {
+		files := map[string]string{"s": "S=" + shortSecret}
+		for i := range 30 {
+			files[fmt.Sprint("clean", i)] = fmt.Sprint("clean ", i)
+		}
+		repo, id, _ := removalOf(t, s, files, theText)
+		since := func() int64 {
+			var p progress
+			must(t, json.Unmarshal(one[[]byte](t, s, `SELECT position FROM removals WHERE removal_id=$1`, id[:]), &p))
+			return p.Since
+		}
+		crash := errors.New("crash")
+		if err := s.RemovalScan(ctx, id, func([]format.RowID, []format.GitID) error { return crash }); !errors.Is(err, crash) {
+			t.Fatal(err)
+		}
+		first := since()
+		for i := range 8 {
+			commit(t, s, repo, fmt.Sprint("later ", i), map[string]string{"s": fmt.Sprint(i, " ", shortSecret)})
+		}
+		must(t, s.RemovalScan(ctx, id, nil))
+		if n := one[int](t, s, `SELECT count(*) FROM removal_targets WHERE removal_id=$1 AND kind='content'`, id[:]); n != 9 {
+			t.Errorf("%d of 9 contents are targets", n)
+		}
+		if first == 0 || since() != first {
+			t.Error("the start of the first scan is not kept:", first, since())
+		}
+	})
+}
+
+// A cancel during the scan leaves no request behind.
+func TestRemovalCancelDuringScan(t *testing.T) {
+	eachStore(t, func(t *testing.T, s *Store) {
+		in := theText
+		in.Files = []RemovalFile{{Path: "env"}}
+		_, id, _ := removalOf(t, s, map[string]string{"env": "K=1", "s": shortSecret}, in)
+		done := false
+		fault.Hook = func(point string) {
+			if point == "removal.scan" && !done {
+				done = true
+				_, err := s.RemovalCancel(ctx, ana, RemovalRef{id})
+				must(t, err)
+			}
+		}
+		defer func() { fault.Hook = nil }()
+		must(t, s.RemovalScan(ctx, id, nil))
+		if !done {
+			t.Fatal("the point was not reached")
+		}
+		if n := one[int](t, s, `SELECT count(*) FROM removals WHERE removal_id=$1 AND request IS NOT NULL`, id[:]); n != 0 {
+			t.Error("the literal is back in the database")
+		}
+	})
+}
+
+// A value that changes between the read and the write of the exchange stays.
+func TestRemovalExchangeKeepsNewerValue(t *testing.T) {
+	eachStore(t, func(t *testing.T, s *Store) {
+		owner(t, s)
+		_, pool := newRepo(t, s, "r")
+		id := format.RowID{5}
+		exec(t, s, `INSERT INTO removals (removal_id, case_id, pool_id, state, phase, whole_repo, reason, created_by, created_at)
+			VALUES ($1,$1,$2,'running','purge',0,'',$3,0)`, id[:], pool[:], ana.Principal[:])
+		set := func(v string) {
+			exec(t, s, `UPDATE principals SET display=$1 WHERE principal_id=$2`, v, ana.Principal[:])
+		}
+		set("old leaked-secret")
+		changed := false
+		clean := func(v string) string {
+			if !changed {
+				changed = true
+				set("new leaked-secret")
+			}
+			return strings.ReplaceAll(v, "leaked-secret", "*")
+		}
+		col := textColumn{table: "principals", column: "display", key: "principal_id", scope: ofAll}
+		must(t, s.exchangeColumn(ctx, &job{removalRow: &removalRow{id: id, pool: pool}}, col, clean, map[string]string{}))
+		if got := one[string](t, s, `SELECT display FROM principals WHERE principal_id=$1`, ana.Principal[:]); got != "new *" {
+			t.Errorf("display %q", got)
+		}
+	})
+}
+
+// A restore has prints and no literals, and masks with them.
+func TestRemovalRestoreMasks(t *testing.T) {
+	eachStore(t, func(t *testing.T, s *Store) {
+		repo, id, _ := removalOf(t, s, map[string]string{"s": "1"}, theText)
+		p := printOf([]byte(shortSecret), []byte("*"), [32]byte{1})
+		p.Key = append([]byte{1}, make([]byte, 31)...)
+		b, err := json.Marshal(&request{Prints: []restorePrint{p}})
+		must(t, err)
+		exec(t, s, `UPDATE removals SET request=$1 WHERE removal_id=$2`, b, id[:])
+		m, err := s.MaskOf(ctx, ana, repo.String())
+		must(t, err)
+		if m == nil {
+			t.Fatal("no mask")
+		}
+		if got := string(m.Text([]byte("a " + shortSecret))); got != "a *" {
+			t.Errorf("text %q", got)
+		}
+		if got := string(m.JSON([]byte(`{"a":"x ` + shortSecret + `"}`))); got != `{"a":"x *"}` {
+			t.Errorf("json %q", got)
+		}
+	})
+}
+
+// A content or a path with a text that comes between the last round and the
+// switch is rewritten too, also where no parent is affected.
+func TestRemovalLateContent(t *testing.T) {
+	eachStore(t, func(t *testing.T, s *Store) {
+		repo, id, _ := removalOf(t, s, map[string]string{"s": "S=" + shortSecret}, theText)
+		other := commit(t, s, repo, "not affected", map[string]string{"o": "o"})
+		must(t, s.RemovalScan(ctx, id, nil))
+		startNow(t, s, id)
+		must(t, s.RemovalRewrite(ctx, id))
+		done := false
+		fault.Hook = func(point string) {
+			if point == "removal.switch_round" && !done {
+				done = true
+				commit(t, s, repo, "late", map[string]string{"l": "x " + shortSecret, "n-" + shortSecret: "y"}, other)
+			}
+		}
+		defer func() { fault.Hook = nil }()
+		must(t, s.RemovalSwitch(ctx, id, nil))
+		for kind, want := range map[string]int{"content": 2, "name": 1} {
+			if n := one[int](t, s, `SELECT count(*) FROM removal_targets WHERE removal_id=$1 AND kind=$2`, id[:], kind); n != want {
+				t.Errorf("%d targets of kind %s, want %d", n, kind, want)
+			}
+		}
+		if n := one[int](t, s, `SELECT count(*) FROM removal_targets t JOIN changeset_files f
+			ON f.pool_id=t.pool_id AND f.content_id=t.target_id WHERE t.removal_id=$1`, id[:]); n != 0 {
+			t.Error(n, "files still have a removed content")
+		}
+	})
+}
+
+// A follow of a fork that the scan opened ends with the start, and the mode with
+// it.
+func TestRemovalEndsFollowOfOpenFork(t *testing.T) {
+	eachStore(t, func(t *testing.T, s *Store) {
+		f := newForks(t, s)
+		serverAdminAccount(t, s, ana)
+		secret := commit(t, s, f.app, "secret", map[string]string{"s": shortSecret}, f.tagged)
+		move(t, s, f.app, main_, secret)
+		exec(t, s, `INSERT INTO follows (repo_id, direction, url, principal_id, state, skipped, failures, pushed_move, last_try_at, created_at)
+			VALUES ($1,'in','https://example.invalid/x.git',$2,'running','[]',0,0,0,0)`, f.copy[:], ana.Principal[:])
+		exec(t, s, `UPDATE repos SET mode='following' WHERE repo_id=$1`, f.copy[:])
+		made, err := s.RemovalCreate(ctx, ana, RemovalCreateInput{Repo: "ana/app", Literals: theText.Literals})
+		must(t, err)
+		must(t, s.RemovalScan(ctx, made.RemovalID, func(clean []format.RowID, _ []format.GitID) error {
+			for _, repo := range clean {
+				must(t, s.RemovalOpenClean(ctx, made.RemovalID, repo))
+			}
+			return nil
+		}))
+		startNow(t, s, made.RemovalID)
+		if mode := one[string](t, s, `SELECT mode FROM repos WHERE repo_id=$1`, f.copy[:]); mode != "normal" {
+			t.Error("mode", mode)
+		}
+	})
+}
+
+// The phase hold lets a deletion through.
+func TestRemovalHoldDeletion(t *testing.T) {
+	eachStore(t, func(t *testing.T, s *Store) {
+		_, pool := newRepo(t, s, "r")
+		b, err := json.Marshal(&request{Literals: []removalText{{Find: []byte(shortSecret)}}})
+		must(t, err)
+		id := format.RowID{5}
+		exec(t, s, `INSERT INTO removals (removal_id, case_id, pool_id, state, phase, whole_repo, request, reason, created_by,
+			created_at, started_at) VALUES ($1,$1,$2,'running','hold',0,$3,'',$4,0,0)`, id[:], pool[:], b, ana.Principal[:])
+		deletion := []format.Change{{Path: []byte(shortSecret), Mode: format.ModeDeleted}}
+		must(t, s.inTx(func(tx *sql.Tx) error {
+			return heldForRewrite(ctx, tx, pool, nil, []byte("x"), deletion, searched{})
+		}))
+	})
+}
+
+// longFiles gives many files with long paths below one directory.
+func longFiles() map[string]string {
+	files := map[string]string{}
+	long := strings.Repeat("d", 2000)
+	for i := range 400 {
+		files[fmt.Sprint(long, i)] = "same"
+	}
+	return files
+}
+
+// shortTransaction stores the files and fails if the write transaction took as
+// long as a search of their paths.
+func shortTransaction(t *testing.T, s *Store, repo format.RowID, tip format.ID, ns needles) {
+	t.Helper()
+	files := longFiles()
+	next := input(t, s, repo, "many", files, tip)
+	var began time.Time
+	var took time.Duration
+	next.Check = func(*sql.Tx) error { began = time.Now(); return nil }
+	fault.Hook = func(point string) {
+		if point == "changeset.in_tx" {
+			took = time.Since(began)
+		}
+	}
+	defer func() { fault.Hook = nil }()
+	store(t, s, next)
+	fault.Hook = nil
+	start := time.Now()
+	m := ns.matcher()
+	for path := range files {
+		m.find([]byte(path))
+	}
+	if search := time.Since(start); took > search/2 {
+		t.Errorf("the transaction took %v, the search alone takes %v", took, search)
+	}
+}
+
+// manyPrints are restore prints of as many lengths.
+func manyPrints() (out []restorePrint) {
+	for i := range 100 {
+		p := printOf(fmt.Appendf(nil, "%0*d", 20+i, i), nil, [32]byte{1})
+		p.Key = append([]byte{1}, make([]byte, 31)...)
+		out = append(out, p)
+	}
+	return out
+}
+
+// Fingerprints are searched before the write transaction, those of the block
+// list and, in the phase hold, those of a restore.
+func TestRemovalSearchBeforeTransaction(t *testing.T) {
+	ns := (&request{Prints: manyPrints()}).needles()
+	eachStore(t, func(t *testing.T, s *Store) {
+		var in RemovalCreateInput
+		for i := range 100 {
+			in.Literals = append(in.Literals, RemovalLiteral{Find: fmt.Sprintf("%0*d", 20+i, i)})
+		}
+		repo, id, tip := removalOf(t, s, map[string]string{"s": "1"}, in)
+		shortTransaction(t, s, repo, tip, ns)
+		// A text is still refused.
+		bad := input(t, s, repo, "with "+in.Literals[3].Find, map[string]string{"t": "t"}, tip)
+		var removed *RemovedError
+		if _, err := s.StoreChangeset(ctx, bad); !errors.As(err, &removed) {
+			t.Error("a message with a removed text:", err)
+		}
+		b, err := json.Marshal(&request{Prints: manyPrints()})
+		must(t, err)
+		exec(t, s, `DELETE FROM removal_prints`)
+		exec(t, s, `UPDATE removals SET state='running', phase='hold', started_at=0, request=$1 WHERE removal_id=$2`, b, id[:])
+		shortTransaction(t, s, repo, commit(t, s, repo, "two", map[string]string{"u": "u"}), ns)
+		if _, err := s.StoreChangeset(ctx, bad); !errors.Is(err, db.ErrUnavailable) {
+			t.Error("a message with a text in the phase hold:", err)
+		}
+	})
+}

@@ -574,7 +574,7 @@ func (s *Store) RemovalCreate(ctx context.Context, c *access.Caller, in RemovalC
 					return err
 				}
 			}
-			names, err := s.closeRepos(ctx, tx, c, removal, repos)
+			names, err := s.closeRepos(ctx, tx, &c.Principal, removal, repos)
 			if err != nil {
 				return err
 			}
@@ -763,8 +763,9 @@ func insertTarget(ctx context.Context, tx *sql.Tx, removal, pool format.RowID, k
 	return err
 }
 
-// closeRepos sets the repositories to removing and gives their names.
-func (s *Store) closeRepos(ctx context.Context, tx *sql.Tx, c *access.Caller, removal format.RowID, repos []format.RowID) ([]string, error) {
+// closeRepos sets the repositories to removing and gives their names. by is nil
+// when the job closes one again.
+func (s *Store) closeRepos(ctx context.Context, tx *sql.Tx, by *format.RowID, removal format.RowID, repos []format.RowID) ([]string, error) {
 	var names []string
 	for _, repo := range repos {
 		r, err := findRepo(ctx, tx, repo.String())
@@ -785,14 +786,15 @@ func (s *Store) closeRepos(ctx context.Context, tx *sql.Tx, c *access.Caller, re
 			return nil, err
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO removal_repos (removal_id, repo_id, old_mode, state)
-			VALUES ($1,$2,$3,'closed')`, removal[:], repo[:], old); err != nil {
+			VALUES ($1,$2,$3,'closed') ON CONFLICT (removal_id, repo_id)
+			DO UPDATE SET old_mode=excluded.old_mode, state='closed'`, removal[:], repo[:], old); err != nil {
 			return nil, err
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE repos SET mode='removing'
 			WHERE repo_id=$1 AND mode NOT IN ('deleted','purging')`, repo[:]); err != nil {
 			return nil, err
 		}
-		if err := s.removalEvent(ctx, tx, repo, &c.Principal, removal, "started", false); err != nil {
+		if err := s.removalEvent(ctx, tx, repo, by, removal, "started", false); err != nil {
 			return nil, err
 		}
 		names = append(names, r.Name)
@@ -1199,7 +1201,12 @@ func (s *Store) begin(ctx context.Context, tx *sql.Tx, r *removalRow, by *format
 		if n, err := res.RowsAffected(); err != nil {
 			return err
 		} else if n > 0 {
-			// A follow that has ended holds no repository in the mode following.
+			// A follow that has ended holds no repository in the mode following,
+			// also none that the scan has opened.
+			if _, err := tx.ExecContext(ctx, `UPDATE repos SET mode='normal' WHERE repo_id=$1 AND mode='following'`,
+				x.repo[:]); err != nil {
+				return err
+			}
 			if _, err := tx.ExecContext(ctx, `UPDATE removal_repos SET old_mode='normal'
 				WHERE repo_id=$1 AND old_mode='following'`, x.repo[:]); err != nil {
 				return err

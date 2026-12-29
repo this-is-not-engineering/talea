@@ -26,6 +26,7 @@ func (m *Mask) Text(b []byte) []byte { return m.text.replace(b) }
 func (m *Mask) JSON(b []byte) []byte {
 	var out []byte
 	done := 0
+	found := m.text.matcher()
 	for i := 0; i < len(b); i++ {
 		if b[i] != '"' {
 			continue
@@ -40,7 +41,7 @@ func (m *Mask) JSON(b []byte) []byte {
 			break
 		}
 		var s string
-		if json.Unmarshal(b[i:end+1], &s) == nil && m.text.in([]byte(s)) {
+		if json.Unmarshal(b[i:end+1], &s) == nil && found.find([]byte(s)) >= 0 {
 			masked, _ := json.Marshal(string(m.text.replace([]byte(s))))
 			out = append(append(out, b[done:i]...), masked...)
 			done = end + 1
@@ -76,14 +77,10 @@ func (s *Store) MaskOf(ctx context.Context, c *access.Caller, repo string) (*Mas
 	if err != nil {
 		return nil, err
 	}
-	for _, n := range ns {
-		if n.lit != nil {
-			m.text = append(m.text, n)
-		}
-	}
+	// A restore has fingerprints and no literals.
+	m.text = ns.sort()
 	if len(m.text) == 0 && m.Hidden == nil {
 		return nil, nil
 	}
-	m.text.sort()
 	return m, nil
 }

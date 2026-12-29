@@ -170,8 +170,7 @@ func (s *Store) restore(ctx context.Context, f *RemovalRecord) error {
 		if err := do(`DELETE FROM removal_repos WHERE removal_id=$1`, f.RemovalID[:]); err != nil {
 			return err
 		}
-		c := &access.Caller{Principal: f.CreatedBy}
-		if _, err := s.closeRepos(ctx, tx, c, f.RemovalID, repos); err != nil {
+		if _, err := s.closeRepos(ctx, tx, &f.CreatedBy, f.RemovalID, repos); err != nil {
 			return err
 		}
 		// A job of the earlier run may wait.

@@ -34,6 +34,10 @@ import (
 )
 
 func TestMain(m *testing.M) {
+	// Hooks() links this binary as the hooks of git: run one, not the tests.
+	if IsHook(os.Args[0]) {
+		os.Exit(RunHook(os.Args[0], os.Stdin, os.Stdout, os.Stderr))
+	}
 	code := m.Run()
 	taltest.StopPostgres()
 	os.Exit(code)

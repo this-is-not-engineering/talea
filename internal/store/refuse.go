@@ -161,6 +161,65 @@ func refuseText(ctx context.Context, q querier, pool, repo format.RowID, tail []
 	return nil
 }
 
+// searched is what was looked for before the write transaction: with many
+// fingerprints and long paths a search takes seconds.
+type searched struct {
+	prints  []format.RowID // the removals that had a fingerprint
+	refused error          // what refuseText found
+	running []byte         // the running removal whose request was searched
+	held    bool           // and whether its texts are there
+}
+
+func printRemovals(ctx context.Context, q querier, pool, repo format.RowID) ([]format.RowID, error) {
+	return rowIDs(ctx, q, `SELECT DISTINCT removal_id FROM removal_prints WHERE pool_id=$1
+		AND (repo_id IS NULL OR repo_id=$2) ORDER BY removal_id`, pool[:], repo[:])
+}
+
+func searchText(ctx context.Context, q querier, pool, repo format.RowID, tail []byte, changes []format.Change) (x searched, err error) {
+	if x.prints, err = printRemovals(ctx, q, pool, repo); err != nil {
+		return x, err
+	}
+	var removed *RemovedError
+	if err = refuseText(ctx, q, pool, repo, tail, changes); errors.As(err, &removed) {
+		x.refused = err
+	} else if err != nil {
+		return x, err
+	}
+	var id, stored []byte
+	err = q.QueryRowContext(ctx, `SELECT removal_id, request FROM removals WHERE pool_id=$1 AND state='running'
+		AND phase='hold'`, pool[:]).Scan(&id, &stored)
+	if errors.Is(err, sql.ErrNoRows) {
+		// The phase hold may begin before the transaction does.
+		err = q.QueryRowContext(ctx, `SELECT removal_id, request FROM removals WHERE pool_id=$1 AND state='running'
+			ORDER BY started_at, removal_id LIMIT 1`, pool[:]).Scan(&id, &stored)
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return x, nil
+	}
+	if err != nil {
+		return x, err
+	}
+	req, err := parseRequest(stored)
+	if err != nil {
+		return x, err
+	}
+	x.running, x.held = id, holdsText(req.needles(), tail, changes)
+	return x, nil
+}
+
+// check is refuseText in the transaction. It searches again only if another
+// removal has fingerprints now.
+func (x *searched) check(ctx context.Context, tx *sql.Tx, pool, repo format.RowID, tail []byte, changes []format.Change) error {
+	now, err := printRemovals(ctx, tx, pool, repo)
+	if err != nil {
+		return err
+	}
+	if !slices.Equal(now, x.prints) {
+		return refuseText(ctx, tx, pool, repo, tail, changes)
+	}
+	return x.refused
+}
+
 // refuseBytes is check 3 for a content that is being stored.
 func (s *Store) refuseBytes(ctx context.Context, repo format.RowID, c *Content) error {
 	ns, from, err := keptPrints(ctx, s.db.Read, c.pool, repo)

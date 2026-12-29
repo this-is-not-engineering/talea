@@ -211,6 +211,7 @@ type plan struct {
 	gitID     format.GitID
 	id        format.ID
 	committed int64
+	text      searched
 }
 
 func (s *Store) storeChangeset(ctx context.Context, in NewChangeset, committed int64) (*Stored, error) {
@@ -319,6 +320,9 @@ func (s *Store) plan(ctx context.Context, in NewChangeset) (*plan, error) {
 	}
 	p.id = proof.ID()
 	p.gitID = format.GitHash("commit", format.CommitBytes(p.root.GitID(), parentGits, p.tail))
+	if p.text, err = searchText(ctx, s.db.Read, pool, in.Repo, p.tail, p.changes); err != nil {
+		return nil, err
+	}
 	return p, nil
 }
 
@@ -510,10 +514,10 @@ const chainToContinue = `SELECT p.chain_id FROM changesets p WHERE p.pool_id=$1 
   AND NOT EXISTS (SELECT 1 FROM changesets c WHERE c.pool_id=p.pool_id AND c.chain_id=p.chain_id AND c.depth=p.depth+1)`
 
 func insertChangeset(ctx context.Context, tx *sql.Tx, in NewChangeset, p *plan, generation int64) (inserted bool, err error) {
-	if err := refuseText(ctx, tx, p.pool, in.Repo, p.tail, p.changes); err != nil {
+	if err := p.text.check(ctx, tx, p.pool, in.Repo, p.tail, p.changes); err != nil {
 		return false, err
 	}
-	if err := heldForRewrite(ctx, tx, p.pool, in.Parents, p.tail, p.changes); err != nil {
+	if err := heldForRewrite(ctx, tx, p.pool, in.Parents, p.tail, p.changes, p.text); err != nil {
 		return false, err
 	}
 	for _, n := range sortedByID(p.written) {

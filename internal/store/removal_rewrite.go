@@ -645,6 +645,7 @@ func (r *rewriter) tag(t *poolTag) error {
 // gives the number of new rows.
 func (s *Store) round(ctx context.Context, j *job) (int, error) {
 	start := now() - scanSlack
+	j.seen = map[format.ID]bool{}
 	if err := s.search(ctx, j, j.p.Since); err != nil {
 		return 0, err
 	}
@@ -738,7 +739,8 @@ func (s *Store) hold(ctx context.Context, j *job) error {
 // heldForRewrite refuses, in the phase hold, a new changeset that the switch
 // would have to wait for: one on a parent that is being rewritten, or one that
 // holds a literal which nothing else keeps out.
-func heldForRewrite(ctx context.Context, tx *sql.Tx, pool format.RowID, parents []format.ID, tail []byte, changes []format.Change) error {
+func heldForRewrite(ctx context.Context, tx *sql.Tx, pool format.RowID, parents []format.ID, tail []byte,
+	changes []format.Change, x searched) error {
 	var id, stored []byte
 	var started int64
 	err := tx.QueryRowContext(ctx, `SELECT removal_id, started_at, request FROM removals
@@ -750,12 +752,15 @@ func heldForRewrite(ctx context.Context, tx *sql.Tx, pool format.RowID, parents 
 		return err
 	}
 	again := fmt.Errorf("%w: a removal is rewriting the parent: try again", db.ErrUnavailable)
-	req, err := parseRequest(stored)
-	if err != nil {
-		return err
+	held := x.held
+	if !bytes.Equal(id, x.running) {
+		req, err := parseRequest(stored)
+		if err != nil {
+			return err
+		}
+		held = holdsText(req.needles(), tail, changes)
 	}
-	ns := req.needles()
-	if ns.in(tail) || slices.ContainsFunc(changes, func(c format.Change) bool { return ns.in(c.Path) }) {
+	if held {
 		return again
 	}
 	for _, p := range parents {
@@ -777,4 +782,12 @@ func heldForRewrite(ctx context.Context, tx *sql.Tx, pool format.RowID, parents 
 		}
 	}
 	return nil
+}
+
+// holdsText says whether the message or a path that stays has one of the needles.
+func holdsText(ns needles, tail []byte, changes []format.Change) bool {
+	m := ns.matcher()
+	return m.find(tail) >= 0 || slices.ContainsFunc(changes, func(c format.Change) bool {
+		return c.Mode != format.ModeDeleted && m.find(c.Path) >= 0
+	})
 }

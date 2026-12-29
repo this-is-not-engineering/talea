@@ -37,6 +37,8 @@ type job struct {
 	req *request
 	ns  needles
 	p   progress
+	// The contents that the last round searched.
+	seen map[format.ID]bool
 }
 
 func (s *Store) loadJob(ctx context.Context, id format.RowID) (*job, error) {
@@ -176,6 +178,9 @@ func (s *Store) search(ctx context.Context, j *job, since int64) error {
 		}
 		for _, c := range batch {
 			after = c.ID[:]
+			if j.seen != nil {
+				j.seen[c.ID] = true
+			}
 			if made[c.ID] {
 				continue
 			}
@@ -276,7 +281,9 @@ func (s *Store) search(ctx context.Context, j *job, since int64) error {
 			return err
 		}
 		return s.update(ctx, func(tx *sql.Tx) error {
-			_, err := tx.ExecContext(ctx, `UPDATE removals SET request=$1 WHERE removal_id=$2`, b, j.id[:])
+			// A cancel or a from since the job was read has deleted the request.
+			_, err := tx.ExecContext(ctx, `UPDATE removals SET request=$1 WHERE removal_id=$2
+				AND state IN ('blocked','running')`, b, j.id[:])
 			return err
 		})
 	}
@@ -493,8 +500,19 @@ func (s *Store) RemovalScan(ctx context.Context, id format.RowID,
 			return ErrEarlier
 		}
 	}
-	start := now() - scanSlack
+	// The rounds search from the start of the first scan: one that runs again
+	// goes on below what it searched last, and would miss what was made since.
+	if j.p.Since == 0 {
+		j.p.Since = now() - scanSlack
+		if err := s.savePosition(ctx, j); err != nil {
+			return err
+		}
+	}
 	if err := s.search(ctx, j, 0); err != nil {
+		return err
+	}
+	// What came meanwhile, or before a crash, with a lower id than the last one.
+	if err := s.search(ctx, j, j.p.Since); err != nil {
 		return err
 	}
 	targets, all, err := s.targetSet(ctx, s.db.Read, j.id)
@@ -542,7 +560,7 @@ func (s *Store) RemovalScan(ctx context.Context, id format.RowID,
 		}
 	}
 	plan2 := planID(all, repos)
-	j.p.Plan, j.p.Since, j.p.Scanned = plan, start, nil
+	j.p.Plan, j.p.Scanned = plan, nil
 	position, err := json.Marshal(j.p)
 	if err != nil {
 		return err

@@ -376,7 +376,61 @@ func (s *Store) unswitched(ctx context.Context, tx *sql.Tx, j *job, since int64)
 		}
 		return err
 	}, `SELECT changeset_id, tail FROM changesets WHERE pool_id=$1 AND created_at>=$2`, j.pool[:], since)
-	return found, err
+	if err != nil || found || len(j.ns) == 0 {
+		return found, err
+	}
+	// Paths and contents that came after the round, on any parent. Only what the
+	// round did not search is read here.
+	unseen := map[format.ID]Content{}
+	err = each(ctx, tx, func(rows *sql.Rows) error {
+		var id, path []byte
+		c := Content{pool: j.pool}
+		if err := rows.Scan(&id, &c.name, &c.Size, &path); err != nil {
+			return err
+		}
+		c.ID = format.ID(id)
+		found = found || j.ns.in(path)
+		if !j.seen[c.ID] {
+			unseen[c.ID] = c
+		}
+		return nil
+	}, `SELECT c.content_id, c.file_name, c.size, f.path FROM changesets s
+		JOIN changeset_files f ON f.pool_id=s.pool_id AND f.changeset_id=s.changeset_id
+		JOIN contents c ON c.pool_id=f.pool_id AND c.content_id=f.content_id
+		WHERE s.pool_id=$1 AND s.created_at>=$2 AND c.created_at>=$2
+		AND NOT EXISTS (SELECT 1 FROM removal_rewrites x WHERE x.removal_id=$3 AND x.object_id=s.changeset_id)`,
+		j.pool[:], since, j.id[:])
+	if err != nil {
+		return false, err
+	}
+	for _, c := range unseen {
+		if found {
+			break
+		}
+		at, err := s.searchFile(&c, j.ns)
+		if err != nil {
+			return false, err
+		}
+		found = at >= 0
+	}
+	return found, nil
+}
+
+// reclose closes again each repository that the scan opened and that reaches
+// what gets a new form: a push or a call may have brought it since. All that
+// follows an affected changeset is affected, so refs and drafts tell it.
+func (s *Store) reclose(ctx context.Context, tx *sql.Tx, j *job) ([]format.RowID, error) {
+	repos, err := rowIDs(ctx, tx, `SELECT DISTINCT r.repo_id FROM removal_repos r
+		JOIN (SELECT repo_id, changeset_id AS id FROM refs
+			UNION ALL SELECT repo_id, tag_id FROM refs WHERE tag_id IS NOT NULL
+			UNION ALL SELECT repo_id, changeset_id FROM drafts) h ON h.repo_id=r.repo_id
+		JOIN removal_rewrites x ON x.removal_id=r.removal_id AND x.object_id=h.id
+		WHERE r.removal_id=$1 AND r.state='open' ORDER BY r.repo_id`, j.id[:])
+	if err != nil || len(repos) == 0 {
+		return nil, err
+	}
+	_, err = s.closeRepos(ctx, tx, nil, j.id, repos)
+	return repos, err
 }
 
 // RemovalSwitch exchanges the old values for the new ones in one transaction.
@@ -406,8 +460,9 @@ func (s *Store) RemovalSwitch(ctx context.Context, id format.RowID, base *NewBas
 		}
 		fault.Point("removal.switch_round")
 		again := false
+		var closed []format.RowID
 		err = s.removalTx(ctx, func(tx *sql.Tx) error {
-			again = false
+			again, closed = false, nil
 			if err := s.holdPool(ctx, tx, j.pool); err != nil {
 				return err
 			}
@@ -425,6 +480,10 @@ func (s *Store) RemovalSwitch(ctx context.Context, id format.RowID, base *NewBas
 			if again, err = s.unswitched(ctx, tx, j, since); err != nil || again {
 				return err
 			}
+			// The job builds their copies and comes back.
+			if closed, err = s.reclose(ctx, tx, j); err != nil || len(closed) > 0 {
+				return err
+			}
 			if err := s.exchangeRows(ctx, tx, j, dirs, base); err != nil {
 				return err
 			}
@@ -434,6 +493,9 @@ func (s *Store) RemovalSwitch(ctx context.Context, id format.RowID, base *NewBas
 		if err != nil || !again {
 			if err == nil {
 				s.dropTrees()
+				for _, repo := range closed {
+					s.Wake(repo)
+				}
 			}
 			return err
 		}
