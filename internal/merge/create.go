@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"iter"
 	"maps"
 	"net/netip"
 	"path"
@@ -208,6 +209,9 @@ type call struct {
 	parent  *store.Readable // nil: parent_id is null
 	changes []*change
 	byPath  map[string]*change
+	// pointer remembers which contents are Git LFS pointers: to read a
+	// compressed one costs all of it.
+	pointer map[format.ID]bool
 }
 
 // Create stores the changes against parent_id as one draft. It moves no branch.
@@ -223,7 +227,7 @@ func (m *Merger) Create(ctx context.Context, c *access.Caller, in ChangesetCreat
 		cancel()
 	}()
 
-	k := &call{m: m, byPath: map[string]*change{}}
+	k := &call{m: m, byPath: map[string]*change{}, pointer: map[format.ID]bool{}}
 	var name, email string
 	if err := m.view(ctx, func(tx *sql.Tx) (err error) {
 		if k.repo, err = writable(ctx, tx, c, in.Repo); err != nil {
@@ -738,6 +742,8 @@ var attributeNames = []string{"text", "crlf", "eol", "filter"}
 func (k *call) convert(ctx context.Context) (slow bool, err error) {
 	var converted []*change
 	var paths [][]byte
+	// Equal results are held once: many paths may name one large upload.
+	held := map[format.ID][]byte{}
 	for _, c := range k.changes {
 		in := c.in
 		if c.ok() && c.regular() && (in.Edits != nil || in.Text != nil || in.ContentID != "") {
@@ -784,21 +790,52 @@ func (k *call) convert(ctx context.Context) (slow bool, err error) {
 			}
 		}
 		if next := format.ToStored(a, b, before); !bytes.Equal(next, b) {
-			c.data, c.normalized = next, true
+			id, _ := format.HashContent(next)
+			if held[id] == nil {
+				held[id] = next
+			}
+			c.data, c.normalized = held[id], true
 		}
 	}
 	return false, nil
 }
 
+const attributesName = ".gitattributes"
+
 // attributeFiles gives the .gitattributes files of the new tree that lie above
 // one of the paths. git reads no link of this name.
 func (k *call) attributeFiles(ctx context.Context, paths [][]byte) (map[string][]byte, error) {
+	// The directories above the paths, each with "/" at its end, and whether the
+	// parent has it. Those of one path share its bytes: a string for each level
+	// would be the square of its length.
+	dirs := map[string]bool{}
 	names := map[string]bool{}
 	for _, p := range paths {
-		names[".gitattributes"] = true
-		for i, b := range p {
-			if b == '/' {
-				names[string(p[:i+1])+".gitattributes"] = true
+		s, inParent := string(p), k.parent != nil
+		for end := 0; end >= 0; {
+			dir := s[:end]
+			has, seen := dirs[dir]
+			if !seen {
+				if inParent {
+					var err error
+					if has, err = k.attributesIn(ctx, p[:max(end-1, 0)], dir, names); err != nil {
+						return nil, err
+					}
+				}
+				dirs[dir] = has
+			}
+			inParent = has
+			if i := strings.IndexByte(s[end:], '/'); i >= 0 {
+				end += i + 1
+			} else {
+				end = -1
+			}
+		}
+	}
+	for name, c := range k.byPath {
+		if dir, ok := strings.CutSuffix(name, attributesName); ok && c.ok() && (dir == "" || strings.HasSuffix(dir, "/")) {
+			if _, above := dirs[dir]; above {
+				names[name] = true
 			}
 		}
 	}
@@ -839,6 +876,23 @@ func (k *call) attributeFiles(ctx context.Context, paths [][]byte) (map[string][
 	return files, nil
 }
 
+// attributesIn tells whether the parent has the directory at path, and adds the
+// name of its .gitattributes file to names. prefix is path with "/" at its end.
+func (k *call) attributesIn(ctx context.Context, path []byte, prefix string, names map[string]bool) (bool, error) {
+	e, err := k.at(ctx, k.parent, path)
+	if err != nil || e == nil || e.Mode < format.ModeDir {
+		return false, err
+	}
+	nodes, err := k.m.store.ReadTrees(ctx, k.repo.Pool, []format.ID{e.ID})
+	if err != nil {
+		return false, err
+	}
+	if slices.ContainsFunc(nodes[0].Entries, func(e format.Entry) bool { return string(e.Name) == attributesName }) {
+		names[prefix+attributesName] = true
+	}
+	return true, nil
+}
+
 // compare is step 9: the content id, the pointer rule, the base that is needed,
 // and whether anything changes.
 func (k *call) compare(ctx context.Context, c *change) error {
@@ -861,11 +915,16 @@ func (k *call) compare(ctx context.Context, c *change) error {
 	// Large files come with step 5: until then no repository has an object, so
 	// no call may bring a new pointer.
 	if changed && c.regular() && in.From == nil {
-		b, err := k.current(ctx, c, 1023)
-		if err != nil {
-			return err
+		is, seen := k.pointer[c.id]
+		if !seen {
+			b, err := k.current(ctx, c, 1023)
+			if err != nil {
+				return err
+			}
+			_, is = format.ParsePointer(b)
+			k.pointer[c.id] = is
 		}
-		if _, ok := format.ParsePointer(b); ok {
+		if is {
 			c.refuse("lfs_object_missing")
 			return nil
 		}
@@ -883,12 +942,33 @@ func (k *call) walk(ctx context.Context, dir string, deep bool, visit func(p []b
 	return k.m.store.Walk(ctx, k.parent, []byte(dir), nil, enter, visit)
 }
 
+type level struct{ dir, here, name string }
+
+// levels gives each component of a path with the directory that holds it and the
+// path down to it. All are parts of p, so that a deep path costs no copy for
+// each level.
+func levels(p string) iter.Seq[level] {
+	return func(yield func(level) bool) {
+		for start := 0; ; {
+			end, more := len(p), false
+			if i := strings.IndexByte(p[start:], '/'); i >= 0 {
+				end, more = start+i, true
+			}
+			if !yield(level{p[:max(start-1, 0)], p[:end], p[start:end]}) || !more {
+				return
+			}
+			start = end + 1
+		}
+	}
+}
+
 // names is step 7: no file below a file or instead of a directory that stays,
 // and no new name that differs from another one only in case.
 func (k *call) names(ctx context.Context) error {
 	deleted := map[string]bool{}
-	deletedIn := map[string]bool{}        // directories with a deleted file below
-	added := map[string]map[string]bool{} // directory to the names that the call adds in it
+	deletedIn := map[string]bool{} // directories with a deleted file below
+	added := map[string][]string{} // directory to the names that the call adds in it
+	listed := map[string]bool{}    // the paths of those names
 	for _, c := range k.changes {
 		switch {
 		case c.path == nil:
@@ -898,16 +978,11 @@ func (k *call) names(ctx context.Context) error {
 				deletedIn[dir] = true
 			}
 		case c.in.Edits == nil: // edits add no name
-			for dir, rest := "", string(c.path); ; {
-				name, below, deeper := strings.Cut(rest, "/")
-				if added[dir] == nil {
-					added[dir] = map[string]bool{}
+			for l := range levels(string(c.path)) {
+				if !listed[l.here] {
+					listed[l.here] = true
+					added[l.dir] = append(added[l.dir], l.name)
 				}
-				added[dir][name] = true
-				if !deeper {
-					break
-				}
-				dir, rest = path.Join(dir, name), below
 			}
 		}
 	}
@@ -931,9 +1006,9 @@ func (k *call) names(ctx context.Context) error {
 		if m := folded[dir]; m != nil {
 			return m, nil
 		}
-		all := maps.Clone(added[dir])
-		if all == nil {
-			all = map[string]bool{}
+		all := map[string]bool{}
+		for _, name := range added[dir] {
+			all[name] = true
 		}
 		e, err := k.at(ctx, k.parent, []byte(dir))
 		if err != nil {
@@ -1007,29 +1082,33 @@ func (k *call) names(ctx context.Context) error {
 			c.refuse("path")
 			continue
 		}
-		for dir, rest := "", p; ; {
-			name, below, deeper := strings.Cut(rest, "/")
-			here := path.Join(dir, name)
-			// A name that the parent has here is no new one.
-			e, err := k.at(ctx, k.parent, []byte(here))
-			if err != nil {
-				return err
+		// Below a name that the parent does not have, it has nothing: only the
+		// names of this call can clash there.
+		missing := false
+		for l := range levels(p) {
+			if missing && len(added[l.dir]) < 2 {
+				continue
 			}
-			if e == nil {
-				m, err := namesIn(dir)
+			if !missing {
+				// A name that the parent has here is no new one.
+				e, err := k.at(ctx, k.parent, c.path[:len(l.here)])
 				if err != nil {
 					return err
 				}
-				same := m[string(access.FoldPath([]byte(name)))]
-				if i := slices.IndexFunc(same, func(o string) bool { return o != name }); i >= 0 {
-					c.fault(Fault{Reason: "case_clash", Other: read.PathOut([]byte(path.Join(dir, same[i])))})
-					break
+				if e != nil {
+					continue
 				}
+				missing = true
 			}
-			if !deeper {
+			m, err := namesIn(l.dir)
+			if err != nil {
+				return err
+			}
+			same := m[string(access.FoldPath([]byte(l.name)))]
+			if i := slices.IndexFunc(same, func(o string) bool { return o != l.name }); i >= 0 {
+				c.fault(Fault{Reason: "case_clash", Other: read.PathOut([]byte(path.Join(l.dir, same[i])))})
 				break
 			}
-			dir, rest = here, below
 		}
 	}
 	// An old path keeps its name, but a new mode can make that name one that
@@ -1046,13 +1125,18 @@ func (k *call) names(ctx context.Context) error {
 // changes.
 func (k *call) strict(ctx context.Context) error {
 	files := map[string][]byte{}
+	held := map[format.ID][]byte{} // one copy for all paths that have a content
 	for _, c := range k.changes {
 		if !c.written() || !c.regular() || !gitcopy.IsGitFile([]byte(path.Base(string(c.path)))) {
 			continue
 		}
-		b, err := k.current(ctx, c, store.MaxContent)
-		if err != nil {
-			return err
+		b := held[c.id]
+		if b == nil {
+			var err error
+			if b, err = k.current(ctx, c, store.MaxContent); err != nil {
+				return err
+			}
+			held[c.id] = b
 		}
 		files[string(c.path)] = b
 	}
