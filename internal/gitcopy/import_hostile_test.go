@@ -3,6 +3,8 @@ package gitcopy
 import (
 	"bytes"
 	"compress/gzip"
+	"crypto/sha1"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -12,8 +14,11 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
+	"github.com/this-is-not-engineering/talea/internal/access"
+	"github.com/this-is-not-engineering/talea/internal/format"
 	"github.com/this-is-not-engineering/talea/internal/store"
 	"github.com/this-is-not-engineering/talea/internal/taltest"
 )
@@ -200,6 +205,111 @@ func TestImportOtherRefsBounded(t *testing.T) {
 		}
 		if len(r.OtherRefs) > maxListed+1 || total < 3*maxListed {
 			t.Error("kinds:", len(r.OtherRefs), "refs:", total)
+		}
+	})
+}
+
+// A run that was stopped can still read the uploaded file. A new one must not
+// take its place meanwhile: the check of the run was of the old bytes.
+func TestImportBundleWhileARunReads(t *testing.T) {
+	eachServed(t, func(t *testing.T, e *served) {
+		source := generated(t)
+		repo := e.repo("ana/app")
+		im := e.importer()
+		mu, _ := im.runs.LoadOrStore(repo, &sync.Mutex{})
+		mu.(*sync.Mutex).Lock() // a run that has not ended yet
+		defer mu.(*sync.Mutex).Unlock()
+		file := filepath.Join(t.TempDir(), "b")
+		taltest.Git(t, source, "bundle", "create", "-q", file, "HEAD", "--branches", "--tags")
+		b, err := os.ReadFile(file)
+		e.must(err)
+		if _, err := im.Bundle(bg, e.ana, "ana/app", repo, bytes.NewReader(b), int64(len(b))); !errors.Is(err, access.ErrConflict) {
+			t.Error("a bundle took the place of one that is read:", err)
+		}
+	})
+}
+
+// Commits that differ from their parent only in the form of a tree keep their git
+// ids, also in a copy that is built again from the rows.
+func TestImportTreeForms(t *testing.T) {
+	eachServed(t, func(t *testing.T, e *served) {
+		source := generated(t)
+		blob := trimmed(t, source, "rev-parse", "HEAD:a.txt")
+		standard := hashTree(t, source, "100644 blob "+blob+"\tf\n")
+		grouped := hashTree(t, source, "100664 blob "+blob+"\tf\n")
+		padded := hashTree(t, source, "040000 tree "+standard+"\td\n")
+		plain := hashTree(t, source, "40000 tree "+standard+"\td\n")
+		head := ""
+		for _, tree := range []string{plain, padded, plain, grouped, standard, grouped} {
+			args := []string{"commit-tree", "-m", tree, tree}
+			if head != "" {
+				args = append(args, "-p", head)
+			}
+			head = trimmed(t, source, args...)
+			taltest.Git(t, source, "update-ref", "refs/heads/forms", head)
+		}
+		repo := e.repo("ana/app")
+		im := e.importer()
+		e.bundle(im, "ana/app", repo, source)
+		e.wantDone(im, "ana/app")
+		e.rows()
+		want := trimmed(t, source, "log", "--format=raw", "--raw", "forms")
+		same := func() {
+			t.Helper()
+			clone := filepath.Join(t.TempDir(), "clone")
+			taltest.Git(t, ".", "clone", "-q", "--mirror", e.url("ana/app"), clone)
+			if got := trimmed(t, clone, "rev-parse", "forms"); got != head {
+				t.Fatal("forms is", got, "and not", head)
+			}
+			if got := trimmed(t, clone, "log", "--format=raw", "--raw", "forms"); got != want {
+				t.Error("log of forms:", got)
+			}
+		}
+		same()
+		// Built from the rows alone.
+		e.must(os.RemoveAll(filepath.Join(e.data, "git")))
+		e.copyDir(repo)
+		same()
+	})
+}
+
+// A source cannot take what only a private fork of the pool has.
+func TestImportPrivateFork(t *testing.T) {
+	eachServed(t, func(t *testing.T, e *served) {
+		source := generated(t)
+		base := e.repo("ana/base")
+		im := e.importer()
+		var fork, other format.RowID
+		info, err := e.s.RepoByID(bg, base)
+		e.must(err)
+		for name, to := range map[string]*format.RowID{"secret": &fork, "other": &other} {
+			e.tx(func(tx *sql.Tx) (err error) {
+				*to, err = e.s.ForkRepo(bg, tx, e.ana, base, store.RepoRow{Pool: info.Pool, Owner: "ana", Name: name, Visibility: "private",
+					DefaultBranch: "refs/heads/main", Server: e.server})
+				return err
+			})
+		}
+		e.bundle(im, "ana/base", base, source)
+		e.wantDone(im, "ana/base")
+		taltest.Git(t, source, "checkout", "-q", "-b", "hidden")
+		e.must(os.WriteFile(filepath.Join(source, "secret.txt"), []byte("secret\n"), 0o600))
+		taltest.Git(t, source, "add", "secret.txt")
+		taltest.Git(t, source, "commit", "-q", "-m", "secret")
+		secret := trimmed(t, source, "rev-parse", "HEAD")
+		e.bundle(im, "ana/secret", fork, source)
+		e.wantDone(im, "ana/secret")
+
+		// A bundle that names the commit as the value of a branch and sends nothing.
+		empty := "PACK\x00\x00\x00\x02\x00\x00\x00\x00"
+		sum := sha1.Sum([]byte(empty))
+		file := "# v2 git bundle\n" + secret + " refs/heads/steal\n\n" + empty + string(sum[:])
+		_, err = im.Bundle(bg, e.ana, "ana/other", other, strings.NewReader(file), int64(len(file)))
+		e.must(err)
+		row, report := e.finished(im, "ana/other")
+		here, err := e.s.MovedRefs(bg, other)
+		e.must(err)
+		if _, moved := here["refs/heads/steal"]; moved || row.State != "failed" {
+			t.Errorf("a commit of a private fork arrived: %s %+v", row.State, report)
 		}
 	})
 }

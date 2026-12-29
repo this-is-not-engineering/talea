@@ -111,6 +111,13 @@ func (im *Importer) Bundle(ctx context.Context, c *access.Caller, name string, r
 	if last != nil && (last.State == "waiting" || last.State == "running") {
 		return none, fmt.Errorf("%w: another import of this repository runs: tal import --stop ends it", access.ErrConflict)
 	}
+	// A run that was stopped can still read the file: it keeps the bytes that it
+	// has checked.
+	run, _ := im.runs.LoadOrStore(repo, &sync.Mutex{})
+	if !run.(*sync.Mutex).TryLock() {
+		return none, fmt.Errorf("%w: the last import of this repository is still ending: try again", access.ErrConflict)
+	}
+	defer run.(*sync.Mutex).Unlock()
 	bundle := filepath.Join(base, "import.bundle")
 	if err := os.Rename(f.Name(), bundle); err != nil {
 		return none, unavailable(err)
