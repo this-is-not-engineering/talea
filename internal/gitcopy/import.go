@@ -261,6 +261,7 @@ type importRun struct {
 	listed  []sourceRef // of the source before the fetch, without those skipped by name
 	report  importReport
 	release func()           // of the maintenance lock; nil: not held
+	loaded  bool             // staging has what the source sent; the copy gets it with the lock
 	follow  *store.FollowRow // nil: an import
 }
 
@@ -379,6 +380,11 @@ func (x *importRun) check(tx *sql.Tx, ctx context.Context) error {
 		return store.FollowCheck(ctx, tx, x.j, x.follow.CreatedAt, x.epoch)
 	}
 	return store.ImportCheck(ctx, tx, x.j, x.row.StartedAt, x.epoch)
+}
+
+// still is check in the transaction that moves the refs.
+func (x *importRun) still(ctx context.Context) func(*sql.Tx) error {
+	return func(tx *sql.Tx) error { return x.check(tx, ctx) }
 }
 
 func (x *importRun) progress(ctx context.Context, phase string, done, total int) error {
@@ -769,12 +775,7 @@ func (x *importRun) load(ctx context.Context, started time.Time) (map[format.Git
 		}
 		return no[r.id]
 	})
-	if err := x.lock(ctx); err != nil {
-		return nil, nil, err
-	}
-	if err := x.give(); err != nil {
-		return nil, nil, err
-	}
+	x.loaded = true
 	x.report.Seconds.Convert = seconds(started)
 	return ids, take, nil
 }
@@ -813,6 +814,17 @@ func (x *importRun) prepare(ctx context.Context) error {
 	if err != nil {
 		return unavailable(err)
 	}
+	// What another import or follow left is not of this source: its objects would
+	// count as sent to this repository.
+	mark, run := filepath.Join(x.staging, "tal-run"), strconv.FormatInt(x.row.StartedAt, 10)
+	if had, err := os.ReadFile(mark); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return unavailable(err)
+	} else if string(had) != run {
+		if err := os.RemoveAll(x.staging); err != nil {
+			return unavailable(err)
+		}
+		packs = nil
+	}
 	// A pack without the number of objects that were sent, left by a crash, is
 	// fetched again.
 	for _, p := range packs {
@@ -839,6 +851,9 @@ func (x *importRun) prepare(ctx context.Context) error {
 		if err := Run(ctx, Command{Args: []string{"init", "--bare", "--quiet", "--template=", "--object-format=sha1", x.staging}}); err != nil {
 			return err
 		}
+	}
+	if err := os.WriteFile(mark, []byte(run), 0o600); err != nil {
+		return unavailable(err)
 	}
 	info := filepath.Join(x.staging, "objects", "info")
 	// The path is relative: a restart renames the directory of the epoch.
@@ -1103,13 +1118,17 @@ func (x *importRun) convert(ctx context.Context, brought, tips []format.GitID) (
 	return ids, report, err
 }
 
-// lock takes the maintenance lock, if the run has not got it. It is held until
-// the copy has the refs.
+// lock takes the maintenance lock, if the run has not got it, and gives the copy
+// the packs of staging. It is held until the copy has the refs. The downloads of
+// LFS objects come before it: maintenance does not wait for them.
 func (x *importRun) lock(ctx context.Context) (err error) {
-	if x.release == nil {
-		x.release, err = x.Maintenance(ctx, x.j.Repo)
+	if x.release != nil {
+		return nil
 	}
-	return err
+	if x.release, err = x.Maintenance(ctx, x.j.Repo); err != nil || !x.loaded {
+		return err
+	}
+	return x.give()
 }
 
 // give is step 7: the packs of staging go into the git copy.
@@ -1223,7 +1242,7 @@ func (x *importRun) move(ctx context.Context, refs []sourceRef, ids map[format.G
 			return err
 		}
 		out, err := x.Store.MoveRefs(ctx, store.MoveCall{Repo: x.j.Repo, Caller: caller, Epoch: x.epoch, Via: "import",
-			Moves: part, JustStored: just, DefaultBranch: branch})
+			Moves: part, JustStored: just, DefaultBranch: branch, Still: x.still(ctx)})
 		if err != nil {
 			return err
 		}
