@@ -774,7 +774,11 @@ func TestCombineRefused(t *testing.T) {
 			}
 		}
 		field(func(c *Combine) { c.Repo = "ana/none" }, access.ErrNotFound, "repo")
-		field(func(c *Combine) { c.How = "squash" }, format.ErrInvalid, "how")
+		field(func(c *Combine) { c.How = "exact" }, format.ErrInvalid, "how")
+		field(func(c *Combine) { c.How = "squash" }, format.ErrInvalid, "message")
+		field(func(c *Combine) { c.How, c.Message = "pick", "new" }, format.ErrInvalid, "message")
+		field(func(c *Combine) { c.How, c.Since = "merge", below.String() }, format.ErrInvalid, "since")
+		field(func(c *Combine) { c.SourceRepo = "ana/none" }, access.ErrNotFound, "source_repo")
 		field(func(c *Combine) { c.Message = "new" }, format.ErrInvalid, "message")
 		field(func(c *Combine) { c.Source = "" }, format.ErrInvalid, "source")
 		field(func(c *Combine) { c.Source = c.Source[:12] }, format.ErrInvalid, "source")

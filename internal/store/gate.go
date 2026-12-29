@@ -74,6 +74,10 @@ func (s *Store) sameAsSources(ctx context.Context, pool format.RowID, m *MoveCal
 // source has the same mode and content there.
 func (s *Store) sameAsSource(ctx context.Context, pool format.RowID, mv *Move) (bool, error) {
 	for _, pair := range mv.Land.Pairs {
+		// A squash or a merge is made from the source of the call.
+		if how := mv.Land.How; how == "squash" || how == "merge" {
+			pair.From = mv.Land.Source
+		}
 		if pair.From == pair.To {
 			continue
 		}
