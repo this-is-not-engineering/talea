@@ -120,13 +120,19 @@ type Review struct {
 	Branch string
 }
 
-// maxNamed bounds what one ref of a push names, because the lock of the pool is
-// held. A variable only for the tests.
+// maxNamed bounds what one push names over all of its refs, because the lock of
+// the pool is held. A variable only for the tests.
+// shortcut: the rest of a longer push gets no name; name it after the push when
+// somebody needs that.
 var maxNamed = 1000
 
 // nameReview names the first-parent chain of r.Head above what the branch
-// contains, the oldest first, whether the repository had it before or not.
-func nameReview(ctx context.Context, tx *sql.Tx, repo, pool format.RowID, r Review, taken map[[16]byte]bool) error {
+// contains or has landed, the oldest first, whether the repository had it
+// before or not. left is what the push may still name.
+func nameReview(ctx context.Context, tx *sql.Tx, repo, pool format.RowID, r Review, taken map[[16]byte]bool, left *int) error {
+	if *left == 0 {
+		return nil
+	}
 	var reach map[int64]int64
 	var tip position
 	err := tx.QueryRowContext(ctx, `SELECT c.chain_id, c.depth FROM refs r CROSS JOIN changesets c
@@ -146,7 +152,7 @@ func nameReview(ctx context.Context, tx *sql.Tx, repo, pool format.RowID, r Revi
 		tail []byte
 	}
 	var chain []one
-	for id := r.Head; len(chain) < maxNamed; {
+	for id := r.Head; *left > 0; {
 		c := one{id: id}
 		var at position
 		var parent []byte
@@ -158,6 +164,19 @@ func nameReview(ctx context.Context, tx *sql.Tx, repo, pool format.RowID, r Revi
 		if at.depth <= reach[at.chain] {
 			break
 		}
+		// What landed rebased is on the branch under another id.
+		var landed position
+		switch err := tx.QueryRowContext(ctx, `SELECT c.chain_id, c.depth FROM landed l CROSS JOIN changesets c
+			WHERE l.repo_id=$1 AND l.ref=$2 AND l.source_id=$3 AND c.pool_id=$4 AND c.changeset_id=l.landed_id`,
+			repo[:], r.Branch, id[:], pool[:]).Scan(&landed.chain, &landed.depth); {
+		case errors.Is(err, sql.ErrNoRows):
+		case err != nil:
+			return err
+		}
+		if landed.depth > 0 && landed.depth <= reach[landed.chain] {
+			break
+		}
+		*left--
 		chain = append(chain, c)
 		if parent == nil {
 			break
@@ -193,39 +212,19 @@ func (x *mover) closeChange(ref string, version, landed format.ID) error {
 }
 
 // closeGained closes the changes whose version a move has put on the branch
-// ref: what no ref reached before, and the first-parent chain down to the old
-// value, which another branch may have reached already.
-func (x *mover) closeGained(ref string, cur, next *refTarget, raised []span) error {
+// ref, also one that another branch reached already.
+func (x *mover) closeGained(ref string, cur, next *refTarget) error {
 	ctx, tx, repo := x.ctx, x.tx, x.m.Repo
 	a, b := x.targets(ref)
 	// Most moves have no open change, and then the history is not read.
-	// shortcut: this reads every change of the repository; an index of the open
-	// ones by target when that is too slow.
 	var open int
 	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM (SELECT 1 FROM changes
 		WHERE repo_id=$1 AND landed_id IS NULL AND target IN ($2,$3) LIMIT 1) c`, repo[:], a, b).Scan(&open); err != nil || open == 0 {
 		return err
 	}
-	gained := slices.Clip(raised)
-	if cur != nil {
-		old, err := positionOf(ctx, tx, x.pool, cur.changeset)
-		if err != nil {
-			return err
-		}
-		tip, err := positionOf(ctx, tx, x.pool, next.changeset)
-		if err != nil {
-			return err
-		}
-		if err := down(ctx, tx, x.pool, tip, func(p position) (bool, error) {
-			low := int64(0)
-			if p.chain == old.chain {
-				low = old.depth
-			}
-			gained = append(gained, span{p.chain, low, p.depth})
-			return p.chain != old.chain, nil
-		}); err != nil {
-			return err
-		}
+	gained, err := x.gained(cur, next)
+	if err != nil {
+		return err
 	}
 	for _, r := range gained {
 		if _, err := tx.ExecContext(ctx, `UPDATE changes SET landed_id=(SELECT v.changeset_id FROM change_versions v
@@ -240,6 +239,137 @@ func (x *mover) closeGained(ref string, cur, next *refTarget, raised []span) err
 		}
 	}
 	return nil
+}
+
+// gained is what next reaches and cur did not, over every parent. What a
+// resolved merge among it brought in is left out, because that has not landed
+// (merging.md, "Security"), unless it is on the first-parent chain of next.
+func (x *mover) gained(cur, next *refTarget) ([]span, error) {
+	ctx, tx, pool := x.ctx, x.tx, x.pool
+	tip, err := positionOf(ctx, tx, pool, next.changeset)
+	if err != nil {
+		return nil, err
+	}
+	have := map[int64]int64{}
+	if cur != nil {
+		old, err := positionOf(ctx, tx, pool, cur.changeset)
+		if err != nil {
+			return nil, err
+		}
+		if line, err := x.straight(old, tip); line != nil || err != nil {
+			return line, err
+		}
+		// shortcut: a move that brings a merge reads the whole history of the
+		// old value under the lock of the pool; stop both walks by generation
+		// when that is too slow.
+		if have, err = reachOf(ctx, tx, pool, []position{old}); err != nil {
+			return nil, err
+		}
+	}
+	gained, err := extend(ctx, tx, pool, have, []position{tip})
+	if err != nil {
+		return nil, err
+	}
+	var merges [][2]format.ID // from, onto
+	for _, r := range gained {
+		if err := each(ctx, tx, func(rows *sql.Rows) error {
+			var from, onto []byte
+			err := rows.Scan(&from, &onto)
+			if err == nil {
+				merges = append(merges, [2]format.ID{format.ID(from), format.ID(onto)})
+			}
+			return err
+		}, `SELECT w.from_id, w.onto_id FROM changesets s CROSS JOIN rewrites w
+			WHERE s.pool_id=$1 AND s.chain_id=$2 AND s.depth>$3 AND s.depth<=$4
+			  AND w.pool_id=s.pool_id AND w.changeset_id=s.changeset_id AND w.how='merge' AND w.resolved_files>0`,
+			pool[:], r.chain, r.low, r.high); err != nil {
+			return nil, err
+		}
+	}
+	if len(merges) == 0 {
+		return gained, nil
+	}
+	line := map[int64]int64{} // how far the first-parent chain goes on each chain
+	if err := down(ctx, tx, pool, tip, func(p position) (bool, error) {
+		line[p.chain] = p.depth
+		return true, nil
+	}); err != nil {
+		return nil, err
+	}
+	for _, m := range merges {
+		from, err := positionOf(ctx, tx, pool, m[0])
+		if err != nil {
+			return nil, err
+		}
+		onto, err := positionOf(ctx, tx, pool, m[1])
+		if err != nil {
+			return nil, err
+		}
+		had, err := reachOf(ctx, tx, pool, []position{onto})
+		if err != nil {
+			return nil, err
+		}
+		brought, err := extend(ctx, tx, pool, had, []position{from})
+		if err != nil {
+			return nil, err
+		}
+		for _, lost := range brought {
+			lost.low = max(lost.low, line[lost.chain])
+			gained = without(gained, lost)
+		}
+	}
+	return gained, nil
+}
+
+// straight is the first-parent chain of tip above old, if old is on it and no
+// changeset above old is a merge: a land by rebase or squash. Then this is all
+// that tip gained, and the old history is not read. Else nil.
+func (x *mover) straight(old, tip position) (line []span, err error) {
+	found := false
+	if err := down(x.ctx, x.tx, x.pool, tip, func(p position) (bool, error) {
+		if p.depth < old.depth {
+			return false, nil
+		}
+		low := int64(0)
+		if p.chain == old.chain {
+			low, found = old.depth, true
+		}
+		line = append(line, span{p.chain, low, p.depth})
+		return !found, nil
+	}); err != nil || !found {
+		return nil, err
+	}
+	for _, r := range line {
+		var merges int
+		if err := x.tx.QueryRowContext(x.ctx, `SELECT count(*) FROM (SELECT 1 FROM changesets c CROSS JOIN changeset_parents e
+			WHERE c.pool_id=$1 AND c.chain_id=$2 AND c.depth>$3 AND c.depth<=$4
+			  AND e.pool_id=c.pool_id AND e.changeset_id=c.changeset_id AND e.position=1 LIMIT 1) m`,
+			x.pool[:], r.chain, r.low, r.high).Scan(&merges); err != nil || merges > 0 {
+			return nil, err
+		}
+	}
+	return line, nil
+}
+
+// without takes the range cut out of the ranges.
+func without(spans []span, cut span) []span {
+	if cut.low >= cut.high {
+		return spans
+	}
+	var out []span
+	for _, s := range spans {
+		if s.chain != cut.chain || cut.high <= s.low || cut.low >= s.high {
+			out = append(out, s)
+			continue
+		}
+		if s.low < cut.low {
+			out = append(out, span{s.chain, s.low, cut.low})
+		}
+		if cut.high < s.high {
+			out = append(out, span{s.chain, cut.high, s.high})
+		}
+	}
+	return out
 }
 
 // expireChanges deletes the changes whose versions have all gone with their

@@ -154,6 +154,16 @@ func (s *Store) purgeLast(ctx context.Context, tx *sql.Tx, repo, pool format.Row
 		`DELETE FROM lfs_objects WHERE repo_id=$1`,
 		`DELETE FROM change_versions WHERE repo_id=$1`,
 		`DELETE FROM changes WHERE repo_id=$1`,
+		// A resolved merge that another repository got from here stays known,
+		// or land there would answer "already" for a source without its work.
+		`INSERT INTO rewrites (repo_id, changeset_id, from_id, pool_id, how, onto_id, principal_id, merged_files, resolved_files, created_at)
+			SELECT k.repo_id, w.changeset_id, w.from_id, w.pool_id, w.how, w.onto_id, w.principal_id, w.merged_files, w.resolved_files, w.created_at
+			FROM rewrites w JOIN changesets c ON c.pool_id=w.pool_id AND c.changeset_id=w.changeset_id
+			JOIN repos k ON k.pool_id=w.pool_id AND k.repo_id<>w.repo_id
+			WHERE w.repo_id=$1 AND w.how='merge' AND w.resolved_files>0
+			  AND (EXISTS (SELECT 1 FROM reached h WHERE h.repo_id=k.repo_id AND h.chain_id=c.chain_id AND h.depth>=c.depth)
+			    OR EXISTS (SELECT 1 FROM drafts d WHERE d.repo_id=k.repo_id AND d.changeset_id=w.changeset_id))
+			ON CONFLICT (pool_id, changeset_id, repo_id, from_id) DO NOTHING`,
 		`DELETE FROM rewrites WHERE repo_id=$1`,
 		`DELETE FROM follows WHERE repo_id=$1`,
 		`DELETE FROM imports WHERE repo_id=$1`,

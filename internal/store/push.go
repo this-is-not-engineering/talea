@@ -73,9 +73,9 @@ func (s *Store) Pushed(ctx context.Context, repo format.RowID, c *access.Caller,
 				if err := s.fixJoins(ctx, tx); err != nil {
 					return err
 				}
-				taken := map[[16]byte]bool{}
+				taken, left := map[[16]byte]bool{}, maxNamed
 				for _, r := range reviews {
-					if err := nameReview(ctx, tx, repo, pool, r, taken); err != nil {
+					if err := nameReview(ctx, tx, repo, pool, r, taken, &left); err != nil {
 						return err
 					}
 				}

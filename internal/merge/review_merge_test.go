@@ -70,8 +70,21 @@ func TestResolvedMergeNotLanded(t *testing.T) {
 		// The branch moves, so the draft is merged once more.
 		e.land(landIn(e.put(tip, files{"f": lines(3, map[int]string{2: "branch"}), "o": "o\n"})))
 		call := landIn(out.Head)
-		call.How = "merge"
+		call.How, call.RequestKey = "merge", "k"
 		e.land(call)
+		// What the resolution may have left out has not landed: the names of
+		// these changes stay open.
+		for _, source := range []format.ID{theirs, lower} {
+			if got := e.changeOf(source); got.LandedID != nil {
+				t.Errorf("closed by the resolved merge: %+v", got)
+			}
+		}
+		// The key of the merge does not answer for its source.
+		keyed := landIn(theirs)
+		keyed.RequestKey = "k"
+		if r := e.refusedLand(e.ana, keyed, format.ErrInvalid); r.Details["reason"] != "request_key" {
+			t.Errorf("details %v", r.Details)
+		}
 		for _, source := range []format.ID{theirs, lower} {
 			r := e.refusedLand(e.ana, landIn(source), format.ErrInvalid)
 			if r.Details["reason"] != "resolved_in_merge" {
@@ -83,6 +96,121 @@ func TestResolvedMergeNotLanded(t *testing.T) {
 			if again := e.land(landIn(source)); !again.Already {
 				t.Errorf("%+v", again)
 			}
+		}
+		fix := in(e.tip("main"), text("h", "h\n"))
+		fix.Replaces = theirs.String()
+		e.create(fix)
+	})
+}
+
+// What was pushed to the branch itself has landed, also if a resolved merge of
+// it arrives later.
+func TestResolvedMergeOfBranch(t *testing.T) {
+	each(t, func(t *testing.T, e *env) {
+		e.copies()
+		base := e.put(root, files{"f": lines(3, nil)})
+		e.land(landIn(base))
+		x := e.put(base, files{"f": lines(3, map[int]string{2: "x"})})
+		_, err := e.m.SetRef(ctx, e.ana, RefSet{Repo: "ana/shop", Ref: "main", Expect: ptr(base.String()), To: ptr(x.String())})
+		e.must(err)
+		feature := e.put(base, files{"f": lines(3, map[int]string{2: "feature"})})
+		out, err := e.run(e.ana, Combine{Repo: "ana/shop", How: "merge", Source: x.String(), Onto: feature.String(),
+			Resolve: []Resolve{{Path: "f", Take: "branch"}}})
+		e.must(err)
+		call := landIn(out.Head)
+		call.How = "merge"
+		e.land(call)
+		if again := e.land(landIn(x)); !again.Already {
+			t.Errorf("%+v", again)
+		}
+	})
+}
+
+// A branch that gains a stack by a merge closes all of it, also what another
+// branch reached before.
+func TestMergeClosesStack(t *testing.T) {
+	each(t, func(t *testing.T, e *env) {
+		e.copies()
+		base := e.put(root, files{"f": "f\n"})
+		e.land(landIn(base))
+		a := e.put(base, files{"f": "f\n", "a": "a\n"})
+		b := e.put(a, files{"f": "f\n", "a": "a\n", "b": "b\n"})
+		_, err := e.m.SetRef(ctx, e.ana, RefSet{Repo: "ana/shop", Ref: "develop", To: ptr(b.String())})
+		e.must(err)
+		e.land(landIn(e.put(base, files{"f": "f\n", "m": "m\n"})))
+		call := landIn(b)
+		call.How = "merge"
+		e.land(call)
+		for _, id := range []format.ID{a, b} {
+			if got := e.changeOf(id); got.LandedID == nil {
+				t.Errorf("open: %+v", got)
+			}
+		}
+	})
+}
+
+// A push on top of what has landed rebased does not name it again.
+func TestReviewStopsAtLanded(t *testing.T) {
+	each(t, func(t *testing.T, e *env) {
+		e.copies()
+		base := e.put(root, files{"f": "f\n"})
+		e.land(landIn(base))
+		a := e.put(base, files{"f": "f\n", "a": "a\n"})
+		// As git would have brought it to a topic branch: without a name.
+		e.tx(func(tx *sql.Tx) error {
+			for _, stmt := range []string{`DELETE FROM change_versions`, `DELETE FROM changes`} {
+				if _, err := tx.ExecContext(ctx, stmt); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		e.land(landIn(e.put(base, files{"f": "f\n", "m": "m\n"})))
+		e.land(landIn(a))
+		b := e.put(a, files{"f": "f\n", "a": "a\n", "b": "b\n"})
+		e.must(e.s.Pushed(ctx, e.repo.ID, e.ana, nil, nil, []store.Review{{Head: b, Branch: "refs/heads/main"}}))
+		list, err := e.s.ChangeList(ctx, e.ana, store.ChangeListInput{Repo: "ana/shop"})
+		e.must(err)
+		if len(list.Changes) != 1 {
+			t.Fatalf("%+v", list.Changes)
+		}
+	})
+}
+
+// The record of a resolved merge outlives the fork that made it.
+func TestResolvedMergeOfPurgedFork(t *testing.T) {
+	each(t, func(t *testing.T, e *env) {
+		e.copies()
+		base := e.put(root, files{"f": lines(3, nil)})
+		e.land(landIn(base))
+		tip := e.land(landIn(e.put(base, files{"f": lines(3, map[int]string{2: "branch"})}))).New
+		_, err := e.s.RepoFork(ctx, e.ana, format.RowID{}, store.RepoForkInput{Repo: "ana/shop", To: "ana/fork"})
+		e.must(err)
+		call := in(base, text("f", lines(3, map[int]string{2: "theirs"})).base(lines(3, nil)))
+		call.Repo = "ana/fork"
+		theirs := e.create(call).ChangesetID
+		out, err := e.run(e.ana, Combine{Repo: "ana/fork", How: "merge", Source: theirs.String(), Onto: tip.String(),
+			Resolve: []Resolve{{Path: "f", Take: "branch"}}})
+		e.must(err)
+		land := landIn(out.Head)
+		land.SourceRepo = "ana/fork"
+		e.land(land)
+
+		_, err = e.s.RepoDelete(ctx, e.ana, store.RepoGetInput{Repo: "ana/fork"})
+		e.must(err)
+		e.tx(func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, `UPDATE jobs SET run_after=0 WHERE kind='purge_repo'`)
+			return err
+		})
+		j, err := e.s.TakeJob(ctx, "purge_repo")
+		e.must(err)
+		gone, _, err := e.s.PurgeRepo(ctx, j)
+		if e.must(err); !gone {
+			t.Fatal("not purged")
+		}
+		r := e.refusedLand(e.ana, landIn(theirs), format.ErrInvalid)
+		if r.Details["reason"] != "resolved_in_merge" {
+			t.Errorf("details %v", r.Details)
 		}
 	})
 }

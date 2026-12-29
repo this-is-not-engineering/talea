@@ -698,6 +698,14 @@ func (l *lander) keyed(ctx context.Context, e *store.Earlier) error {
 		if !has {
 			return other
 		}
+		// A resolved merge contains source, but its move was not the land of it.
+		merged, err := l.m.store.ResolvedMerge(ctx, l.repo.Pool, *e.New, l.source.ID())
+		if err != nil {
+			return err
+		}
+		if merged != (format.ID{}) {
+			return other
+		}
 	}
 	return l.answer(ctx, e.Old, *e.New, e.MoveNo, e.EventNo)
 }

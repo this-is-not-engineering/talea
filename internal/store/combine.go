@@ -91,10 +91,22 @@ func (s *Store) LandedAs(ctx context.Context, repo format.RowID, ref string, sou
 
 // ResolvedMerge gives a merge with a resolution that tip contains and that
 // brought source in; zero: there is none. tip then contains source, but not
-// necessarily its work (merging.md, "Security").
+// necessarily its work (merging.md, "Security"). A source on the first-parent
+// chain of tip was put there as it is.
 func (s *Store) ResolvedMerge(ctx context.Context, pool format.RowID, tip, source format.ID) (found format.ID, err error) {
 	err = s.view(ctx, func(tx *sql.Tx) error {
 		if err := s.fixJoins(ctx, tx); err != nil {
+			return err
+		}
+		at, err := positionOf(ctx, tx, pool, source)
+		if err != nil {
+			return err
+		}
+		top, err := positionOf(ctx, tx, pool, tip)
+		if err != nil {
+			return err
+		}
+		if on, err := onFirstParents(ctx, tx, pool, at, top); on || err != nil {
 			return err
 		}
 		type merge struct{ id, from, onto format.ID }

@@ -788,7 +788,7 @@ func (x *mover) apply(mv *Move, cur, next *refTarget, out *Moved) error {
 
 	// Step 8. What is on a branch now is no draft; what left one is, for 14 days.
 	if next != nil && strings.HasPrefix(mv.Ref, "refs/heads/") {
-		if err := x.closeGained(mv.Ref, cur, next, raised); err != nil {
+		if err := x.closeGained(mv.Ref, cur, next); err != nil {
 			return err
 		}
 	}

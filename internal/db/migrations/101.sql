@@ -583,6 +583,8 @@ CREATE TABLE changes (                   -- one piece of work, whatever its chan
 ) /*sqlite STRICT */;
 CREATE UNIQUE INDEX changes_by_label ON changes (repo_id, label, target)
   WHERE landed_id IS NULL AND label <> '';
+CREATE INDEX changes_open ON changes (repo_id, target, change_id)
+  WHERE landed_id IS NULL;
 
 -- [merging.md, step 5] the changesets that a change had
 CREATE TABLE change_versions (
