@@ -555,7 +555,10 @@ func (c *Copies) sshReceive(ctx context.Context, s *sshRun) int {
 	if err != nil {
 		return refuse(busyRefusal(err))
 	}
-	gitCtx, cancel := context.WithCancel(ctx)
+	// A removal that begins now ends the push.
+	serving, finished := c.Store.Serving(ctx, repo.Access.ID)
+	defer finished()
+	gitCtx, cancel := context.WithCancel(serving)
 	defer cancel()
 	run.ctx = gitCtx
 	c.startRun(run)

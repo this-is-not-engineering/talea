@@ -1,7 +1,10 @@
 package gitcopy
 
 import (
+	"encoding/base64"
 	"fmt"
+	"io"
+	"net"
 	"strconv"
 	"strings"
 	"testing"
@@ -133,5 +136,49 @@ func TestPushOfManyRefsAfterRemoval(t *testing.T) {
 		if many > 10*one+500*time.Millisecond {
 			t.Errorf("100 refs took %v, one takes %v", many, one)
 		}
+	})
+}
+
+// A removal ends a push that is being received from a repository that it closes
+// (removal.md, "Step 3: the block").
+func TestRemovalCutsRunningPush(t *testing.T) {
+	eachServed(t, func(t *testing.T, e *served) {
+		e.repo("ana/r")
+		_, print := e.sshKey()
+		e.must(e.c.Hooks())
+		// The commands and the head of the pack, then nothing.
+		begin := pkt(strings.Repeat("0", 40)+" "+strings.Repeat("1", 40)+" refs/heads/x\x00report-status\n") + "0000PACK\x00\x00\x00\x02\x00\x00\x00\x01"
+
+		// By hand: a client of net/http waits for its own body before it reports.
+		conn, err := net.Dial("tcp", e.web.Listener.Addr().String())
+		e.must(err)
+		defer conn.Close()
+		fmt.Fprintf(conn, "POST /ana/r.git/git-receive-pack HTTP/1.1\r\nHost: example.invalid\r\nAuthorization: Basic %s\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n",
+			base64.StdEncoding.EncodeToString([]byte("git:"+e.token)), len(begin), begin)
+		answered := make(chan struct{})
+		go func() {
+			defer close(answered)
+			io.Copy(io.Discard, conn) // until the server closes
+		}()
+		ssh := e.sshRun("git-receive-pack", print, 0)
+		ssh.until(t, "0000")
+		go io.WriteString(ssh.in, begin)
+
+		time.Sleep(time.Second) // until both git processes wait for the pack
+		select {
+		case <-answered:
+			t.Fatal("the push over HTTP ended before the block")
+		default:
+		}
+		_, err = e.s.RemovalCreate(bg, e.ana, store.RemovalCreateInput{Repo: "ana/r", WholeRepo: true,
+			Literals: []store.RemovalLiteral{{Find: "not-a-real-secret-text"}}})
+		e.must(err)
+		e.must(e.s.StopRemoving(bg))
+		select {
+		case <-answered:
+		case <-time.After(10 * time.Second):
+			t.Error("the push over HTTP goes on")
+		}
+		ssh.end(t)
 	})
 }
