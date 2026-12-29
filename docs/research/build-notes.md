@@ -11,8 +11,8 @@ Found while the code was written, from 2026-12-29 on. Each line is a place where
 | `access.md`, "Erase a person" | An erased account that is enabled again gets its old tokens back. | Open |
 | `access.md`, "Operations" | `principal_admin` can add an address to an account with `server_admin`. | Open |
 | `format.md`, "Rewriting" | The name `erased-<token>` can make a path longer than 2,048 bytes. | Open, step 5 |
-| `format.md`, "When `GitTree` is set" | A new changeset cannot carry a tree that differs from its parent only in form, so such an imported commit gets a wrong git id. | Open, needed in step 3 |
-| `format.md` with `storage.md` | An import may keep a committer time that is negative or unreadable. No rule says what `committed_at` is then. | Refused. Needed in step 3 |
+| `format.md`, "When `GitTree` is set" | A new changeset cannot carry a tree that differs from its parent only in form, so such an imported commit gets a wrong git id. | The received tree is stored and `git_tree_fix` written; git ids stay equal |
+| `format.md` with `storage.md` | An import may keep a committer time that is negative or unreadable. No rule says what `committed_at` is then. | Unreadable is 0, negative is kept, too large is cut to the limit |
 | `format.md`, "Creating a changeset", step 6 | After an erasure, a row is found only by its git id. New trees and contents may then have no owner. | Open, step 5 |
 | `format-vectors.json`, `erased` | It renames one path, while `removal.md` names a component. The bytes of the new content are missing, so four tree ids cannot be checked. | Open, before the freeze |
 | `large-files.md` with `quality.md` | The rules for pointers refuse three forms that git-lfs accepts. The fuzz target wants the same verdict. | The rules of `large-files.md` |
@@ -38,6 +38,9 @@ Found while the code was written, from 2026-12-29 on. Each line is a place where
 | `git-side.md`, "What a person sees" | No text for the limit of unknown ids and for a malformed request. | Own texts |
 | `import.md`, "Operations" | "Same address" has no meaning for a bundle. | A second bundle gets `conflict` |
 | `import.md`, "On the command line" | `--branches --tags` brings no default branch. | `tal` adds `HEAD` |
+| `import.md`, stop | A stop just before the refs move can still let them move: `MoveRefs` does not ask for the state of the import in its own transaction. | Open |
+| `import.md`, staging | A new import uses the staging of a stopped one again, so objects of another source count as sent to this repository. | Open |
+| `import.md`, "Large repositories" | `cat-file` and `ls-remote` of the converter have no memory limit. | Open |
 
 ## Settled in the code
 
