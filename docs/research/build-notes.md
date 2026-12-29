@@ -41,6 +41,11 @@ Found while the code was written, from 2026-12-29 on. Each line is a place where
 | `import.md`, stop | A stop just before the refs move can still let them move: `MoveRefs` does not ask for the state of the import in its own transaction. | Open |
 | `import.md`, staging | A new import uses the staging of a stopped one again, so objects of another source count as sent to this repository. | Open |
 | `import.md`, "Large repositories" | `cat-file` and `ls-remote` of the converter have no memory limit. | Open |
+| `merging.md`, "Security", and `land` step 9 | `land` can answer `already: true` for a changeset whose work is missing: chain A, B; `changeset_combine` of B drops the work of A (`take: branch`, or `since` A); that result lands; then `land` of B. | Open, medium |
+| `access.md`, path rules | A protected tag counts as reached, so a new protected branch from its history skips the path check. | Open |
+| `events.md` | A change of a grant writes no event. | Open |
+| `access.md`, "SSH keys" | No proof that the person has the private key. Whoever registers the public key of somebody else first gets that person's SSH sessions in the own account. | Open |
+| `access.md`, "SSH keys" | A revoked or expired key cannot be registered again for 400 days. A git-lfs token can live one hour longer than its key. | Open |
 
 ## Settled in the code
 
