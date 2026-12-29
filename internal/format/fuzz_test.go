@@ -66,9 +66,15 @@ func FuzzSplitCommit(f *testing.F) {
 }
 
 func FuzzPath(f *testing.F) {
+	full := os.Getenv("TAL_TEST_FULL") != ""
 	f.Fuzz(func(t *testing.T, path []byte, mode byte) {
 		m := Mode(mode % 5)
 		tool, push := CheckToolPath(path, m) == nil, CheckPath(path, m) == nil
+		if full && m != ModeDeleted && len(path) > 0 && len(path) <= MaxPath && bytes.IndexByte(path, 0) < 0 && bytes.IndexByte(path, '/') < 0 {
+			if refused := gitRefusesName(t, path, m); refused == push {
+				t.Errorf("%q mode %d: we say %v, git says %v", path, m, push, !refused)
+			}
+		}
 		if tool && !push {
 			t.Errorf("%q: the tool API accepts what a push refuses", path)
 		}
@@ -86,9 +92,28 @@ func FuzzPath(f *testing.F) {
 	})
 }
 
+// gitRefusesName asks git fsck about a tree with this one entry.
+func gitRefusesName(t *testing.T, name []byte, m Mode) bool {
+	r := newRepo(t)
+	blob := r.write("blob", []byte("# nothing\n"))
+	target := blob
+	switch m {
+	case ModeSubmodule:
+		target = GitID{1}
+	case ModeDir:
+		target = r.write("tree", append([]byte("100644 f\x00"), blob[:]...))
+	}
+	r.write("tree", append(append([]byte(gitModes[m]+" "), name...), append([]byte{0}, target[:]...)...))
+	out, _ := r.command("", "fsck", "--strict", "--no-dangling", "--no-progress").CombinedOutput()
+	return fsckFault.Match(out)
+}
+
 func FuzzRefName(f *testing.F) {
-	full := os.Getenv("TAL_TEST_FULL") != ""
-	var r repo
+	var r *repo
+	if os.Getenv("TAL_TEST_FULL") != "" {
+		x := newRepo(f)
+		r = &x
+	}
 	f.Fuzz(func(t *testing.T, name string) {
 		if CheckRefName(name) != nil {
 			return
@@ -97,11 +122,7 @@ func FuzzRefName(f *testing.F) {
 			len(name) > 512 || !utf8.ValidString(name) || strings.ContainsAny(name, " ~^:?*[\\\n\x00") || strings.Contains(name, "..") {
 			t.Errorf("accepted %q", name)
 		}
-		if full {
-			if r.t == nil {
-				r = newRepo(t)
-			}
-			r.t = t
+		if r != nil {
 			if err := r.command("", "check-ref-format", name).Run(); err != nil {
 				t.Errorf("git refuses %q: %v", name, err)
 			}

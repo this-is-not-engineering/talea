@@ -63,20 +63,21 @@ func DecodeNode(b []byte) (*Node, error) {
 	}
 	for range count {
 		e := Entry{Mode: Mode(r.u8())}
-		if e.Mode < ModeFile || e.Mode > ModeDirReceived {
+		if !r.short && (e.Mode < ModeFile || e.Mode > ModeDirReceived) {
 			return nil, unknown("mode", byte(e.Mode))
 		}
 		e.Name, e.Git = r.bytes(), r.gitID()
 		if e.Mode != ModeSubmodule {
 			e.ID = r.id()
-		} else if e.Git == (GitID{}) {
-			return nil, invalid("a submodule with the null id")
 		}
 		if e.Mode < ModeSubmodule {
 			e.Size = r.u64()
 		}
 		if r.short {
 			break
+		}
+		if e.Mode == ModeSubmodule && e.Git == (GitID{}) {
+			return nil, invalid("a submodule with the null id")
 		}
 		if err := checkComponent(e.Name, e.Mode); err != nil {
 			return nil, err
@@ -420,15 +421,14 @@ func (r *Rewriter) Tree(root *Node) (newRoot *Node, written []*Node, err error) 
 	if r.done == nil {
 		r.done = map[nodeAt]*Node{}
 	}
-	newRoot, err = r.node(root, "", &written)
+	if out := r.done[nodeAt{id: root.ID()}]; out != nil {
+		return out, nil, nil
+	}
+	newRoot, err = r.node(root.ID(), root, "", &written)
 	return newRoot, written, err
 }
 
-func (r *Rewriter) node(n *Node, prefix string, written *[]*Node) (*Node, error) {
-	key := nodeAt{n.ID(), prefix}
-	if out := r.done[key]; out != nil {
-		return out, nil
-	}
+func (r *Rewriter) node(nid ID, n *Node, prefix string, written *[]*Node) (*Node, error) {
 	entries := slices.Clone(n.Entries)
 	changed := false
 	for i := range entries {
@@ -439,12 +439,15 @@ func (r *Rewriter) node(n *Node, prefix string, written *[]*Node) (*Node, error)
 		}
 		switch {
 		case e.Mode >= ModeDir:
-			child, err := r.Load(e.ID)
-			if err != nil {
-				return nil, err
-			}
-			if child, err = r.node(child, path+"/", written); err != nil {
-				return nil, err
+			child := r.done[nodeAt{e.ID, path + "/"}]
+			if child == nil {
+				old, err := r.Load(e.ID)
+				if err != nil {
+					return nil, err
+				}
+				if child, err = r.node(e.ID, old, path+"/", written); err != nil {
+					return nil, err
+				}
 			}
 			if id := child.ID(); id != e.ID {
 				e.Mode, e.ID, e.Git, changed = child.Mode(), id, child.GitID(), true
@@ -470,6 +473,6 @@ func (r *Rewriter) node(n *Node, prefix string, written *[]*Node) (*Node, error)
 		out = &Node{Entries: entries}
 		*written = append(*written, out)
 	}
-	r.done[key] = out
+	r.done[nodeAt{nid, prefix}] = out
 	return out, nil
 }

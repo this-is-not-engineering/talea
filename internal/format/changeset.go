@@ -448,6 +448,9 @@ func (c *Changeset) Erase(key []byte, kept *Proof, next *Changeset) (*Proof, err
 			return nil, err
 		}
 	}
+	if err := CheckTail(next.Tail); err != nil {
+		return nil, err
+	}
 	before, err := EncodeChanges(c.Changes)
 	if err != nil {
 		return nil, err
@@ -574,6 +577,9 @@ func (t *Tag) Erase(key []byte, kept *Proof, next *Tag) (*Proof, error) {
 		if kept, err = t.Seal(key); err != nil {
 			return nil, err
 		}
+	}
+	if err := CheckTagTail(next.Tail); err != nil {
+		return nil, err
 	}
 	p := *kept
 	if !bytes.Equal(t.Tail, next.Tail) {
