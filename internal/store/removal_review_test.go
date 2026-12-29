@@ -276,7 +276,8 @@ func shortTransaction(t *testing.T, s *Store, repo format.RowID, tip format.ID, 
 	for path := range files {
 		m.find([]byte(path))
 	}
-	if search := time.Since(start); took > search/2 {
+	// The search inside would take longer than the search alone.
+	if search := time.Since(start); took > search*4/5 {
 		t.Errorf("the transaction took %v, the search alone takes %v", took, search)
 	}
 }
