@@ -158,6 +158,7 @@ The id depends on parent, paths, contents, modes, message, account and time. So:
 - **A draft on a draft** makes a stack. The parent may belong to another account in the same repository. The server extends the drafts below it.
 - **A draft of another fork** is `not_found`, with the same text as an id that does not exist.
 - **More than one parent** is not possible here. A merge comes from `changeset_combine`.
+- **Across a fork.** There is no `source_repo` here: `parent_id`, `replaces` and `from.rev` are read in this repository, so a fork builds on its own ids. A change crosses a fork with `changeset_combine` or `land` ([merging.md](merging.md)).
 - **`replaces`** makes the new changeset the next version of the same change. If that change has landed, the answer is `conflict`, reason `landed`, with `landed_id`: start from the branch. If two callers replace one draft at the same time, both succeed and get two version numbers.
 
 A repository in mode `following` accepts drafts. One in mode `archived` answers `denied`. While a removal runs, creates go on, and a commit may get a new git id afterwards. Only in its short phase `hold` a create on a parent that waits for its new git id answers `unavailable` ([removal.md](removal.md)).

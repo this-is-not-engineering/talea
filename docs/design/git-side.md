@@ -173,7 +173,7 @@ The index `trees_by_git_id` makes this possible: 1.7 MB for 29,998 directories. 
    3. Ask git for type and size of the objects that were brought. Refuse more than 8 GiB in all, or a file over the limit of `large-files.md`. Count the bytes for `upload_bytes_per_day`, at least 4 KiB for each object (`access.md`).
    4. Walk the new commits. Every parent, directory and file that they name, and every object added in step 2, must be brought or be allowed by `Reachable`. Otherwise: `missing object <id>`.
    5. `RefuseRemoved` (`removal.md`): retired ids first, then blocked contents and paths, then prints.
-   6. For each commit that is new here: the committer rule and the paths of the token (`access.md`). For each LFS pointer: `CheckPointers` (`large-files.md`).
+   6. For each commit that is new here: the committer rule and the paths of the token (`access.md`). For each LFS pointer: `CheckPointers` (`large-files.md`). A refusal of a pointer names paths, so it is given only after the caller may see everything that the new commits name. A commit that changes more paths than a changeset can hold is refused: `Commit <id> changes more paths than one commit may.`
    7. Call `Convert` (`import.md`) with one worker. It stores contents first, then the rows, at most 500 changesets in one transaction. Each commit that is new here becomes a draft for 14 days. The draft belongs to this account only for the last commit of each pushed ref; for the others `principal_id` is NULL, so a long branch does not use up `open_drafts`.
    8. Set the run to `accepted`. Keep the commands, and the ids of commits and tags that `Convert` returned.
    9. If the copy already has a pack with the name of the new one, take the maintenance lock (`servers.md`) and hold it until step 8 below or the run has ended. Wait at most 10 seconds, then refuse: `the server is busy; try again in a moment`. This happens when somebody pushes again what a force push had dropped. Git then keeps the old file with its old time `[P]`, and a weekly repack that runs just now would delete it.
@@ -207,7 +207,7 @@ Without a `pre-receive` file git goes on in silence. The state check in step 6 c
 The handler calls `land` with the pushed commit as the source; `merging.md` chooses `rebase` or `merge`. Two results look different to the client:
 
 - **The ids stay.** The server answers with the options `refname`, `old-oid` and `new-oid`. Git then prints `61acf27..9ea7db3  HEAD -> main` and moves `origin/main`. The clone is up to date without a fetch `[P]`.
-- **The commits were rebased.** The server gives no option. With one, git tries to set `origin/main` to a commit that it does not have, and prints an error `[P]`. The person sees this, and the advice works `[P]`:
+- **The commits were rebased or merged.** The server gives no option. With one, git tries to set `origin/main` to a commit that it does not have, and prints an error `[P]`. The person sees this, and the advice works `[P]`:
 
 ```
 remote: Landed on main as ebc186dd9209, rebased.
@@ -215,7 +215,12 @@ remote: Your local commits have other ids. Run: git pull --rebase
  * [new reference]   HEAD -> refs/for/main
 ```
 
-Before step 5 of the plan a chain with a merge commit is refused here: `a merge cannot land here yet; run git pull --rebase`.
+A chain with a merge commit can land as a merge. Then the lines are these, also for a second push of work that landed merged:
+
+```
+remote: Landed on main as ebc186dd9209, merged.
+remote: Run: git pull
+```
 
 **Checks missing**, here or in a push to a protected branch: the ref is refused, and the lines come from `checks.md`. They show the state from before the push asked for the checks: not requested, running, or the end of a failed log. The commits stay as drafts, and the same push later lands.
 

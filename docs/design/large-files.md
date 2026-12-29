@@ -2,7 +2,7 @@
 
 This part covers four things that git clients do with help from outside git's own protocol: Git LFS, submodules, `.gitattributes`, and files that are not text. The main decision: **an LFS object is an ordinary content of the pool**, because its LFS id is the SHA-256 of its bytes, which is also our content id. LFS adds two small tables and four HTTP routes, and no second store.
 
-Nothing here is built. `[P]` marks what a probe showed; see the last section.
+The last section says what is built. `[P]` marks what a probe showed.
 
 ## Decisions
 
@@ -110,15 +110,17 @@ How a row gets into `lfs_objects`:
 | Import | See "Import". |
 | Split of a pool | The rows stay with the repository. The split copies the objects they name, like other contents. |
 
+Writing a row that is there already sets its `created_at` to now, for an upload and for every copy. So the daily job does not take what a call relies on. A repository **holds** an object if it has the row, and either rule 2 is true or the row is younger than 13 days. The batch upload and the pointer rule ask this. An object that a removal keeps out is never stored again: the LFS upload, the upload to `…/blobs`, a tool call, an import and a follow all ask the block list in the transaction that would store it.
+
 The job `expire` of `storage.md` calls the function of this part. Once a day it reads `lfs_objects` in pages. It locks the row of the pool first, as `collect` does. Then it deletes each row that is older than 14 days, the life of a draft, and for which rule 2 is false, and calls `collect` with the content. The content goes when nothing else names it.
 
 ### The pointer rule
 
-A new changeset may contain a pointer only if this repository has the object. `CheckPointers(repo, changesets)` runs in `changeset_create`, in the `pre-receive` hook, and when `land` or `changeset_combine` takes changesets of another repository. It runs **before** the shortcut "this changeset exists already". For each changed file that is a pointer:
+A new changeset may contain a pointer only if this repository has the object. `CheckPointers(repo, changesets)` runs in `changeset_create`, in the `pre-receive` hook, and when `land` or `changeset_combine` takes changesets of another repository, also in a dry run and with `how: exact`. There it checks every changeset that comes from `source_repo` and that no ref here has reached, each with its own tree. Within one repository `land` and `changeset_combine` do not run it. It runs **before** the shortcut "this changeset exists already". For each changed file that is a pointer:
 
-1. R has a row in `lfs_objects` for the oid, and the size agrees: accept.
+1. R holds the object, and the size agrees: accept.
 2. The same pointer content is in a changeset that R already reaches: accept. This covers a revert in a repository whose import found the object missing.
-3. The tree has a `.lfsconfig` file with `lfs.url`: accept. The objects live on another server. The hook reads the key with `git config --blob`. Such an object stays unreadable here, because there is no row.
+3. The tree has a `.lfsconfig` file whose `lfs.url` names another server: accept. The objects live there. Another server means another host name than that of `public_url`; an address that cannot be read as a URL, such as `git@host:path`, counts as another one. The server reads the key with `git config --file` on a temporary copy. Such an object stays unreadable here, because there is no row.
 4. Otherwise refuse with `invalid`. For a push the text is:
 
 ```
@@ -126,7 +128,7 @@ assets/logo.psd is a Git LFS pointer, but this repository does not have the obje
 Run: git lfs push --all <remote>
 ```
 
-In a call with `source_repo`, rule 1 also accepts a row of that repository, because the row is copied.
+In a call with `source_repo`, rule 1 also accepts an object that that repository holds, because the row is copied.
 
 Rule 3 is not a security hole: reading still needs a row, and a row needs the bytes.
 
@@ -141,7 +143,7 @@ The base is `https://<host>/<owner>/<name>.git/info/lfs`. This is where git-lfs 
 | `PUT …/objects/<oid>` | Stores the bytes | `write` |
 | `…/locks`, `…/locks/verify`, `…/locks/<id>/unlock` | 404 with a JSON message | any |
 
-An archived repository answers 403 to every upload, as to all other writes.
+An archived repository, and one that follows another, answers 403 to every upload, as to all other writes.
 
 **Batch.** Example:
 
@@ -161,8 +163,8 @@ POST /acme/shop.git/info/lfs/objects/batch
 1. Limit the body to 1 MiB and the list to 1,000 objects; else 413. git-lfs sends 100 at a time.
 2. `hash_algo` other than `sha256`: 409. `transfers` present without `basic`: 422. Unknown fields are ignored.
 3. For each object: the oid must match `^[0-9a-f]{64}$` and the size must be 0 or more, else an error 422 **in that object**.
-4. `download`: readable, then the action `download`; removed, then error 410; else error 404.
-5. `upload`: a row in `lfs_objects` for this repository, then **no** `actions`, which means "skip it"; removed, then error 410; over a limit, then error 413 or 507; else the action `upload`.
+4. `download`: removed, then error 410; readable, then the action `download`; else error 404.
+5. `upload`: removed, then error 410; the repository holds the object, then **no** `actions`, which means "skip it"; over a limit, then error 413 or 507; else the action `upload`.
 6. The status is 200 even when each object has an error. `ref` is ignored: the branch is checked when the branch moves.
 
 Step 5 tells a writer that this repository has an object. It never tells that only the pool has it.
@@ -175,11 +177,11 @@ Step 5 tells a writer that this repository has an object. It never tells that on
 2. Stream the body to a temporary file in the pool's directory, and compute SHA-256 and the git blob id in one pass. The blob id is not used for LFS, but it keeps `contents` in one form.
 3. If the hash or the length is wrong: delete the file, answer 422.
 4. Sync the file, rename it, sync the directory. This is the storage part's `putContent`.
-5. In one transaction: insert into `contents` if absent, insert into `lfs_objects` if absent. Answer 200.
+5. In one transaction: ask the block list again, insert into `contents` if absent, and insert the row in `lfs_objects` or set its time. Answer 200.
 
 There is no total time limit on the body. Instead the connection's read deadline moves forward with each block, and a client that sends nothing for 60 seconds is cut. The bytes count for `upload_bytes_per_day`. The `PUT` does not count for `calls_per_minute`.
 
-**GET** uses `http.ServeContent`. Headers: `Content-Type: application/octet-stream`, `X-Content-Type-Options: nosniff`, `Cache-Control: private, no-cache`, `ETag: "<oid>"`. The read rule runs before the `ETag` is compared, on every request.
+**GET** uses `http.ServeContent`. Headers: `Content-Type: application/octet-stream`, `X-Content-Type-Options: nosniff`, `Cache-Control: private, no-cache`, `ETag: "<oid>"`. The read rule runs before the `ETag` is compared, on every request. A removed object answers 410.
 
 ### Authentication
 
@@ -206,7 +208,8 @@ git-lfs first tries `git-lfs-transfer`, which would carry the bytes over SSH. Th
 ```
 
 - `file_read` with `"lfs": true` reads the object instead. All limits on the size of a result stay. A large text file in LFS can then be read by lines. A file that is not a pointer is read as usual, so a caller can always send it.
-- `GET …/raw/<rev>/<path>?lfs=true` streams the object. Without the parameter it returns the pointer. The `ETag` is the hash of what is sent.
+- `GET …/raw/<rev>/<path>?lfs=true` streams the object, as `application/octet-stream` and without reading it first. Without the parameter it returns the pointer. The `ETag` is the hash of what is sent.
+- `lfs.size` is what the pointer says. With `lfs: true` the `size` of the file is that of the stored object.
 - `dir_list` adds the same `lfs` field to an entry.
 - `available` is the read rule above. If it is false, `file_read` and `raw` with `lfs` answer `not_found`: "the object of this pointer is not in this repository".
 - `GET …/archive/<rev>.tar?lfs=true` puts objects in place of pointers. This is what a runner gets, because tests need the real files (`checks.md`). A pointer whose object is not available stays a pointer in the tar. An object that a removal blocks, or that cannot be read, breaks the connection.
@@ -217,7 +220,7 @@ git-lfs first tries `git-lfs-transfer`, which would carry the bytes over SSH. Th
 2. `changeset_create` with the change `{"path":"assets/logo.psd","content_id":"4d7a…"}`.
 3. If `.gitattributes` says `filter=lfs` for that path, the server writes the pointer, stores the pointer as the content of the file, and adds the row in `lfs_objects`. The result lists the path under `lfs_paths`.
 
-The agent does not need to know that LFS exists. The same happens to `text` on an LFS path. Two special cases: text that already is a valid pointer is kept and goes through the pointer rule; `edits` on an LFS path are refused with `invalid`, because the parent has only the pointer. The text then says: read with `lfs: true` and send the whole file.
+The agent does not need to know that LFS exists. The same happens to `text` on an LFS path. Special cases: text or an upload that already is a valid pointer is kept and goes through the pointer rule; an empty file stays as it is; `from` copies an entry as it is, also an ordinary file onto an LFS path; `edits` on an LFS path are refused with `invalid`, because the parent has only the pointer. The text then says: read with `lfs: true` and send the whole file.
 
 An ordinary content in a changeset may have at most 100 MiB. A larger one is refused with `too_large` and the advice to track the path with LFS. The `pre-receive` hook applies the same limit to a push. An import does not.
 
@@ -228,14 +231,14 @@ From step 5 on, `tal import <url>` brings the objects as well. Before that, its 
 1. After the fetch and the conversion, and before the branches move, list the oids of new pointers that this repository has no row for, and those still missing from earlier runs.
 2. Ask `<url>.git/info/lfs/objects/batch` for them, 100 at a time, with the credential of the import.
 3. Download each object. The link may lead to another host, such as object storage. So: only `https`; the HTTP client dials with `Outgoing.Dial` of `import.md`, which checks the address of every connection, redirects included; at most 3 redirects; the import credential goes only to the host of the import URL; the fields in `header` go only to the host of that `href`.
-4. Check size and hash, store, and add the row. Eight downloads run at once. The bytes count for the account that started the import.
-5. An object that the source does not have is reported and does not stop the import. A changeset that names it is stored as it is.
+4. Check size and hash, store, and add the row. Eight downloads run at once. The bytes count for the account that started the import. A redirect to another host gets no header at all. When `upload_bytes_per_day` is reached or the disk is nearly full, the run fails.
+5. An object that the source does not have, or that a removal keeps out, is reported and does not stop the import. A changeset that names it is stored as it is. The report has `lfs`: `pointers`, `fetched` and `missing`, at most 1,000 oids.
 
-A repeated import tries the missing ones again. So a repository imported before LFS support existed needs only one more `tal import`.
+A repeated import and each run of a follow try the missing ones again, also when no ref has moved. So a repository imported before LFS support existed needs only one more `tal import`.
 
 - From a directory or a bundle: `tal import` uploads the objects it finds in `.git/lfs/objects` through the batch API, and then the history.
 - With `git push --mirror`: `git lfs push --all <remote>` first. The pointer rule says this if someone forgets.
-- With `.lfsconfig` that names another server: step 2 is skipped, and objects stay there.
+- With a `.lfsconfig` in the root of the default branch whose `lfs.url` names another host than the source: step 2 is skipped, and objects stay there.
 
 **Mirror to a forge** (`follows.direction = 'out'`): the same small client also does `upload`. The mirror must send new objects before it pushes, because the forge refuses the push otherwise.
 
@@ -375,7 +378,7 @@ func Omitted(b []byte) string
 Text that is not UTF-8 is not left out. It is shown with U+FFFD and `lossy: true` (`reading.md`), and `writing.md` has the rules that keep such a file from damage: whole `text` for it is refused, an edit works on the raw bytes, and new bytes come as a `content_id`.
 
 - **`file_read`** on such a file returns `content_id`, `size` and `"omitted":"binary"`, without `text`. The bytes come from `raw`.
-- **`diff`** returns for the file `{"path","status","old":{"content_id","size"},"new":{…},"omitted":"binary"}` and no patch. For two pointers it returns `"omitted":"lfs"` with the `lfs` fields of both sides, because the change of a hash says nothing to a reader.
+- **`diff`** returns for the file `{"path","status","old":{"content_id","size"},"new":{…},"omitted":"binary"}` and no patch. If each file side that is there is a pointer, it returns `"omitted":"lfs"` with their `lfs` fields, because the change of a hash says nothing to a reader.
 - **`changeset_create`** takes exactly one of these forms for each path. `writing.md` has the whole call, with `mode` and with the rule when `base_content_id` is needed:
 
 | Form | For |
@@ -469,3 +472,5 @@ Run on 2026-12-27 with git 2.43.0, git-lfs 3.8.1, Go 1.27.5, `modernc.org/sqlite
 Read on 2026-12-27: the LFS documents `batch.md`, `basic-transfers.md`, `authentication.md`, `server-discovery.md`, `locking.md`, `spec.md` and parts of the client's source, all at version 3.8.1 (https://github.com/git-lfs/git-lfs/tree/v3.8.1/docs). GitLab's page on missing objects and `.lfsconfig` (https://docs.gitlab.com/topics/git/lfs/troubleshooting/). GitHub's refusal, error GH008, was seen only in search results and forum posts.
 
 Not checked: real SSH, HTTPS, files over 3 MB, object storage, an import from a real forge, macOS and Windows clients, JGit's LFS client. The case check, `from`, the daily deletion and the import client are text only. Amazon's page gives the limit of one S3 `PUT` as 5 GB (`servers.md`); that this means 5 GiB is from memory.
+
+**Built (2026-12-29):** the routes, `git-lfs-authenticate`, the read and pointer rules, the automatic pointer, reads with `lfs`, `lfs_missing`, and the objects through fork, land, expiry, import and follow, as Go code. Tests ran with stock git-lfs 3.8.1 over HTTP and SSH, and a cut download was resumed over HTTP, on one machine. Not run: the cut download over SSH, the oldest and newest git, a real forge, object storage, an object of 5 GiB. The time and memory for a push of very many paths were not measured again after the fix. Not built: the upload for a mirror that goes out.

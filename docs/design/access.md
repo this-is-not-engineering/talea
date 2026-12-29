@@ -270,7 +270,7 @@ Every token expires, and none outlives its parent unless the parent has `credent
 
 **End.** `token_revoke` stops a token and all its children and keys at the next request, because the chain is read each time. `tal logout` only ends the token itself (`expires_at = now`): running agents and SSH keys go on. Disabling an account stops all its tokens, keys and agents.
 
-**First token.** `tal admin init` writes to the database directly, on the server's machine. It creates a person with `server_admin` and prints one token for 90 days, whose scope names `server_admin` and `credentials`. It works again later, for an operator who lost access.
+**First token.** `tal admin init` writes to the database directly, on the server's machine. It creates a person with `server_admin` and prints one token for 90 days, whose scope names `server_admin` and `credentials`. It works again later, for an operator who lost access. The list does not name `assume`, so neither this token nor one that is made from it can use `as`.
 
 ### Where each credential is accepted
 
