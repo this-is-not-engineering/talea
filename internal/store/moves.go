@@ -311,7 +311,7 @@ func (x *mover) run() error {
 		return err
 	}
 	hadBranch := true
-	if x.m.Via == "git" {
+	if x.m.Via == "git" || x.m.Via == "import" {
 		var n int
 		if err := x.tx.QueryRowContext(x.ctx, `SELECT count(*) FROM refs WHERE repo_id=$1 AND name>'refs/heads/' AND name<'refs/heads0'`,
 			x.m.Repo[:]).Scan(&n); err != nil {
@@ -352,9 +352,9 @@ func (x *mover) run() error {
 			return err
 		}
 	}
-	if x.m.DefaultBranch != "" { // only a follow brings one, also without a move
-		if x.m.Via != "follow" {
-			return fmt.Errorf("%w: only a follow sets the default branch with its moves", format.ErrInvalid)
+	if x.m.DefaultBranch != "" { // only these two bring one, also without a move
+		if x.m.Via != "follow" && (x.m.Via != "import" || hadBranch) {
+			return fmt.Errorf("%w: only a follow, or an import into a repository without a branch, sets the default branch with its moves", format.ErrInvalid)
 		}
 		if err := x.checkCall(); err != nil {
 			return err
@@ -995,6 +995,16 @@ func eitherID(tag, changeset []byte) *format.ID {
 func (x *mover) defaultBranch(hadBranch bool) error {
 	ctx, tx, repo, old := x.ctx, x.tx, x.m.Repo, x.repo.DefaultBranch
 	name, first := x.m.DefaultBranch, false
+	// An import's counts only when the branch came.
+	if x.m.Via == "import" && name != "" {
+		var n int
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM refs WHERE repo_id=$1 AND name=$2`, repo[:], name).Scan(&n); err != nil {
+			return err
+		}
+		if first = n > 0; !first {
+			name = ""
+		}
+	}
 	if name == "" && !hadBranch && x.wrote {
 		var branches []string
 		if err := each(ctx, tx, func(rows *sql.Rows) error {

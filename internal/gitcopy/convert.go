@@ -44,6 +44,8 @@ type ConvertOptions struct {
 	Batch   int // commits in one transaction; 0: 1,000
 	// Check runs in each transaction (store.NewBulk).
 	Check func(*sql.Tx) error
+	// Progress, if set, is told the number of commits done after each batch.
+	Progress func(done int)
 }
 
 // Report is what Convert stored and left out.
@@ -105,6 +107,7 @@ func Convert(ctx context.Context, s *store.Store, repo format.RowID, source stri
 	if batch <= 0 {
 		batch = convertBatch
 	}
+	c.progress = o.Progress
 	if err := c.history(commits, batch, &report); err != nil {
 		return nil, report, err
 	}
@@ -139,15 +142,16 @@ func missingObject(id format.GitID) error {
 }
 
 type converter struct {
-	ctx     context.Context
-	s       *store.Store
-	bulk    *store.Bulk
-	repo    format.RowID
-	source  string
-	brought []format.GitID // sorted
-	git     *objects
-	ids     map[format.GitID]format.ID
-	seen    map[format.GitID]bool // commits that are listed
+	ctx      context.Context
+	s        *store.Store
+	bulk     *store.Bulk
+	repo     format.RowID
+	source   string
+	brought  []format.GitID // sorted
+	git      *objects
+	ids      map[format.GitID]format.ID
+	seen     map[format.GitID]bool // commits that are listed
+	progress func(done int)
 
 	// Of the batch that is read.
 	commits []listed
@@ -668,6 +672,9 @@ func (c *converter) flush(report *Report) error {
 	report.Contents += out.Contents
 	report.Pointers += out.Pointers
 	report.ContentBytes += out.ContentBytes
+	if c.progress != nil {
+		c.progress(len(c.seen))
+	}
 	c.reset()
 	return nil
 }
