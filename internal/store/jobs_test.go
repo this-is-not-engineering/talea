@@ -217,3 +217,25 @@ func TestStoreJobs(t *testing.T) {
 		}
 	})
 }
+
+// A server that stops gives its running job back at once.
+func TestJobGivenBack(t *testing.T) {
+	eachStore(t, func(t *testing.T, s *Store) {
+		must(t, s.update(ctx, func(tx *sql.Tx) error {
+			return s.AddJob(ctx, tx, "a", "test", format.RowID{}, struct{}{}, 0)
+		}))
+		j := take(t, s, "test")
+		stopping, stop := context.WithCancel(ctx)
+		err := s.RunJob(stopping, j, func(working context.Context, _ *Job) (time.Duration, error) {
+			stop()
+			<-working.Done()
+			return Once, working.Err()
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Error(err)
+		}
+		if again := take(t, s, "test"); again == nil {
+			t.Error("the job stayed leased")
+		}
+	})
+}

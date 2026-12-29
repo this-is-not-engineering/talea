@@ -1,0 +1,130 @@
+// Package server runs one Talea server: the configuration, the lock on the data
+// directory, start and stop, health, the HTTP listener and the job loop.
+// docs/design/servers.md is the specification.
+package server
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/netip"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+// DefaultConfig is the file that the commands read without --config.
+const DefaultConfig = "/etc/talea/tal.json"
+
+// Config is the configuration file (servers.md, "Configuration").
+type Config struct {
+	DataDir   string `json:"data_dir"`
+	PublicURL string `json:"public_url"`
+	HTTPAddr  string `json:"http_addr"`
+	TLS       struct {
+		Cert string `json:"cert"`
+		Key  string `json:"key"`
+	} `json:"tls"`
+	TrustedProxies []string          `json:"trusted_proxies"`
+	SSHAddr        string            `json:"ssh_addr"`
+	MetricsAddr    string            `json:"metrics_addr"` // nothing listens there before step 2
+	Database       string            `json:"database"`
+	Contents       json.RawMessage   `json:"contents"`
+	InternalAddr   string            `json:"internal_addr"`
+	OutgoingHosts  []string          `json:"outgoing_hosts"` // read from step 3 on
+	AnonymousRead  bool              `json:"anonymous_read"`
+	Issuers        []json.RawMessage `json:"issuers"`
+
+	host    string // of public_url, as access.Host wants it
+	proxies []netip.Prefix
+}
+
+// Load reads a configuration file and refuses what this release cannot do.
+func Load(path string) (*Config, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("configuration: %w", err)
+	}
+	c := &Config{HTTPAddr: "127.0.0.1:8080", TrustedProxies: []string{"127.0.0.1/32"},
+		MetricsAddr: "127.0.0.1:9464", Database: "sqlite", Contents: json.RawMessage(`"disk"`)}
+	d := json.NewDecoder(bytes.NewReader(b))
+	d.DisallowUnknownFields()
+	if err := d.Decode(c); err != nil {
+		return nil, fmt.Errorf("configuration %s: %w", path, err)
+	}
+	if _, err := d.Token(); !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("configuration %s: there is more after the object", path)
+	}
+	if err := c.check(); err != nil {
+		return nil, fmt.Errorf("configuration %s: %w", path, err)
+	}
+	return c, nil
+}
+
+func (c *Config) check() error {
+	if c.DataDir == "" {
+		return errors.New("data_dir is missing")
+	}
+	abs, err := filepath.Abs(c.DataDir)
+	if err != nil {
+		return err
+	}
+	c.DataDir = abs
+	u, err := url.Parse(c.PublicURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+		return errors.New("public_url is an http or https URL")
+	}
+	c.host = strings.ToLower(u.Hostname())
+	// db.Open checks the URL itself: the password and sslmode.
+	if c.Database != "sqlite" && !strings.HasPrefix(c.Database, "postgres://") && !strings.HasPrefix(c.Database, "postgresql://") {
+		return errors.New(`database is "sqlite" or a postgres:// URL`)
+	}
+	if (c.TLS.Cert == "") != (c.TLS.Key == "") {
+		return errors.New("tls has both cert and key, or neither")
+	}
+	for _, s := range c.TrustedProxies {
+		p, err := netip.ParsePrefix(s)
+		if err != nil {
+			a, err := netip.ParseAddr(s)
+			if err != nil {
+				return fmt.Errorf("trusted_proxies: %q is no address and no prefix", s)
+			}
+			p = netip.PrefixFrom(a, a.BitLen())
+		}
+		c.proxies = append(c.proxies, p)
+	}
+	switch {
+	case string(c.Contents) != `"disk"`:
+		return errors.New(`contents: only "disk" is built`)
+	case c.InternalAddr != "":
+		return errors.New("internal_addr: several servers are not built")
+	case c.SSHAddr != "":
+		return errors.New("ssh_addr: git over SSH is not built")
+	case len(c.Issuers) > 0:
+		return errors.New("issuers: sign-in is not built")
+	}
+	return nil
+}
+
+// DSN is the database as db.Open takes it.
+func (c *Config) DSN() string {
+	if c.Database == "sqlite" {
+		return filepath.Join(c.DataDir, "tal.db")
+	}
+	return c.Database
+}
+
+// Host is the host of public_url, in lower case and without the port.
+func (c *Config) Host() string { return c.host }
+
+func (c *Config) trusted(a netip.Addr) bool {
+	for _, p := range c.proxies {
+		if p.Contains(a) {
+			return true
+		}
+	}
+	return false
+}

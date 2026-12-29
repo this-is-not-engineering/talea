@@ -205,7 +205,16 @@ func (s *Store) RunJob(ctx context.Context, j *Job, work func(context.Context, *
 	stop()
 	<-stopped
 	if ctx.Err() != nil {
-		return ctx.Err() // the server stops; the lease ends by itself
+		// The server stops: it gives the job back (servers.md). If that fails,
+		// the lease ends by itself.
+		back, done := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer done()
+		j.hold(func(lease int64) error {
+			return s.update(back, func(tx *sql.Tx) error {
+				return leased(back, tx, `UPDATE jobs SET lease_until=0 WHERE job_key=$1 AND lease_until=$2`, j.Key, lease)
+			})
+		})
+		return ctx.Err()
 	}
 	if failed == nil {
 		fault.Point("job.done")
