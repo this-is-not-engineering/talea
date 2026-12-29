@@ -89,7 +89,7 @@ func (a *api) receive(w http.ResponseWriter, r *http.Request, st *request, name 
 	}
 	defer release()
 	if st.caller.Anonymous {
-		return nil, a.anonymous(ctx, st.caller, false, name)
+		return nil, a.refuse(ctx, st, a.anonymous(ctx, st.caller, false, name))
 	}
 	repo, err := a.Store.OpenRepo(ctx, st.caller, name, "write")
 	if err != nil {

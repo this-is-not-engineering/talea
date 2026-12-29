@@ -117,6 +117,13 @@ func (st *request) later(f func()) {
 	st.after = append(st.after, f)
 }
 
+// done takes what is noted. A tool call that the client gave up may still run.
+func (st *request) done() ([]line, []func()) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.lines, st.after
+}
+
 // recorder notes the status and the size of an answer.
 type recorder struct {
 	http.ResponseWriter
@@ -132,6 +139,9 @@ func (w *recorder) WriteHeader(status int) {
 }
 
 func (w *recorder) Write(b []byte) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
 	n, err := w.ResponseWriter.Write(b)
 	w.bytes += int64(n)
 	return n, err
@@ -155,12 +165,21 @@ func (a *api) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 	}
 	r = r.WithContext(context.WithValue(r.Context(), requestKey{}, st))
 	defer func() {
+		if p := recover(); p != nil {
+			e := a.toError(st, fmt.Errorf("panic: %v\n%s", p, debug.Stack()))
+			if w.status == 0 {
+				a.fail(w, st, e)
+			} else {
+				st.log(line{result: e.Code, cause: e.cause})
+			}
+		}
 		// The answer goes out before anything that only tidies up.
 		w.Flush()
-		for _, f := range st.after {
+		lines, after := st.done()
+		for _, f := range after {
 			f()
 		}
-		a.writeLog(r.Context(), st, w, time.Since(start))
+		a.writeLog(r.Context(), st, lines, w, time.Since(start))
 	}()
 	if err := a.admit(w, r, st); err != nil {
 		a.fail(w, st, a.toError(st, err))
@@ -483,7 +502,7 @@ func writeJSON(w http.ResponseWriter, status int, data []byte) {
 	w.Write(append(data, '\n'))
 }
 
-func (a *api) writeLog(ctx context.Context, st *request, w *recorder, took time.Duration) {
+func (a *api) writeLog(ctx context.Context, st *request, lines []line, w *recorder, took time.Duration) {
 	var account, launcher, token string
 	if c := st.caller; c != nil && !c.Anonymous {
 		account, token = c.Principal.String(), c.TokenID.String()
@@ -492,7 +511,6 @@ func (a *api) writeLog(ctx context.Context, st *request, w *recorder, took time.
 		}
 	}
 	// A request that ran no operation has a line too.
-	lines := st.lines
 	if len(lines) == 0 {
 		lines = []line{{result: "ok"}}
 		if w.status >= 400 {

@@ -3,7 +3,9 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"runtime/debug"
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -28,11 +30,10 @@ func (a *api) mcpHandler() http.Handler {
 		&mcp.ServerOptions{Instructions: instructions, Capabilities: &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}}})
 	for _, o := range operations() {
 		if o.text != "" {
-			o = a.ops[o.name]
-			o.addTool(a, srv)
+			a.ops[o.name].addTool(a, srv)
 		}
 	}
-	srv.AddReceivingMiddleware(logRefused)
+	srv.AddReceivingMiddleware(a.aroundTool)
 	return mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv }, &mcp.StreamableHTTPOptions{
 		Stateless: true, JSONResponse: true, PropagateRequestCancellation: true,
 		// A proxy on the same machine sends the public Host to a loopback address.
@@ -43,16 +44,24 @@ func (a *api) mcpHandler() http.Handler {
 
 type ranKey struct{}
 
-// logRefused writes the log line of a tool call that the SDK refused, before any
-// handler saw it.
-func logRefused(next mcp.MethodHandler) mcp.MethodHandler {
-	return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+// aroundTool writes the log line of a tool call that the SDK refused, before any
+// handler saw it. A tool runs on a goroutine of the SDK, where a panic would end
+// the server, so it is caught here.
+func (a *api) aroundTool(next mcp.MethodHandler) mcp.MethodHandler {
+	return func(ctx context.Context, method string, req mcp.Request) (res mcp.Result, err error) {
 		call, ok := req.(*mcp.CallToolRequest)
 		if !ok {
 			return next(ctx, method, req)
 		}
+		defer func() {
+			if p := recover(); p != nil {
+				e := a.toError(state(ctx), fmt.Errorf("panic: %v\n%s", p, debug.Stack()))
+				state(ctx).log(line{operation: call.Params.Name, result: e.Code, cause: e.cause})
+				res, err = errorResult(e), nil
+			}
+		}()
 		ran := false
-		res, err := next(context.WithValue(ctx, ranKey{}, &ran), method, req)
+		res, err = next(context.WithValue(ctx, ranKey{}, &ran), method, req)
 		if !ran {
 			state(ctx).log(line{operation: call.Params.Name, result: "invalid"})
 		}

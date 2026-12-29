@@ -2,6 +2,7 @@ package api
 
 import (
 	"bufio"
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -643,4 +644,54 @@ func TestInternalErrorsStayInside(t *testing.T) {
 			t.Errorf("%v: %+v", err, e)
 		}
 	}
+}
+
+// A fault of the program is an answer without its text, on both doors, and the
+// server goes on.
+func TestPanic(t *testing.T) {
+	each(t, func(t *testing.T, e *env) {
+		e.a.ops["repo_list"].run = func(context.Context, *api, *access.Caller, any) (any, error) { panic("secret") }
+		e.a.ops["dir_list"].run = func(context.Context, *api, *access.Caller, any) (any, error) { return panics{}, nil }
+		a := e.v1(e.ana, "repo_list", `{}`)
+		e.expect(a, 503, "unavailable")
+		for _, text := range []string{a.body, e.tool(e.ana, "repo_list", `{}`).text,
+			e.tool(e.ana, "dir_list", `{"repo":"ana/app"}`).text} {
+			if !strings.Contains(text, "the server cannot answer now") || strings.Contains(text, "secret") {
+				t.Errorf("answer: %s", text)
+			}
+		}
+		if !strings.Contains(e.log.String(), "panic: secret") {
+			t.Error("the log does not tell of the panic")
+		}
+	})
+}
+
+type panics struct{}
+
+func (panics) Text() string { panic("secret") }
+
+// Two fields of repo_list are for /v1 only, and no result of a tool is above
+// 24 KiB (reading.md).
+func TestToolLimits(t *testing.T) {
+	each(t, func(t *testing.T, e *env) {
+		tip := e.seed("private")
+		e.expect(e.v1(e.ana, "repo_list", `{"limit":1,"deleted":false}`), 200, "")
+		if a := e.tool(e.ana, "repo_list", `{"limit":1}`); !a.isError {
+			t.Errorf("limit over MCP: %s", a.text)
+		}
+		var changes []obj
+		for i := range 2000 {
+			changes = append(changes, obj{"path": fmt.Sprintf("dir-%040d/file", i), "text": "x"})
+		}
+		data, err := json.Marshal(obj{"repo": "ana/app", "parent_id": tip, "message": strings.Repeat("m", 1<<16), "changes": changes})
+		e.must(err)
+		made := e.tool(e.ana, "changeset_create", string(data))
+		if made.isError || len(made.text) > errorText {
+			t.Fatalf("changeset_create: %d bytes, %.200s", len(made.text), made.text)
+		}
+		id := strings.TrimSuffix(strings.Fields(made.text)[2], ",")
+		if a := e.tool(e.ana, "changeset_get", `{"repo":"ana/app","rev":"`+id+`"}`); a.isError || len(a.text) > errorText {
+			t.Errorf("changeset_get: %d bytes", len(a.text))
+		}
+	})
 }
