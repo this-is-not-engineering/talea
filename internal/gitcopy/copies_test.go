@@ -452,6 +452,22 @@ func TestCopyRebuildAndRestart(t *testing.T) {
 		if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
 			t.Fatal("the old epoch stayed", err)
 		}
+		// Two starts with no request between them lose nothing.
+		marker := filepath.Join(next, "kept")
+		e.must(os.WriteFile(marker, nil, 0o600))
+		e.c.Close()
+		for range 2 {
+			e.exec(`UPDATE homes SET epoch = epoch + 1`)
+			e.connect()
+			e.c.adopt(bg)
+			e.c.Close()
+		}
+		e.connect()
+		next = e.copyDir(repo)
+		if _, err := os.Stat(filepath.Join(next, "kept")); err != nil {
+			t.Fatal("the copy was built again", err)
+		}
+
 		// Another server is the home: this one has no copy to give.
 		e.exec(`UPDATE homes SET server_id = $1, epoch = epoch + 1`, make([]byte, 16))
 		if _, err := e.c.Open(bg, repo); !errors.Is(err, db.ErrUnavailable) {

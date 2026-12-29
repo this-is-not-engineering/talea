@@ -208,9 +208,34 @@ func (c *Copies) Bring(ctx context.Context, repo format.RowID, ids ...format.ID)
 	return nil
 }
 
-// KeepCurrent repairs, at once and then once a minute, every copy of this home
-// that lacks a move (events.md, "After a crash"). It returns when ctx ends.
+// adopt gives each copy the epoch of this start (servers.md, "Old git
+// processes"). Else a copy that nobody asks for between two starts is lost.
+func (c *Copies) adopt(ctx context.Context) {
+	dirs, err := os.ReadDir(filepath.Join(c.DataDir, "git"))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		c.Log.Warn("look for git copies", "cause", err.Error())
+	}
+	for _, d := range dirs {
+		var repo format.RowID
+		if repo.UnmarshalText([]byte(d.Name())) != nil {
+			continue
+		}
+		c.with(ctx, repo, func(ctx context.Context, g *gitCopy) error {
+			if epoch, err := c.Store.Epoch(ctx, repo, c.Server); err == nil {
+				// Fails if there is none, or if this epoch has a copy.
+				os.Rename(c.path(repo, epoch-1), c.path(repo, epoch))
+			}
+			return nil
+		})
+	}
+}
+
+// KeepCurrent is called once after each start, when the homes are taken. It
+// keeps the copies of the last start, and repairs, at once and then once a
+// minute, every copy of this home that lacks a move (events.md, "After a
+// crash"). It returns when ctx ends.
 func (c *Copies) KeepCurrent(ctx context.Context) {
+	c.adopt(ctx)
 	for {
 		behind, err := c.Store.Behind(ctx, c.Server)
 		if err != nil && ctx.Err() == nil {
