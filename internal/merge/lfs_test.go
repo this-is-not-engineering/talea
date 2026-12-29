@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/this-is-not-engineering/talea/internal/format"
+	"github.com/this-is-not-engineering/talea/internal/store"
 )
 
 func pointerText(data string) string {
@@ -79,6 +80,36 @@ func TestImageKeepsItsID(t *testing.T) {
 		again := e.create(in(moved.ChangesetID, Change{Path: "c.png", ContentID: id.String()}))
 		if tree := e.tree(again.ChangesetID); len(tree) != 2 || tree["b.png"] != image || tree["c.png"] != image {
 			t.Errorf("tree %q", tree)
+		}
+	})
+}
+
+// A large file of a fork comes with its changeset when it lands in the source
+// repository, with its own id and rebased.
+func TestLandFromForkBringsObjects(t *testing.T) {
+	each(t, func(t *testing.T, e *env) {
+		e.copies()
+		base := e.put(root, files{".gitattributes": "*.bin filter=lfs\n"})
+		e.land(landIn(base))
+		_, err := e.s.RepoFork(ctx, e.ana, format.RowID{}, store.RepoForkInput{Repo: "ana/shop", To: "ana/fork"})
+		e.must(err)
+		for _, how := range []string{"exact", "squash"} {
+			data := "\x00bytes of " + how
+			c := in(base, text(how+".bin", data))
+			c.Repo = "ana/fork"
+			call := landIn(e.create(c).ChangesetID)
+			call.SourceRepo, call.How = "ana/fork", how
+			if how == "squash" {
+				call.Message = how
+			}
+			oid := format.ID(sha256.Sum256([]byte(data)))
+			if _, ok, err := e.s.ObjectReadable(ctx, e.repo.ID, oid); err != nil || ok {
+				t.Fatal(how, "before:", ok, err)
+			}
+			e.land(call)
+			if _, ok, err := e.s.ObjectReadable(ctx, e.repo.ID, oid); err != nil || !ok {
+				t.Error(how, "after:", ok, err)
+			}
 		}
 	})
 }
