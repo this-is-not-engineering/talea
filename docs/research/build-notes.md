@@ -55,6 +55,10 @@ Found while the code was written, from 2026-12-29 on. Each line is a place where
 | `events.md`, follow, step 3 | A source whose refs are all skipped is not covered. It would delete every branch here. | Treated as empty, the follow stops |
 | `internal.proto` | The hooks are defined as gRPC. | JSON over the unix socket, without a generated client |
 | `checks.md` | `land` as a dry run says to wait for checks that it did not request. | Open, low |
+| `git-side.md`, "SSH details" | No limit for connections that have logged in, for each account or in total, and none for an idle one. It stays open after its key is revoked, but can run nothing. | Open, medium |
+| `git-side.md`, "The door", over SSH | With protocol 0 or 1 a slow reader keeps a slot for up to 10 minutes between rounds. | Open |
+| `git-side.md`, "The door", over SSH | "Within a pack 60 s" cannot be applied as written: the server does not see where the pack ends. No limit is given for the first request of a fetch. | A cut only before `pre-receive`; 10 minutes |
+| `git-side.md`, "SSH details" | "At most 10 open channels" does not say when a channel ends. | When both sides have closed it |
 
 ## Settled in the code
 

@@ -2,7 +2,7 @@
 
 An open source-control server, written in Go, for teams where people and AI agents work in the same repositories. It is meant as a base that forge products can be built on, as GitHub and GitLab were built on git.
 
-**Status: under construction. A server of one machine runs and does what steps 1 to 3 of the plan build: an agent can create, read and land changesets, a stock `git` can clone, fetch and push over HTTPS, and `tal import` brings in a git repository. A branch can require checks. There is no git over SSH yet.** [Try it](#try-it).
+**Status: under construction. A server of one machine runs and does what steps 1 to 3 of the plan build: an agent can create, read and land changesets, a stock `git` can clone, fetch and push over HTTPS and SSH, and `tal import` brings in a git repository. A branch can require checks.** [Try it](#try-it).
 
 ## What it will be
 
@@ -67,7 +67,7 @@ tal land ana/shop $id
 tal log ana/shop
 tal diff ana/shop main
 
-# A third change, with a stock git. The committer must be an address of ana.
+# A third change, with a stock git.
 login='!f() { echo username=ana; echo "password=$TAL_TOKEN"; }; f'
 git -C $d/shop config credential.helper "$login"
 git -C $d/shop config user.name ana
@@ -91,6 +91,8 @@ tal backup --config $d/tal.json $d/backups
 kill $server
 wait $server
 ```
+
+For git over SSH, set `"ssh_addr": "127.0.0.1:8022"` in `tal.json`, register a key with `tal ssh-key add <file.pub>` and use `ssh://git@127.0.0.1:8022/ana/shop.git`.
 
 `tal help` lists all commands. The other operations, such as `repo_create` above, have no command yet and are called on `/v1`.
 
