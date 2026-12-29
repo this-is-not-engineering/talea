@@ -143,7 +143,7 @@ func TestRemovalOneWriterAtTheSwitch(t *testing.T) {
 		made, err := s.RemovalCreate(ctx, ana, RemovalCreateInput{Repo: "ana/app", Literals: []RemovalLiteral{{Find: secret}}})
 		must(t, err)
 		id := made.RemovalID
-		_, _, err = s.RemovalScan(ctx, id)
+		err = s.RemovalScan(ctx, id, nil)
 		must(t, err)
 		got, err := s.RemovalGet(ctx, ana, RemovalRef{id})
 		must(t, err)
@@ -207,7 +207,7 @@ func TestRemovalHold(t *testing.T) {
 			Literals: []RemovalLiteral{{Find: secret, KeepOut: &keep}}})
 		must(t, err)
 		id := made.RemovalID
-		_, _, err = s.RemovalScan(ctx, id)
+		err = s.RemovalScan(ctx, id, nil)
 		must(t, err)
 		got, err := s.RemovalGet(ctx, ana, RemovalRef{id})
 		must(t, err)
@@ -341,6 +341,43 @@ func TestRemovalForkLeaks(t *testing.T) {
 		p := &RemovalPlan{Paths: []PlanPath{{Path: "s", Versions: 3, Repos: []string{"ana/app", "ana/copy"}}}}
 		if n := p.only([]string{"ana/app"}).Paths[0].Versions; n != 0 {
 			t.Error("versions of the whole pool:", n)
+		}
+	})
+}
+
+// Git opens where nothing changes before the scan is over: a job that dies in
+// between does it again (removal.md, "Step 4: the scan").
+func TestRemovalScanOpensBeforeReady(t *testing.T) {
+	eachStore(t, func(t *testing.T, s *Store) {
+		f := newForks(t, s)
+		serverAdminAccount(t, s, ana)
+		made, err := s.RemovalCreate(ctx, ana, RemovalCreateInput{Repo: "ana/app",
+			Literals: []RemovalLiteral{{Find: "leaked-and-in-no-content-at-all"}}})
+		must(t, err)
+		id := made.RemovalID
+		crash := errors.New("crash")
+		opened := 0
+		open := func(end error) func([]format.RowID, []format.GitID) error {
+			return func(clean []format.RowID, _ []format.GitID) error {
+				for _, repo := range clean {
+					must(t, s.RemovalOpenClean(ctx, id, repo))
+					opened++
+				}
+				return end
+			}
+		}
+		if err := s.RemovalScan(ctx, id, open(crash)); !errors.Is(err, crash) {
+			t.Fatal(err)
+		}
+		if phase := one[string](t, s, `SELECT phase FROM removals WHERE removal_id=$1`, id[:]); phase != "scan" {
+			t.Fatal("phase", phase)
+		}
+		must(t, s.RemovalScan(ctx, id, open(nil)))
+		if closed := one[int](t, s, `SELECT count(*) FROM removal_repos WHERE removal_id=$1 AND state='closed'`, id[:]); closed != 0 || opened == 0 {
+			t.Error(closed, "closed", opened, "opened")
+		}
+		if mode := one[string](t, s, `SELECT mode FROM repos WHERE repo_id=$1`, f.app[:]); mode != "normal" {
+			t.Error("mode", mode)
 		}
 	})
 }

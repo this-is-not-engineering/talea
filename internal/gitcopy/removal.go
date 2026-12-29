@@ -53,11 +53,13 @@ func (c *Copies) Removal(ctx context.Context, j *store.Job) (time.Duration, erro
 }
 
 func (c *Copies) removalScan(ctx context.Context, id format.RowID) error {
-	clean, old, err := c.Store.RemovalScan(ctx, id)
-	if err != nil {
-		return err
-	}
 	// Git opens at once where nothing changes: only drafts, or nothing at all.
+	return c.Store.RemovalScan(ctx, id, func(clean []format.RowID, old []format.GitID) error {
+		return c.openClean(ctx, id, clean, old)
+	})
+}
+
+func (c *Copies) openClean(ctx context.Context, id format.RowID, clean []format.RowID, old []format.GitID) error {
 	for _, repo := range clean {
 		release, err := c.Maintenance(ctx, repo)
 		if err != nil {

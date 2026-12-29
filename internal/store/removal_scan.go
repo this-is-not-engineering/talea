@@ -471,13 +471,15 @@ func (s *Store) reachedBy(ctx context.Context, repo format.RowID, g *graph) (map
 // ErrEarlier says that another removal of the pool runs first.
 var ErrEarlier = fmt.Errorf("%w: an earlier removal of the pool runs first", db.ErrUnavailable)
 
-// RemovalScan is the job removal_scan. It gives the repositories that have no
+// RemovalScan is the job removal_scan. open gets the repositories that have no
 // affected changeset, and the git ids that their copies must not have before
-// they open again.
-func (s *Store) RemovalScan(ctx context.Context, id format.RowID) (clean []format.RowID, old []format.GitID, err error) {
+// they open again. It runs before the phase is ready: after a crash the job
+// does it once more.
+func (s *Store) RemovalScan(ctx context.Context, id format.RowID,
+	open func(clean []format.RowID, old []format.GitID) error) error {
 	j, err := s.loadJob(ctx, id)
 	if err != nil || !j.open() || j.phase != "scan" {
-		return nil, nil, err
+		return err
 	}
 	// A restore runs its files one after the other: each rewrites what the one
 	// before it left.
@@ -485,40 +487,42 @@ func (s *Store) RemovalScan(ctx context.Context, id format.RowID) (clean []forma
 		var earlier int
 		if err := s.db.Read.QueryRowContext(ctx, `SELECT count(*) FROM removals WHERE pool_id=$1 AND state='running'
 			AND (started_at<$2 OR started_at=$2 AND removal_id<$3)`, j.pool[:], j.startedAt.Int64, j.id[:]).Scan(&earlier); err != nil {
-			return nil, nil, err
+			return err
 		}
 		if earlier > 0 {
-			return nil, nil, ErrEarlier
+			return ErrEarlier
 		}
 	}
 	start := now() - scanSlack
 	if err := s.search(ctx, j, 0); err != nil {
-		return nil, nil, err
+		return err
 	}
 	targets, all, err := s.targetSet(ctx, s.db.Read, j.id)
 	if err != nil {
-		return nil, nil, err
+		return err
 	}
 	g, err := s.graph(ctx, j.pool)
 	if err != nil {
-		return nil, nil, err
+		return err
 	}
 	tags, err := poolTags(ctx, s.db.Read, j.pool)
 	if err != nil {
-		return nil, nil, err
+		return err
 	}
 	changed, tagged, err := s.affected(ctx, j.pool, g, tags, targets)
 	if err != nil {
-		return nil, nil, err
+		return err
 	}
 	repos, err := removalRepos(ctx, s.db.Read, j.id)
 	if err != nil {
-		return nil, nil, err
+		return err
 	}
 	plan, reach, err := s.removalPlan(ctx, j, g, tags, targets, changed, tagged, repos)
 	if err != nil {
-		return nil, nil, err
+		return err
 	}
+	var clean []format.RowID
+	var old []format.GitID
 	for i, x := range repos {
 		// A path or a literal that the whole repository hides stays hidden.
 		if x.state == "closed" && !j.whole && !reach[i] {
@@ -531,11 +535,17 @@ func (s *Store) RemovalScan(ctx context.Context, id format.RowID) (clean []forma
 	for t := range tagged {
 		old = append(old, tags[t].git)
 	}
+	// A restore does not wait for removal_start, and opens with its own phase.
+	if j.state != "running" && open != nil {
+		if err := open(clean, old); err != nil {
+			return err
+		}
+	}
 	plan2 := planID(all, repos)
 	j.p.Plan, j.p.Since, j.p.Scanned = plan, start, nil
 	position, err := json.Marshal(j.p)
 	if err != nil {
-		return nil, nil, err
+		return err
 	}
 	err = s.update(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `UPDATE removals SET phase='ready', position=$1, plan_id=$2, last_error=NULL
@@ -547,10 +557,7 @@ func (s *Store) RemovalScan(ctx context.Context, id format.RowID) (clean []forma
 		}
 		return s.begin(ctx, tx, j.removalRow, nil, repos)
 	})
-	if j.state == "running" {
-		clean = nil
-	}
-	return clean, old, err
+	return err
 }
 
 // RemovalOpenClean opens a repository that the removal does not change, while
@@ -558,7 +565,7 @@ func (s *Store) RemovalScan(ctx context.Context, id format.RowID) (clean []forma
 func (s *Store) RemovalOpenClean(ctx context.Context, removal, repo format.RowID) error {
 	err := s.removalTx(ctx, func(tx *sql.Tx) error {
 		r, err := readRemoval(ctx, tx, removal)
-		if err != nil || !r.open() || r.phase != "ready" {
+		if err != nil || !r.open() || r.phase != "scan" {
 			return err
 		}
 		return s.openRepo(ctx, tx, removal, repo)

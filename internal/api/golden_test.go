@@ -415,7 +415,7 @@ func TestGolden(t *testing.T) {
 		v1("file_read-blocked", e.ana, "file_read", `{"repo":"ana/leaked","files":[{"path":"key.txt"}]}`)
 		var id format.RowID
 		e.must(id.UnmarshalText([]byte(vars["removal"])))
-		_, _, err = e.a.Store.RemovalScan(ctx, id)
+		err = e.a.Store.RemovalScan(ctx, id, nil)
 		e.must(err)
 		out = v1("removal_get", e.ana, "removal_get", `{"removal_id":"$removal"}`)
 		vars["plan"] = text(out, "plan_id")
