@@ -10,10 +10,10 @@ Found while the code was written, from 2026-12-29 on. Each line is a place where
 | `access.md`, "Tokens" | A narrow token learns from `token_create` which private repositories its account can read. | Open |
 | `access.md`, "Erase a person" | An erased account that is enabled again gets its old tokens back. | Open |
 | `access.md`, "Operations" | `principal_admin` can add an address to an account with `server_admin`. | Open |
-| `format.md`, "Rewriting" | The name `erased-<token>` can make a path longer than 2,048 bytes. | Open, step 5 |
+| `format.md`, "Rewriting" | The name `erased-<token>` can make a path longer than 2,048 bytes. | Open |
 | `format.md`, "When `GitTree` is set" | A new changeset cannot carry a tree that differs from its parent only in form, so such an imported commit gets a wrong git id. | The received tree is stored and `git_tree_fix` written; git ids stay equal |
 | `format.md` with `storage.md` | An import may keep a committer time that is negative or unreadable. No rule says what `committed_at` is then. | Unreadable is 0, negative is kept, too large is cut to the limit |
-| `format.md`, "Creating a changeset", step 6 | After an erasure, a row is found only by its git id. New trees and contents may then have no owner. | Open, step 5 |
+| `format.md`, "Creating a changeset", step 6 | After an erasure, a row is found only by its git id. New trees and contents may then have no owner. | Open |
 | `format-vectors.json`, `erased` | It renames one path, while `removal.md` names a component. The bytes of the new content are missing, so four tree ids cannot be checked. | Open, before the freeze |
 | `large-files.md` with `quality.md` | The rules for pointers refuse three forms that git-lfs accepts. The fuzz target wants the same verdict. | The rules of `large-files.md` |
 | `quality.md`, freeze | A new entry in a JSON list also changes the line before it. | Open, before the freeze |
@@ -42,10 +42,10 @@ Found while the code was written, from 2026-12-29 on. Each line is a place where
 | `import.md`, "Large repositories" | `cat-file` and `ls-remote` of the converter have no memory limit. | Open |
 | `access.md`, path rules | A protected tag counts as reached, so a new protected branch from its history skips the path check. | Open |
 | `events.md` | A change of a grant writes no event. | Open |
-| `access.md`, "SSH keys" | No proof that the person has the private key. Whoever registers the public key of somebody else first gets that person's SSH sessions in the own account. | Open |
 | `access.md`, "SSH keys" | A revoked or expired key cannot be registered again for 400 days. A git-lfs token can live one hour longer than its key. | Open |
 | `git-side.md` and `servers.md`, memory | The limit of memory for requests is for each account. Many accounts or addresses together have none. A pack of millions of objects is listed in memory before a limit counts it. | Open, medium |
-| `checks.md`, "Data" | Runner A loses its lease, B takes the check and reports `fail`; a late `pass` of A replaces it and the branch can move. | As the design says. Open, medium |
+| `checks.md`, "States" | After two claims, only the last claimer may replace a reported `fail` with `pass`. The row keeps no earlier claimer, so a product that never claimed is refused too. It needs a column. | As the design says now. Open, low |
+| `checks.md`, test 10 | Not run with `tal runner` of the code: no Docker daemon. `job.sh` and the isolation were tried only with the prototype of 2026-12-27. | Open, before first use |
 | `servers.md`, "Repack and prune", with `events.md` | A push that renames a branch beside a full repack can leave the git copy without its objects. The rows keep them, so the copy can be built again. | Open, medium |
 | `servers.md`, "Repack and prune" | Nothing protected a running clone, push or import from a prune. | A full repack waits for the runs before it |
 | `git-side.md`, "Security" | Who may push can learn whether the shared store has an object: git answers for unknown ids before the hook. | Open, low |
@@ -53,7 +53,7 @@ Found while the code was written, from 2026-12-29 on. Each line is a place where
 | `events.md`, follow, step 3 | A source whose refs are all skipped is not covered. It would delete every branch here. | Treated as empty, the follow stops |
 | `internal.proto` | The hooks are defined as gRPC. | JSON over the unix socket, without a generated client |
 | `checks.md` | `land` as a dry run says to wait for checks that it did not request. | Open, low |
-| `git-side.md`, "SSH details" | No limit for connections that have logged in, for each account or in total, and none for an idle one. It stays open after its key is revoked, but can run nothing. | Open, medium |
+| `git-side.md`, "SSH details" | An account has 20 logged-in connections and each of its agents 10, so two agents can leave their owner none. | As the design says now. Open, low |
 | `git-side.md`, "The door", over SSH | With protocol 0 or 1 a slow reader keeps a slot for up to 10 minutes between rounds. | Open |
 | `git-side.md`, "The door", over SSH | "Within a pack 60 s" cannot be applied as written: the server does not see where the pack ends. No limit is given for the first request of a fetch. | A cut only before `pre-receive`; 10 minutes |
 | `git-side.md`, "SSH details" | "At most 10 open channels" does not say when a channel ends. | When both sides have closed it |
@@ -63,7 +63,20 @@ Found while the code was written, from 2026-12-29 on. Each line is a place where
 | `merging.md`, "The stable name of a change" | A move that brings a merge reads the whole old history under the lock of the pool while a change is open: 30 to 96 ms with 600 merges. | Open. Measure before large monorepos |
 | `access.md`, "The source can disappear", with `events.md`, visibility | When a public source turns private, the owner of a public fork loses `repo_admin` on it and can no longer archive or delete it. | As the design says. To decide |
 | `checks.md`, "Changesets of a fork" | A refused `land` with `source_repo` and `how=merge` leaves the changeset of a private fork as a draft that readers of the target can read. | As the design says, on purpose. To decide |
-| `access.md`, "First token" | Before sign-in, the first operator has no token for the own account that can use `as`. | As the design says |
+| `access.md`, "First token" | On a server without sign-in, the first operator has no token for the own account that can use `as`. | As the design says |
+| `access.md`, "People: `tal login`" | Without a keychain `tal login` refuses, also with `--device`, so a machine without a desktop session gets no sign-in. | As the design says now. To decide |
+| `access.md`, "Sign-in" | No operation lists identities, and removing one does not end the tokens issued with it. | Open |
+| `access.md`, "`token_exchange`" | A provider that fails is asked again by each request. Only the limits per address bound this. | Open, low |
+| `removal.md` with `quality.md`, "The rules" | `tal verify` has no `copy_refs` and no `copy_objects`. | Open, medium |
+| `removal.md`, "Operations" | `removal_list` checks the rights of each removal one by one. | Marked `shortcut:` in the code |
+| `removal.md`, "Snapshots, backups and restore" | A restore closes only the repositories that its file names. | As the design says now. A review found no leak |
+| `removal.md`, "Step 3: the block" | A merge during a block answers 503 without the id of the removal. | Open, low |
+| `removal.md`, "Step 4: the scan" | The name of an empty directory is not found. | As the design says now. Open, low |
+| `removal.md`, "Tests that prove it" | Tests 2 and 16 and parts of 4, 5, 8, 11, 12 and 14 are not written; see the end of that file. | Open, before first use |
+| `events.md`, "Phase B: one run" | `problem` is cut to 4 KiB, so after a removal `follow_get` cannot list every ref that needs `overwrite`. | As the design says now. Open, medium |
+| `events.md`, "Phase B: one run" | LFS objects are uploaded one at a time. A ref that is held back still uses up its `overwrite`. | As the design says now. Open, low |
+| `events.md`, "Living beside another forge" | Nothing ran against a real forge or LFS server, and `tal follow start` and `switch` did not run to their end against a forge. | Open, before first use |
+| `quality.md`, the workflow | With `-race`, `internal/store` took 630 s and `cmd/tal` 1,486 s on a shared machine, above Go's default limit of 10 minutes for a package. | The step has no `-timeout`; `CONTRIBUTING.md` says `-timeout 30m` |
 | `large-files.md`, "The pointer rule" | `land` and `changeset_combine` inside one repository do not check pointers. | As the design says. Open, low |
 | `large-files.md`, "How an agent writes a large file" | No rule for `from` that copies an ordinary file onto an LFS path. | It is copied as it is, so history gets the file and no pointer |
 | `large-files.md`, "Limits", with `access.md` | Each LFS batch and download counts for `calls_per_minute`, so a large clone may meet the limit. Not tried. | As the design says |

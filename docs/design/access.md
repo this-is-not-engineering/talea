@@ -41,7 +41,7 @@ These names are reserved, because they are paths of the server or would mislead:
 
 **Rename.** `principal_set` with `new_name` is one transaction. It locks the repositories of this owner in the order of `repo_id`, then the account row. It changes the name, `repos.owner` and the dotted names below it, and inserts a `retired` row for each old name. `repo_create`, `repo_fork` and `repo_rename` read the owner's row `FOR KEY SHARE` in their own transaction. Without that, a repository made at the same moment keeps a name that no account has. SQLite has one writer and needs nothing.
 
-**Erase a person.** Accounts are never deleted, only disabled, because history points to them. `principal_set` with `erase` disables the account, renames it to `gone-<8 hex digits>`, empties `display`, and deletes its emails and identities. The names in its `retired` rows become `erased:<SHA-256 of the name in hex>`. A new account may not take a name whose hash is there. So a stranger cannot take over old clone URLs, and nobody reads the name in the table. Someone who has the database can still test a guess. The name in commits and in `access_changes` is text; the removal takes it out (`removal.md`).
+**Erase a person.** Accounts are never deleted, only disabled, because history points to them. `principal_set` with `erase` disables the account, renames it to `gone-<8 hex digits>`, empties `display`, and deletes its emails and identities. The rows in `access_changes` stay, with the addresses, the subjects of the identity provider and the names that they hold. The names in its `retired` rows become `erased:<SHA-256 of the name in hex>`. A new account may not take a name whose hash is there. So a stranger cannot take over old clone URLs, and nobody reads the name in the table. Someone who has the database can still test a guess. The name in commits and in `access_changes` is text; the removal takes it out (`removal.md`).
 
 **Who an agent acts for** needs no extra column in the log rows: `principal_id` names the agent, and its owner is fixed. **Model, workflow and run** are one free text, `tokens.label`, at most 200 bytes, for example `model=x workflow=triage run=812`. The server copies it to `acting_for` in `origins` and `ref_moves`. It is a claim of whoever made the token. No rule reads it.
 
@@ -264,7 +264,7 @@ One word exists only in scopes: `credentials`. It allows SSH keys, email changes
 
 Every token expires, and none outlives its parent unless the parent has `credentials`. A token made with `as` never does, also not then. **Rotation** is two calls: create the new one, then revoke the old one; both work in between. There is no renewal call.
 
-**Child tokens.** A token made from another one stores `parent_id`. Every request checks the scope of **each** token up the chain, at most 4. The server therefore never has to prove that one scope is inside another, which is hard to get right. A child that asks for more simply gets nothing more. `for` in `token_create` names the caller itself, an agent that the caller owns, or a service that the caller administers. Only `server_admin` can name another person, or a service without an owner; until sign-in exists (step 5) that is how people get their tokens. So an agent can make narrower tokens for its helpers, under its own name, and can never make one in the name of its owner. A token that `for` makes for another account has no parent if that account is a service or a person: it must survive the token of whoever made it. Every other token has one: a token for the caller's own account, also when the caller is a service; a token for the caller's agent; and a token made with `as`.
+**Child tokens.** A token made from another one stores `parent_id`. Every request checks the scope of **each** token up the chain, at most 4. The server therefore never has to prove that one scope is inside another, which is hard to get right. A child that asks for more simply gets nothing more. `for` in `token_create` names the caller itself, an agent that the caller owns, or a service that the caller administers. Only `server_admin` can name another person, or a service without an owner; that is how a person gets a token on a server without sign-in. So an agent can make narrower tokens for its helpers, under its own name, and can never make one in the name of its owner. A token that `for` makes for another account has no parent if that account is a service or a person: it must survive the token of whoever made it. Every other token has one: a token for the caller's own account, also when the caller is a service; a token for the caller's agent; and a token made with `as`.
 
 **Token for git-lfs.** A person who uses SSH needs a token for the HTTPS side of git-lfs (`large-files.md`). The server makes one for the account of the key, with `ssh_key_id` and no parent. Its scope is one repository with `read`, or `read` and `write`. The scope and the revocation of the key, and those of the token that registered the key, count as well.
 
@@ -302,23 +302,25 @@ The complete file is in `servers.md`. This part reads `public_url` and owns two 
 }
 ```
 
-Only the operator can add an issuer, because the server fetches its keys. At start the server refuses a URL that is not `https`, and an `mcp_audience` equal to one of the client ids. A repository administrator can only choose among these issuers.
+Only the operator can add an issuer, because the server fetches its keys. At start the server refuses a URL that is not `https` or has a user, a query or a fragment, a URL that stands twice, an empty client id, and an `mcp_audience` equal to one of the client ids or to `public_url`. A repository administrator can only choose among these issuers.
 
 ### `token_exchange`
 
-Input: `token`, and optional `as`, `scope`, `label`, `seconds`. It needs no authentication. The input is at most 16 KiB.
+Input: `token`, and optional `as`, `scope`, `label`, `seconds`. It needs no authentication. The input is at most 16 KiB. `scope` together with `as` is `invalid`.
 
 1. Read `iss` from the token without trusting it. Find the configured issuer with exactly that text. If there is none, answer `denied`.
-2. Verify with `github.com/coreos/go-oidc/v3`: signature with a key from the issuer, algorithm RS256 or ES256, `iss`, `exp` (with 60 seconds of tolerance through `Config.Now`), `nbf`. Never `none` and never HS256.
-3. **Without `as`, a person.** The issuer must have `people`. `aud` must contain `client_id` or one of `web_clients`; `azp`, if present, must be one too. `iat` must be at most 10 minutes old.
-4. Look up (`iss`, `sub`) in `identities`. If it is missing and `sign_up` is off, answer `denied`: "no account; ask the operator". If it is on, create the person, the row and the two grants in one transaction. `display` is the claim `name` without the characters that are not allowed.
+2. Verify with `github.com/coreos/go-oidc/v3`: signature with a key from the issuer, algorithm RS256 or ES256, `iss`, `exp` (with 60 seconds of tolerance through `Config.Now`), `nbf`; `iat` at most 60 seconds ahead. Never `none` and never HS256. If the keys cannot be fetched, the answer is `unavailable`.
+3. **Without `as`, a person.** The issuer must have `people`. `aud` must contain `client_id` or one of `web_clients`; `azp`, if present, must be one too. `aud` must not contain `mcp_audience`: an access token for `/mcp` has less than a login and must not become one. `iat` must be at most 10 minutes old, with 60 seconds of tolerance.
+4. Look up (`iss`, `sub`) in `identities`; `sub` has at most 255 bytes. Only a person that is not disabled signs in. If the row is missing and `sign_up` is off, answer `denied`: "no account; ask the operator". If it is on, create the person, the row and the two grants in one transaction. `display` is the claim `name` without the characters that are not allowed.
 5. If `email_verified` is true and the address is free, insert it in `emails`. An address that belongs to someone else is left alone. **An email never selects an account**; only (`iss`, `sub`) does.
-6. **With `as`, a CI job.** `as` names a service. `aud` must be exactly `public_url`. Take the service's rows in `trusts` for this issuer. One row must match: each claim it lists is in the token with exactly that text. No row: `denied`, with the same text as for an unknown service.
-7. Insert the token row and return the text, the account name and the expiry. A person's token gets the asked `scope`, or `null`. A job's token gets `trusts.scope`.
+6. **With `as`, a CI job.** `as` names a service. `aud` must be exactly `public_url`. Take the service's rows in `trusts` for this issuer, oldest first. The first row that matches counts: each claim it lists is in the token with exactly that text. No row: `denied`, with the same text as for an unknown service.
+7. Insert the token row and return the text, its id, the account name and the expiry. A person's token gets the asked `scope`, or `null`. A job's token gets `trusts.scope`. Write the call to `access_changes`, with the issuer and `sub`, without the token.
 
-The library fetches the issuer's keys again for every token it cannot verify. In a probe 50 forged tokens caused 14 requests to the issuer. A small `http.RoundTripper` that answers a repeated fetch from memory for one minute reduced it to 1. The server uses it. A key that the issuer changed is then accepted up to one minute late.
+The library fetches the issuer's keys again for every token it cannot verify. In a probe 50 forged tokens caused 14 requests to the issuer. A small `http.RoundTripper` that answers a repeated fetch from memory for one minute reduced it to 1. The server uses it. A key that the issuer changed is then accepted up to one minute late. Only a good answer is remembered. A provider that fails is asked again by the next request, and requests that wait at the same moment share one fetch.
 
 The new name comes from `preferred_username`, else from the part of the email before `@`, else `user-` and 6 random letters. Letters that are not allowed are dropped. A taken or reserved name gets `-2`, `-3` and so on.
+
+**An account that exists** gets its sign-in with `identity_set` (`tal identity set <account> --issuer <url> --subject <sub>`), also where `sign_up` is off. Only `server_admin` may call it, because whoever holds the identity is the account; adding needs `credentials`. The issuer must be a configured one, the account a person, and an identity of another account is `conflict`. Removing an identity does not end the tokens that were already issued. No operation lists identities.
 
 ### People: `tal login`
 
@@ -327,7 +329,9 @@ The new name comes from `preferred_username`, else from the part of the email be
 - With a browser: it listens on `127.0.0.1` with a random port, opens the provider's page, and takes the code with PKCE (S256) and `state`.
 - Without one, or with `--device`: the device flow. It prints a short code and a URL and waits.
 
-Either way `tal` receives an ID token, calls `token_exchange`, and keeps only our token, in the system's keychain, in an entry for this host. It registers itself as git's credential helper. Our server never sees the provider's code, refresh token or password. With a provider that offers neither flow, the operator makes the token with `token_create`.
+Either way `tal` receives an ID token, calls `token_exchange`, and keeps only our token, in the system's keychain, in an entry for this scheme and host, with the token id, the account and the issuer. It makes itself git's only credential helper for this address, in the global configuration. `tal logout` ends the token and removes the entry and the helper. Our server never sees the provider's code, refresh token or password.
+
+`tal login [<url>] [--device] [--issuer <url>]`: `--issuer` is needed when the server has several issuers for people. The keychain is `secret-tool` on Linux and `security` on macOS. Without one, `tal login` refuses before the sign-in, also with `--device`, and says to set `TAL_TOKEN`. With a provider that offers neither flow, the operator makes the token with `token_create`.
 
 This is the only sign-in that needs `tal`. A person who uses only git can get a token from the forge product's web page, or from the operator.
 
@@ -352,9 +356,9 @@ This follows the MCP authorization specification of revision 2026-07-28.
 
 - A call without a token gets 401 with `WWW-Authenticate: Bearer resource_metadata="…", scope="read"`.
 - **Audience.** The access token must be a signed JWT from that issuer, with `mcp_audience` in `aud` and an `exp` at most 24 hours ahead. An access token that is not a JWT is refused. The token is used here and never sent on.
-- **Account.** (`iss`, `sub`) selects the person, as in step 4. `acting_for` becomes `oauth client <client_id or azp>`.
+- **Account.** (`iss`, `sub`) selects the person. It never signs anyone up, or a client that still holds a token would undo an erasure: without an identity the answer is 401. At an issuer without `people`, only `identity_set` links a person. `acting_for` becomes `oauth client <client_id or azp>`.
 - **Scopes** are the right names `read`, `write`, `land` and `check_request`. They become one scope item on `server`, with all refs and all paths. Other words are ignored. A token with none of the four can do nothing. Administration is never possible through such a token.
-- **Step-up.** Before the MCP library runs, a small handler reads the tool name from the `Mcp-Name` header and compares the tool's right with the scopes. If one is missing it answers 403 with `error="insufficient_scope"`, `scope="…"` and `resource_metadata`. The library checks that the header and the body name the same tool. This answer is only for a missing **scope**. A person who lacks the **right** gets a normal `denied` result, because a new token would not help.
+- **Step-up.** Before the MCP library runs, a small handler reads the tool name from the `Mcp-Name` header, or without it from the body of a `tools/call`, and compares the tool's right with the scopes. If one is missing it answers 403 with `error="insufficient_scope"`, `scope="…"` and `resource_metadata`. The library checks that the header and the body name the same tool. This answer is only for a missing **scope**. A person who lacks the **right** gets a normal `denied` result, because a new token would not help.
 - **Client registration** is between the client and the provider: a client id document, or a client registered by hand. Dynamic registration is deprecated in this revision. Our server takes no part.
 - Without an `mcp_audience`, the 401 is a plain `Bearer` and there is no metadata document. The client is set up with a `tal_…` token in its header. This also covers providers that cannot put our URL in `aud`.
 
@@ -369,6 +373,9 @@ tal trust add acme.deploy --issuer https://token.actions.githubusercontent.com \
 ```
 
 The job asks its CI for an ID token with the audience `https://tal.example`, and calls `token_exchange` with `as: "acme.deploy"`.
+
+- `tal trust add`, `tal trust remove` and `tal trust list <service>` are `trust_set` and `trust_list`. A second trust with the same service, issuer and claims replaces the first, and removing names these three. Adding needs `credentials` and a configured issuer.
+- A trust has 1 to 20 claims. Its scope is a list, as for a token, without `credentials`.
 
 - A trust must list one claim that names the project: `sub`, `repository_id`, `repository`, `project_id` or `project_path`. Else it is `invalid`. A public CI service signs for all its users, so a trust on `ref` alone would let every project in the world act as this service.
 - Values are compared as whole text. There is no wildcard.
@@ -423,6 +430,8 @@ It has no passwords, login page, sessions, consent page, second factor, password
 - *Pushed commits.* The committer address of each commit that this repository does not have yet must belong to the account that pushes. For an agent, its owner's addresses count as well. Two exceptions: the right `push_others`, and, in a fork, commits that the source already shows to this caller. The second one makes "update my fork" work without a special right.
 
 **SSH keys.** Accepted: `ssh-ed25519`, `ecdsa-sha2-nistp256`, their security-key forms, and RSA of at least 3072 bits. A key gets a scope like a token, stays bound to the scope and the revocation of the token that registered it (but not to its expiry), and lives 366 days at most. It needs `credentials`. One key belongs to one account, because the key alone says who connects. `authorized_keys` options are refused. The key is only for git; it is not used to judge signatures on people's commits.
+
+**Proof of the private key.** `ssh_key_add` also takes `proof`: the output of `ssh-keygen -Y sign -n talea-ssh-key`, with this key, over the line `talea ssh key of <account>@users.<host>`. So nobody can register the public key of another person and receive that person's connections. An `ssh-rsa` signature, which uses SHA-1, is refused. `tal ssh-key add <file.pub>` makes the proof with the private file beside it, or with `ssh-agent`. The limits of a connection are in [git-side.md](git-side.md), "SSH details".
 
 ## May this caller do this?
 
@@ -716,7 +725,7 @@ They belong to an account. A call of an agent counts for the agent and for its o
 - Over a limit: `rate_limited`, HTTP 429, with `Retry-After` for the first five. For the counted ones the text says what to remove. A refused move is different: it stays `checks_missing`, and `details.not_requested` names the checks that were not asked for.
 - The first five live in memory (`golang.org/x/time/rate`), in each server. Two servers therefore allow up to twice the number. A restart forgets them. That is enough to stop a loop, which is their purpose. The map holds at most 100,000 entries and drops the oldest.
 - The last three are a `SELECT count(*)` in the same transaction. A draft that exists already does not count again. Two calls at the same moment can pass the limit by one or two.
-- A call with a bad token, and `token_exchange`, count as calls without a token, for their address. Calls with a good token from the same address go on. An IPv6 address counts by its /64.
+- A call with a bad token, `token_exchange`, and an access token on `/mcp` while the keys of its issuer cannot be fetched, count as calls without a token, for their address. Calls with a good token from the same address go on. An IPv6 address counts by its /64.
 - Size limits for one request (files, paths, message, stack) belong to the parts that read them.
 
 ## Signatures of the server
@@ -768,12 +777,13 @@ All are `/v1` calls and `tal` subcommands. **None is an MCP tool**: an agent alm
 | `member_set` | `group`, `principal`, `remove` | row; `left` with `remove` | `repo_admin` on the group or on its owner, or `principal_admin`. A group that has a grant on `server`: only `server_admin`. | 2 |
 | `rule_set` | `repo`, `ref`, one of `protect`, `check` with `on_result?` (default false), (`path`, `principal`), `remove` | row, branches that it protects | `repo_admin` | 2 |
 | `rule_list` | `repo` | rows | `read` | 2 |
-| `ssh_key_add` | `public_key`, `scope?`, `label`, `seconds` | key id, fingerprint | oneself with `credentials`; `conflict` if the key is taken | 4 |
+| `ssh_key_add` | `public_key`, `proof`, `scope?`, `label`, `seconds` | key id, fingerprint | oneself with `credentials`; `conflict` if the key is taken | 4 |
 | `ssh_key_list`, `ssh_key_revoke` | `principal?` / `key_id` | rows | oneself, or `principal_admin` | 4 |
-| `token_exchange` | `token`, `as?`, `scope?`, `label?`, `seconds?` | text (once), account, expiry | none | 5 |
-| `trust_set`, `trust_list` | `service`, `issuer`, `claims`, `scope`, `remove` | row | `repo_admin` on the service's owner | 5 |
+| `token_exchange` | `token`, `as?`, `scope?`, `label?`, `seconds?` | text (once), id, account, expiry | none | 5 |
+| `trust_set`, `trust_list` | `service`, `issuer`, `claims`, `scope`, `remove` / `service` | row / rows | `repo_admin` on the service's owner, or `server_admin` if it has none; `credentials` to add | 5 |
+| `identity_set` | `principal`, `issuer`, `subject`, `remove` | the input | `server_admin`; `credentials` to add | 5 |
 
-**`left`.** A person who leaves may have made things that go on without them: tokens and trusts of services. Taking them out of a group, or disabling them, does not stop these. So both operations return them as `left`: the live tokens without a parent and the trusts of services whose `created_by` is this person. A token made with `as` has a parent and is not listed: it stops when its starter is disabled or loses `assume`. `member_set` looks at the services of this organisation, `principal_set` at all. The caller ends them with `token_revoke` and `trust_set`.
+**`left`.** A person who leaves may have made things that go on without them: tokens and trusts of services. Taking them out of a group, or disabling them, does not stop these. So both operations return them as `left`: the live tokens without a parent and the trusts of services whose `created_by` is this person. The answer has the trusts as `left_trusts`. A token made with `as` has a parent and is not listed: it stops when its starter is disabled or loses `assume`. `member_set` looks at the services of this organisation, `principal_set` at all. The caller ends them with `token_revoke` and `trust_set`.
 
 Plain `GET`, without a token: `/v1/sign_in` (step 5), `/v1/signing_keys` (step 1), the metadata document (step 5).
 
@@ -785,7 +795,7 @@ The code is one Go package, `access`, with the functions `Resolve`, `May`, `Path
 
 | Case | Outcome |
 |---|---|
-| The identity provider is down | No new sign-in and no new CI token. All existing `tal_` tokens work, because they need only our database. MCP access tokens work while the keys are in memory. |
+| The identity provider is down | No new sign-in and no new CI token. All existing `tal_` tokens work, because they need only our database. MCP access tokens work while the keys are in memory. Whatever needs a fetch gets `unavailable` (503). |
 | Crash during the first sign-in | One transaction: the account with its rows exists, or nothing. A second try works. |
 | Two first sign-ins of one person at once | The primary key of `identities` stops the second. It reads the row of the first and goes on. |
 | The answer of `token_create` is lost | A token exists that nobody knows. It expires. `token_list` shows it. The caller creates another. |
@@ -796,7 +806,9 @@ The code is one Go package, `access`, with the functions `Resolve`, `May`, `Path
 | A token is revoked while its write travels to another server | The home loads the token again and refuses. |
 | A new repository and a rename of its owner at once | One waits for the other. The repository has a name that exists. |
 | The signing key file is missing, and `signing_keys` has a row | The server does not start, and `tal admin init` makes no new key either. A silently new key would break verification for everyone. `tal admin key-new` makes one on purpose. |
-| The clocks differ | Outside tokens: 60 seconds for `exp` and `iat`; the library allows 5 minutes for `nbf`. Ours: none, they use our own clock. |
+| The clocks differ | Outside tokens: 60 seconds for `exp` and `iat`; 4 minutes for `nbf`. Ours: none, they use our own clock. |
+| An SSH key is revoked, or its account disabled, while a connection is open | The connection closes within 30 seconds. |
+| An SSH key expires while a command runs | The command goes on. The connection closes when no command runs. |
 
 ## Security
 
@@ -812,7 +824,7 @@ The code is one Go package, `access`, with the functions `Resolve`, `May`, `Path
 - **Name takeover.** Old names stay blocked, also after a person is erased, and scopes and grants hold ids.
 - **Trusting a team or a service of another organisation.** A grant to `acme.core` trusts whoever administers `acme`, because they choose its members and make its tokens. `grant_set` returns that owner.
 - **Guessing.** Tokens have 256 random bits. Wrong and unknown repositories give the same answer. Response times were not measured.
-- **The server fetches URLs** only from the configured issuers, over `https`, with a limit of 1 MiB and 10 seconds.
+- **The server fetches URLs** only from the configured issuers, over `https`, with a limit of 1 MiB and 10 seconds, and follows no redirect.
 - **Unicode.** Folding covers case and accents. It does not cover characters that old macOS file systems ignore. git's own check covers those for `.git` only.
 - **The operator** can do everything, with the database and the key. Nothing here protects against the operator.
 
@@ -880,3 +892,5 @@ The eight rules of this part for `tal verify`, from `account_name` to `one_signi
 **Read on 2026-12-27:** the MCP authorization pages of revision 2026-07-28 ([overview](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization), [discovery](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization/authorization-server-discovery), [registration](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization/client-registration), [security](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization/security-considerations)) and the [list of extensions](https://github.com/modelcontextprotocol/ext-auth); the ID token pages of [GitHub](https://docs.github.com/en/actions/reference/security/oidc) and [GitLab](https://docs.gitlab.com/ci/secrets/id_token_authentication/); [SLSA source requirements 1.2](https://slsa.dev/spec/v1.2/source-requirements); git's text on [`gpg.ssh.*`](https://raw.githubusercontent.com/git/git/master/Documentation/config/gpg.adoc). The GitHub, GitLab, SLSA and git pages were read through a summarising tool, not word by word.
 
 **Not checked.** No real identity provider and no real CI token. Which providers can put our URL in `aud`, and which offer the device flow: not looked up. The RFCs for token exchange (8693), the device flow (8628) and native apps (8252) were not opened; the two flows ran through the Go library. Also not run: the SSH server, security-key signatures, a real `moveRefs`, the tests 5, 6, 12 to 15, 18 and 19, and test 11 with a real push. Nobody measured whether response times leak something. All numbers under Limits and all token lifetimes are choices, not measurements. The minimum versions git 2.34 and OpenSSH 8.8 for the client come from documentation and memory; only git 2.43 with OpenSSH 9.6 ran.
+
+**Built (2026-12-29):** sign-in as Go code: `token_exchange` for persons and CI jobs, `trust_set`, `trust_list`, `identity_set`, `tal login` with both flows, `logout` and the git credential helper, access tokens on `/mcp`, and the proof of an SSH key. Tests ran with a fake provider over TLS, on both databases, on one machine. The keychain programs were stand-ins. Not run: a real identity provider or CI token, a real browser, `secret-tool`, the macOS keychain.
