@@ -206,8 +206,13 @@ func (f *fetched) get(r *http.Request) (int, http.Header, []byte, error) {
 	}
 	defer res.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(res.Body, fetchBytes+1))
-	if err == nil && len(body) > fetchBytes {
+	switch {
+	case err != nil:
+	case len(body) > fetchBytes:
 		err = errors.New("access: an issuer sent more than 1 MiB")
+	// A maintenance page of status 200 is a failure too, and not remembered.
+	case res.StatusCode == http.StatusOK && !json.Valid(body):
+		err = errors.New("access: an issuer sent no JSON")
 	}
 	return res.StatusCode, res.Header, body, err
 }
@@ -292,7 +297,7 @@ func (s *Issuers) verify(ctx context.Context, raw string) (*outside, error) {
 }
 
 func subjectForm(s string) bool {
-	return s != "" && len(s) <= maxSubject && utf8.ValidString(s) && !strings.ContainsRune(s, 0)
+	return s != "" && utf8.ValidString(s) && !strings.ContainsRune(s, 0)
 }
 
 // person is the account that (iss, sub) selects, made here if the issuer lets
@@ -412,6 +417,15 @@ func noteEmail(ctx context.Context, tx *sql.Tx, a *account, o *outside) error {
 	if err := lockAccount(ctx, tx, a.id); err != nil {
 		return err
 	}
+	// The account may have been erased while we waited.
+	var linked int
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM identities WHERE issuer = $1 AND subject = $2
+		AND principal_id = $3`, o.issuer.URL, o.subject, a.id[:]).Scan(&linked); err != nil {
+		return err
+	}
+	if linked == 0 {
+		return &Refused{"the identity was removed"}
+	}
 	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM emails WHERE principal_id = $1 AND is_primary = 1`,
 		a.id[:]).Scan(&primaries); err != nil {
 		return err
@@ -514,6 +528,10 @@ func (s *Issuers) checkPerson(o *outside) error {
 	if o.issuer.MCPAudience != "" && slices.Contains(o.aud, o.issuer.MCPAudience) {
 		return &Refused{"an access token for /mcp is no ID token"}
 	}
+	// The limit of the key of identities. A job is not stored there.
+	if len(o.subject) > maxSubject {
+		return &Refused{"sub is too long to be the identity of a person"}
+	}
 	if time.Since(o.issued) > freshIDToken+clockTolerance {
 		return &Refused{"iat is more than 10 minutes old or missing"}
 	}
@@ -601,15 +619,28 @@ func (s *Issuers) IdentitySet(ctx context.Context, tx *sql.Tx, c *Caller, in Ide
 	if !in.Remove && !c.Credentials {
 		return out, denied("a new identity needs a token that allows credentials")
 	}
-	if !utf8.ValidString(in.Issuer) || strings.ContainsRune(in.Issuer, 0) || !subjectForm(in.Subject) {
+	if !utf8.ValidString(in.Issuer) || strings.ContainsRune(in.Issuer, 0) || !subjectForm(in.Subject) || len(in.Subject) > maxSubject {
 		return out, invalid("an identity is a configured issuer and a subject of 1 to %d bytes", maxSubject)
 	}
 	a, err := accountByName(ctx, tx, in.Principal)
 	if err != nil {
 		return out, err
 	}
+	// An erasure that runs now ends first: nothing must stay behind it. The name
+	// no longer finds the account then.
+	if err := lockAccount(ctx, tx, a.id); err != nil {
+		return out, err
+	}
+	if a, err = accountByName(ctx, tx, in.Principal); err != nil {
+		return out, err
+	}
 	if a.kind != "person" {
 		return out, invalid("%s is not a person", a.name)
+	}
+	// As for a token in the owner's name: with an identity the agent would sign
+	// in as its owner. To remove one only takes access away.
+	if !in.Remove && c.Principal != a.id && c.For == a.id {
+		return out, denied("an agent cannot link an identity to its owner")
 	}
 	var id []byte
 	err = tx.QueryRowContext(ctx, `SELECT principal_id FROM identities WHERE issuer = $1 AND subject = $2`,

@@ -141,6 +141,12 @@ func TestTokenExchangeRefuses(t *testing.T) {
 			t.Errorf("%d fetches", n)
 		}
 		fetchAgain = 0
+		// The library may hand the fetch it just had to a call that follows at once.
+		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+			if _, err := s.Exchange(ctx, e.d, ExchangeInput{Token: f.Token(claims)}); err == nil {
+				break
+			}
+		}
 		e.exchange(s, ExchangeInput{Token: f.Token(claims)})
 	})
 }

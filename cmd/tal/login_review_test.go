@@ -62,3 +62,27 @@ func TestSignInAgainAtTerminal(t *testing.T) {
 		t.Error("not at the issuer of the sign-in:", err)
 	}
 }
+
+// An operator who replaces the only issuer breaks no sign-in in a command, which
+// has no --issuer. A person who names an issuer gets that one or none.
+func TestSignInAfterTheIssuerChanged(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"issuers":[{"url":"https://127.0.0.1:1/new","client_id":"tal"}]}`)
+	}))
+	defer server.Close()
+	bin := t.TempDir()
+	for _, program := range []string{"secret-tool", "security"} {
+		must(t, os.WriteFile(filepath.Join(bin, program), []byte("#!/bin/sh\n"), 0o700))
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	c, err := clientFor(server.URL, "")
+	must(t, err)
+	_, err = c.signIn(context.Background(), "https://127.0.0.1:1/old", false, false)
+	if err == nil || !strings.Contains(err.Error(), "/new/.well-known/") {
+		t.Error("the only issuer is not taken:", err)
+	}
+	_, err = c.signIn(context.Background(), "https://127.0.0.1:1/old", true, false)
+	if err == nil || !strings.Contains(err.Error(), "choose with --issuer") {
+		t.Error("another issuer than the named one:", err)
+	}
+}

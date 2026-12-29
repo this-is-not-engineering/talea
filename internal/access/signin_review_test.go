@@ -3,6 +3,7 @@ package access
 import (
 	"database/sql"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 	"sync"
@@ -14,13 +15,19 @@ import (
 	"github.com/this-is-not-engineering/talea/internal/taltest"
 )
 
-// flaky is an issuer whose keys cannot be fetched while down is set.
+// flaky is an issuer whose keys cannot be fetched while down is set, and which
+// shows a page instead of them while page is set.
 type flaky struct {
 	base http.RoundTripper
 	down atomic.Bool
+	page atomic.Bool
 }
 
 func (f *flaky) RoundTrip(r *http.Request) (*http.Response, error) {
+	if f.page.Load() && r.URL.Path == "/keys" {
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{},
+			Body: io.NopCloser(strings.NewReader("<html>maintenance</html>"))}, nil
+	}
 	if f.down.Load() && r.URL.Path == "/keys" {
 		return nil, errors.New("down")
 	}
@@ -129,23 +136,38 @@ func TestKeysCannotBeFetched(t *testing.T) {
 		s := signIn(t, f, true)
 		s = NewIssuers(s.list, publicURL, net)
 		token := func(sub string) string { return f.Token(map[string]any{"sub": sub, "aud": "tal"}) }
-		net.down.Store(true)
-		for range 2 {
-			if _, err := s.Exchange(ctx, e.d, ExchangeInput{Token: token("1")}); err == nil || errors.Is(err, ErrToken) || errors.Is(err, ErrDenied) {
-				t.Fatal("the provider is down:", err)
-			}
-		}
-		net.down.Store(false)
 		// Far within the minute. The library may hand the failure it just had to
 		// a call that follows at once.
-		var err error
-		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-			if _, err = s.Exchange(ctx, e.d, ExchangeInput{Token: token("1")}); err == nil || time.Now().After(deadline) {
-				break
+		back := func(after string) {
+			t.Helper()
+			var err error
+			for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+				if _, err = s.Exchange(ctx, e.d, ExchangeInput{Token: token("1")}); err == nil || time.Now().After(deadline) {
+					break
+				}
+			}
+			if err != nil {
+				t.Fatal("the provider is back after "+after+":", err)
 			}
 		}
-		if err != nil {
-			t.Fatal("the provider is back:", err)
+		for _, broken := range []struct {
+			what string
+			set  *atomic.Bool
+		}{
+			// A page of status 200 in place of the keys is a failure too.
+			{"a page", &net.page},
+			{"no answer", &net.down},
+		} {
+			// New, so that no keys are remembered.
+			s = NewIssuers(s.list, publicURL, net)
+			broken.set.Store(true)
+			for range 2 {
+				if _, err := s.Exchange(ctx, e.d, ExchangeInput{Token: token("1")}); err == nil || errors.Is(err, ErrToken) || errors.Is(err, ErrDenied) {
+					t.Fatal("the provider gives "+broken.what+":", err)
+				}
+			}
+			broken.set.Store(false)
+			back(broken.what)
 		}
 		e.noExchange("a subject of 256 bytes", ErrToken, s, ExchangeInput{Token: token(strings.Repeat("a", 256))})
 		e.exchange(s, ExchangeInput{Token: token(strings.Repeat("a", 255))})
@@ -239,6 +261,107 @@ func TestOnePrimaryEmail(t *testing.T) {
 			if primaries != 1 {
 				t.Fatal("round", round, "primary addresses:", primaries)
 			}
+		}
+	})
+}
+
+// An agent that may use server_admin links no identity to its owner: it would
+// sign in as the owner, which token_create refuses it.
+func TestIdentitySetNotOfOwner(t *testing.T) {
+	f := taltest.NewIssuer(t)
+	eachDB(t, func(e *env) {
+		s := signIn(t, f, false)
+		e.account("person", "ana")
+		bot := e.caller(e.create(e.root, TokenCreateInput{For: "operator.bot",
+			Scope: []ScopeItem{item("*", "server_admin", "credentials")}}).Token)
+		set := func(in IdentitySetInput) error {
+			return e.do(func(tx *sql.Tx) error { _, err := s.IdentitySet(ctx, tx, bot, in); return err })
+		}
+		in := IdentitySetInput{Principal: "operator", Issuer: f.URL, Subject: "1"}
+		if err := set(in); !errors.Is(err, ErrDenied) || e.count("identities") != 0 {
+			t.Error("its owner:", err)
+		}
+		// Another person is as for token_create: server_admin is enough.
+		in.Principal = "ana"
+		if err := set(in); err != nil {
+			t.Error("another person:", err)
+		}
+	})
+}
+
+// The limit of a subject is a limit of the key of identities: a CI job stores no
+// identity, and its subject names a repository and a branch.
+func TestJobWithALongSubject(t *testing.T) {
+	f := taltest.NewIssuer(t)
+	eachDB(t, func(e *env) {
+		s := signIn(t, f, false)
+		e.account("group", "acme")
+		e.account("service", "acme.deploy")
+		sub := strings.Repeat("a", 286)
+		for n, claim := range []map[string]string{{"repository_id": "7"}, {"sub": sub}} {
+			e.must(func(tx *sql.Tx) error {
+				_, err := s.TrustSet(ctx, tx, e.root, TrustSetInput{Service: "acme.deploy", Issuer: f.URL,
+					Claims: claim, Scope: []ScopeItem{item("*", "read")}})
+				return err
+			})
+			got := e.exchange(s, ExchangeInput{As: "acme.deploy", Token: f.Token(map[string]any{
+				"sub": sub, "aud": publicURL, "repository_id": "7"})})
+			if got.Account != "acme.deploy" {
+				t.Error(n, got.Account)
+			}
+		}
+	})
+}
+
+// A write about a person that runs while the person is erased leaves nothing
+// behind.
+func TestNothingStaysOfAnErasedPerson(t *testing.T) {
+	f := taltest.NewIssuer(t)
+	eachDB(t, func(e *env) {
+		s := signIn(t, f, false)
+		during := func(name string, write func() error) error {
+			done := make(chan error, 1)
+			e.must(func(tx *sql.Tx) error {
+				if _, err := PrincipalSet(ctx, e.d, tx, e.root, PrincipalSetInput{Name: name, Erase: true}); err != nil {
+					return err
+				}
+				go func() { done <- write() }()
+				time.Sleep(300 * time.Millisecond) // it reads before the erasure ends
+				return nil
+			})
+			return <-done
+		}
+		link := func(name, subject string) error {
+			return e.do(func(tx *sql.Tx) error {
+				_, err := s.IdentitySet(ctx, tx, e.root, IdentitySetInput{Principal: name, Issuer: f.URL, Subject: subject})
+				return err
+			})
+		}
+
+		e.account("person", "ana")
+		if err := during("ana", func() error { return link("ana", "1") }); !errors.Is(err, ErrNotFound) {
+			t.Error("identity_set:", err)
+		}
+		if n := e.count("identities"); n != 0 {
+			t.Error("identities:", n)
+		}
+
+		e.account("person", "bob")
+		if err := link("bob", "2"); err != nil {
+			t.Fatal(err)
+		}
+		claims := map[string]any{"sub": "2", "aud": "tal"}
+		e.exchange(s, ExchangeInput{Token: f.Token(claims)})
+		claims["email"], claims["email_verified"] = "bob@example.com", true
+		token := f.Token(claims)
+		if err := during("bob", func() error {
+			_, err := s.Exchange(ctx, e.d, ExchangeInput{Token: token})
+			return err
+		}); err == nil {
+			t.Error("signed in while erased")
+		}
+		if n := e.count("emails"); n != 0 {
+			t.Error("emails:", n)
 		}
 	})
 }

@@ -118,7 +118,7 @@ func login(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	k, err := c.signIn(ctx, *issuer, *device)
+	k, err := c.signIn(ctx, *issuer, *issuer != "", *device)
 	if err != nil {
 		return err
 	}
@@ -130,8 +130,9 @@ func login(ctx context.Context, args []string) error {
 }
 
 // signIn takes an ID token from the identity provider of the server, changes it
-// for our token, keeps that and makes git use it (access.md, "People").
-func (c *client) signIn(ctx context.Context, issuer string, device bool) (kept, error) {
+// for our token, keeps that and makes git use it (access.md, "People"). named:
+// the person chose issuer, so no other one takes its place.
+func (c *client) signIn(ctx context.Context, issuer string, named, device bool) (kept, error) {
 	var k kept
 	ctx, cancel := context.WithTimeout(ctx, loginTime)
 	defer cancel()
@@ -157,7 +158,7 @@ func (c *client) signIn(ctx context.Context, issuer string, device bool) (kept, 
 	var urls []string
 	for i, o := range offered.Issuers {
 		urls = append(urls, o.URL)
-		if o.URL == issuer || issuer == "" && len(offered.Issuers) == 1 {
+		if o.URL == issuer || !named && len(offered.Issuers) == 1 {
 			chosen = &offered.Issuers[i]
 		}
 	}
