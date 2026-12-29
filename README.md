@@ -1,5 +1,7 @@
 # Talea
 
+> Talea is Latin for a cutting used to grow a new plant.
+
 An open source-control server, written in Go, for teams where people and AI agents work in the same repositories.
 
 **Status: under construction. A server of one machine runs and does what steps 0 to 5 of the plan build, except `v1` of the protocol and the client package.** An agent can create, read and land changesets, a stock `git` can clone, fetch and push over HTTPS and SSH, and `tal import` brings in a git repository. A branch can require checks, which `tal runner` runs. There are also forks, merge, squash, cherry-pick and revert, names of changes, Git LFS, a mirror to another forge, sign-in with an identity provider or a CI token, and the removal of a secret. Step 6, object storage and several servers, is not built. No team has used it. It ran on one machine only, and no real identity provider, forge, LFS server or container isolation was tried. [Try it](#try-it).
@@ -109,10 +111,6 @@ For git over SSH, set `"ssh_addr": "127.0.0.1:8022"` in `tal.json`, register a k
 | 6 | Several servers with object storage |
 
 The [proposal](docs/proposal.md#plan) says what each step must show before the next one starts.
-
-## The name
-
-*Talea* is Latin for a cutting used to grow a new plant.
 
 ## Credits
 
