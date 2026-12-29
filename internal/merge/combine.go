@@ -70,6 +70,7 @@ type NewChangeset struct {
 	From     []format.ID      // its sources; each one becomes a row in rewrites
 	Resolved int              // for rewrites.resolved_files
 	Contents [][]byte         // new contents that the store must write
+	objects  []*object        // the LFS objects of its new pointers
 
 	root *format.Node
 }
@@ -112,6 +113,7 @@ type combiner struct {
 
 	nodes    map[format.ID]*format.Node // trees that no row may hold
 	contents map[format.ID][]byte       // merged and sent bytes, likewise
+	objects  map[format.ID]*object      // by the pointer of a resolved large file
 	dir      string                     // for git merge-file; "": not made yet
 	files    int                        // texts merged
 	kept     int                        // bytes of merged text and hunks
@@ -148,7 +150,8 @@ func (m *Merger) combine(ctx context.Context, repo, pool format.RowID, how How, 
 		return nil, nil, err
 	}
 	x := &combiner{s: s, repo: r, from: r, how: how, graph: m.graph, pool: pool, o: o, plan: &Plan{},
-		nodes: map[format.ID]*format.Node{}, contents: map[format.ID][]byte{}}
+		nodes: map[format.ID]*format.Node{}, contents: map[format.ID][]byte{},
+		objects: map[format.ID]*object{}}
 	if o.From != nil {
 		x.from = o.From
 	}
@@ -492,6 +495,9 @@ func (x *combiner) replay(ctx context.Context, units []*unit, tip *store.Readabl
 			return nil, err
 		}
 		for _, c := range changes {
+			if o := x.objects[c.Blob]; o != nil && c.Mode != format.ModeDeleted {
+				n.objects = append(n.objects, o)
+			}
 			if b := x.contents[c.Blob]; b != nil && c.Mode != format.ModeDeleted && c.Mode != format.ModeSubmodule {
 				n.Contents = append(n.Contents, b)
 			}
