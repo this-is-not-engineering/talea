@@ -155,6 +155,7 @@ type Error struct {
 	Message    string
 	Details    map[string]any
 	RetryAfter time.Duration // for a limit that waiting helps
+	GitLines   []string      // what git prints for checks_missing
 }
 
 func (e *Error) Error() string { return e.Code.Error() + ": " + e.Message }
