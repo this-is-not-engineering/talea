@@ -18,8 +18,36 @@ func TestRepoCommandsEndToEnd(t *testing.T) {
 		admin := strings.TrimSpace(ok(t, nil, "admin", "init", "--config", in.config, "--name", "ana"))
 		server := serve(t, in.config)
 		env := []string{"TAL_SERVER=" + server.url, "TAL_TOKEN=" + admin}
-		must200(t, server.url, admin, "repo_create", `{"repo":"ana/app"}`, nil)
-		must200(t, server.url, admin, "principal_create", `{"kind":"group","name":"team","display":"Team"}`, nil)
+		if got := ok(t, env, "repo", "create", "ana/app"); !strings.Contains(got, "git clone "+server.url+"/ana/app.git") {
+			t.Error("repo create:", got)
+		}
+		ok(t, env, "principal", "create", "group", "team")
+		ok(t, env, "principal", "create", "service", "ana.release")
+		ok(t, env, "grant", "set", "ana.release", "--in", "ana/app", "--right", "land", "--ref", "refs/heads/release/*")
+		ok(t, env, "grant", "set", "ana", "--in", "service:ana.release", "--right", "assume")
+		got := ok(t, env, "agent", "token", "claude", "--in", "ana/app", "--right", "write", "--right", "land",
+			"--ref", "refs/heads/agent/*", "--path", "docs", "--hours", "2", "--label", "run 812")
+		// The token works and is no more than the list.
+		run := []string{"TAL_SERVER=" + server.url, "TAL_TOKEN=" + strings.TrimSpace(got)}
+		if _, _, code := tal(t, run, "", "", "repo", "delete", "ana/app"); code != 1 {
+			t.Error("the run deleted the repository: code", code)
+		}
+		// The list of the first token does not name assume.
+		_, errs, code := tal(t, env, "", "", "agent", "token", "--as", "ana.release", "--in", "ana/app",
+			"--right", "land", "--ref", "refs/heads/release/*")
+		if code != 1 || !strings.Contains(errs, "assume on service:ana.release") {
+			t.Error("--as:", code, errs)
+		}
+		for _, args := range [][]string{
+			{"agent", "token", "--in", "ana/app", "--right", "read"},
+			{"agent", "token", "claude", "--right", "read"},
+			{"grant", "set", "ana", "--right", "read"},
+			{"grant", "set", "ana", "--in", "ana/app", "--right", "read", "--expires", "tomorrow"},
+		} {
+			if _, _, code := tal(t, env, "", "", args...); code != 2 {
+				t.Errorf("%v: code %d", args, code)
+			}
+		}
 
 		for _, step := range []struct {
 			want string
@@ -46,7 +74,7 @@ func TestRepoCommandsEndToEnd(t *testing.T) {
 			ID string `json:"repo_id"`
 		}
 		must200(t, server.url, admin, "repo_get", `{"repo":"ana/copy"}`, &fork)
-		got := ok(t, env, "repo", "set", "ana/site", "--public", "--confirm-forks", fork.ID)
+		got = ok(t, env, "repo", "set", "ana/site", "--public", "--confirm-forks", fork.ID)
 		if !strings.Contains(got, "pool of its own") {
 			t.Error("--public:", got)
 		}

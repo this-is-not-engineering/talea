@@ -234,6 +234,10 @@ func (c *Copies) Unborrow(ctx context.Context, j *store.Job) (time.Duration, err
 	if err != nil {
 		return 0, err
 	}
+	// A run that began earlier may read what only the base has.
+	if err := c.earlierRuns(ctx, j.Repo); err != nil {
+		return 0, err
+	}
 	release, err := c.Maintenance(ctx, j.Repo)
 	if err != nil {
 		return 0, err
@@ -243,8 +247,9 @@ func (c *Copies) Unborrow(ctx context.Context, j *store.Job) (time.Duration, err
 	if _, err := os.Stat(alternates); errors.Is(err, fs.ErrNotExist) {
 		return store.Once, nil
 	}
-	// Without -l, so that the borrowed objects come into the new pack.
-	if err := Run(ctx, Command{GitDir: dir, Args: []string{"repack", "-a", "-d", "-q"}, ExtraFiles: c.held()}); err != nil {
+	// Without -l, so that the borrowed objects come into the new pack. What no
+	// ref reaches stays for a day, as in a repack.
+	if err := c.maintain(ctx, dir, "repack", "--cruft", "--cruft-expiration=1.day.ago", "-d", "-q"); err != nil {
 		return 0, err
 	}
 	if err := os.Remove(alternates); err != nil {

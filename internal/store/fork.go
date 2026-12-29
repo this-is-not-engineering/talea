@@ -72,6 +72,14 @@ func (s *Store) RepoFork(ctx context.Context, c *access.Caller, server format.Ro
 		if source.Mode == "removing" || removals > 0 {
 			return none, fmt.Errorf("%w: a removal is running", db.ErrUnavailable)
 		}
+		// A fork made now would stay in the pool that its source leaves.
+		var splitting int
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM jobs WHERE job_key=$1`, splitKey(source.Access.ID)).Scan(&splitting); err != nil {
+			return none, err
+		}
+		if splitting > 0 {
+			return none, fmt.Errorf("%w: the pool of the repository is being split: try again", db.ErrUnavailable)
+		}
 		if err := s.roomFor(ctx, tx, c, owner, name, none); err != nil {
 			return none, err
 		}

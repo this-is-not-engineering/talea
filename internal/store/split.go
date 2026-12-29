@@ -4,6 +4,7 @@ package store
 // changes its visibility moves to a pool of its own, in batches.
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -191,8 +192,9 @@ func (p *splitter) tx(ctx context.Context, f func(tx *sql.Tx) error) error {
 
 // begin makes the new pool and keeps its id in the payload.
 func (p *splitter) begin(ctx context.Context) (done bool, wait time.Duration, err error) {
+	var w splitWork // p.w follows the commit: the closure can run again
 	err = p.tx(ctx, func(tx *sql.Tx) error {
-		done, wait = false, 0
+		done, wait, w = false, 0, p.w
 		var from []byte
 		var mode string
 		switch err := tx.QueryRowContext(ctx, `SELECT pool_id, mode FROM repos WHERE repo_id=$1`, p.repo[:]).Scan(&from, &mode); {
@@ -203,13 +205,13 @@ func (p *splitter) begin(ctx context.Context) (done bool, wait time.Duration, er
 			return err
 		}
 		p.from = format.RowID(from)
-		if p.from == p.w.Pool {
+		if p.from == w.Pool {
 			done = true
 			return nil
 		}
 		// With a new pool already there, the next step looks for removals and
 		// takes the pool away.
-		if p.to = p.w.Pool; p.to != (format.RowID{}) {
+		if p.to = w.Pool; p.to != (format.RowID{}) {
 			return nil
 		}
 		all, open, err := poolRemovals(ctx, tx, p.from, p.repo)
@@ -220,23 +222,21 @@ func (p *splitter) begin(ctx context.Context) (done bool, wait time.Duration, er
 			wait = splitWait
 			return nil
 		}
-		w := p.w
 		w.Pool, w.Removals = newRowID(), all
 		if _, err := tx.ExecContext(ctx, `INSERT INTO pools (pool_id, split_from, salt_key, created_at)
 			SELECT $1, pool_id, salt_key, $3 FROM pools WHERE pool_id=$2`, w.Pool[:], p.from[:], now()); err != nil {
 			return err
 		}
-		if err := p.gitTrees(ctx, tx, w.Pool); err != nil {
-			return err
-		}
-		p.w, p.to = w, w.Pool
-		return p.keep(ctx, tx)
+		return p.keep(ctx, tx, w)
 	})
+	if err == nil && !done && wait == 0 {
+		p.w, p.to = w, w.Pool
+	}
 	return done, wait, err
 }
 
-func (p *splitter) keep(ctx context.Context, tx *sql.Tx) error {
-	b, err := json.Marshal(p.w)
+func (p *splitter) keep(ctx context.Context, tx *sql.Tx, w splitWork) error {
+	b, err := json.Marshal(w)
 	if err != nil {
 		return err
 	}
@@ -268,16 +268,54 @@ func (p *splitter) removal(ctx context.Context, tx *sql.Tx) (bool, error) {
 		return false, disk(err)
 	}
 	p.w.Pool = format.RowID{}
-	return true, p.keep(ctx, tx)
+	return true, p.keep(ctx, tx, p.w)
 }
 
-// gitTrees copies the git trees that are kept as they were received.
-// shortcut: all of them, not only those of the copied changesets; narrow it when
-// pools have many.
-func (p *splitter) gitTrees(ctx context.Context, tx *sql.Tx, to format.RowID) error {
-	_, err := tx.ExecContext(ctx, `INSERT INTO git_trees (pool_id, git_id, data)
-		SELECT $2, git_id, data FROM git_trees WHERE pool_id=$1 ON CONFLICT (pool_id, git_id) DO NOTHING`, p.from[:], to[:])
-	return err
+// gitTrees copies the git trees that are kept as they were received, for these
+// directories. Those of the whole pool would take names of a fork along.
+func (p *splitter) gitTrees(ctx context.Context, tx *sql.Tx, trees []format.ID) error {
+	for _, id := range trees {
+		n, err := p.s.tree(ctx, p.from, id)
+		if err != nil {
+			return err
+		}
+		if n.Received == nil {
+			continue
+		}
+		if err := p.gitTree(ctx, tx, *n.Received, n.Entries); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// gitTree copies one, and those of the directories without a file that it
+// names: they are no entries of the node and have no row in trees.
+func (p *splitter) gitTree(ctx context.Context, tx *sql.Tx, git format.GitID, entries []format.Entry) error {
+	n, err := affected(ctx, tx, `INSERT INTO git_trees (pool_id, git_id, data)
+		SELECT $2, git_id, data FROM git_trees WHERE pool_id=$1 AND git_id=$3 ON CONFLICT (pool_id, git_id) DO NOTHING`,
+		p.from[:], p.to[:], git[:])
+	if err != nil || n == 0 { // none is kept, or it went with what it names
+		return err
+	}
+	var data []byte
+	if err := tx.QueryRowContext(ctx, `SELECT data FROM git_trees WHERE pool_id=$1 AND git_id=$2`,
+		p.to[:], git[:]).Scan(&data); err != nil {
+		return err
+	}
+	named, err := format.ParseTree(data)
+	if err != nil {
+		return err
+	}
+	for _, e := range named {
+		if e.Mode != format.ModeDir || slices.ContainsFunc(entries, func(o format.Entry) bool { return bytes.Equal(o.Name, e.Name) }) {
+			continue
+		}
+		if err := p.gitTree(ctx, tx, e.Git, nil); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // missing are the changesets that the repository reaches or has as a draft and
@@ -370,8 +408,13 @@ func (p *splitter) changeset(ctx context.Context, tx *sql.Tx, id format.ID) erro
 		UNION SELECT x.base_id FROM trees x JOIN t ON x.tree_id=t.id WHERE x.pool_id=$1 AND x.base_id IS NOT NULL)
 		INSERT INTO trees (pool_id, tree_id, git_id, base_id, base_depth, data)
 		SELECT $2, tree_id, git_id, base_id, base_depth, data FROM trees
-		WHERE pool_id=$1 AND tree_id IN (SELECT id FROM t) ON CONFLICT (pool_id, tree_id) DO NOTHING`
-	if _, err := tx.ExecContext(ctx, trees, p.from[:], p.to[:], id[:]); err != nil {
+		WHERE pool_id=$1 AND tree_id IN (SELECT id FROM t) ON CONFLICT (pool_id, tree_id) DO NOTHING
+		RETURNING tree_id`
+	made, err := column(ctx, tx, trees, p.from[:], p.to[:], id[:])
+	if err != nil {
+		return err
+	}
+	if err := p.gitTrees(ctx, tx, made); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO changesets
@@ -388,8 +431,6 @@ func (p *splitter) changeset(ctx context.Context, tx *sql.Tx, id format.ID) erro
 			SELECT $2, changeset_id, path, mode, content_id, submodule_id FROM changeset_files WHERE pool_id=$1 AND changeset_id=$3`,
 		`INSERT INTO changeset_trees (pool_id, changeset_id, tree_id)
 			SELECT $2, changeset_id, tree_id FROM changeset_trees WHERE pool_id=$1 AND changeset_id=$3`,
-		`INSERT INTO tags (pool_id, tag_id, git_id, changeset_id, target_tag_id, tail, created_at)
-			SELECT $2, tag_id, git_id, changeset_id, target_tag_id, tail, created_at FROM tags WHERE pool_id=$1 AND changeset_id=$3`,
 		`INSERT INTO origins (pool_id, changeset_id, repo_id, principal_id, token_id, acting_for, launched_by, via, created_at)
 			SELECT $2, changeset_id, repo_id, principal_id, token_id, acting_for, launched_by, via, created_at
 			FROM origins WHERE pool_id=$1 AND changeset_id=$3`,
@@ -397,8 +438,7 @@ func (p *splitter) changeset(ctx context.Context, tx *sql.Tx, id format.ID) erro
 			SELECT $2, object_id, removal_id, record, tail_salt, changes_salt, git_tree_salt, signed_tail_salt FROM erased
 			WHERE pool_id=$1 AND object_id IN (SELECT $3
 			  UNION SELECT tree_id FROM changeset_trees WHERE pool_id=$1 AND changeset_id=$3
-			  UNION SELECT content_id FROM changeset_files WHERE pool_id=$1 AND changeset_id=$3
-			  UNION SELECT tag_id FROM tags WHERE pool_id=$1 AND changeset_id=$3)
+			  UNION SELECT content_id FROM changeset_files WHERE pool_id=$1 AND changeset_id=$3)
 			ON CONFLICT (pool_id, object_id) DO NOTHING`,
 	} {
 		if _, err := tx.ExecContext(ctx, stmt, p.from[:], p.to[:], id[:]); err != nil {
@@ -406,6 +446,27 @@ func (p *splitter) changeset(ctx context.Context, tx *sql.Tx, id format.ID) erro
 		}
 	}
 	return nil
+}
+
+// tags copies the annotated tags that the refs and the history of the
+// repository name, and those they point to. One that only a fork has stays.
+func (p *splitter) tags(ctx context.Context, tx *sql.Tx) error {
+	if _, err := tx.ExecContext(ctx, `WITH RECURSIVE t(id) AS (
+		SELECT tag_id FROM refs WHERE repo_id=$3
+		UNION SELECT new_tag_id FROM ref_moves WHERE repo_id=$3
+		UNION SELECT g.target_tag_id FROM t CROSS JOIN tags g WHERE g.pool_id=$1 AND g.tag_id=t.id)
+		INSERT INTO tags (pool_id, tag_id, git_id, changeset_id, target_tag_id, tail, created_at)
+		SELECT $2, tag_id, git_id, changeset_id, target_tag_id, tail, created_at FROM tags
+		WHERE pool_id=$1 AND tag_id IN (SELECT id FROM t)
+		  AND changeset_id IN (SELECT changeset_id FROM changesets WHERE pool_id=$2)
+		ON CONFLICT (pool_id, tag_id) DO NOTHING`, p.from[:], p.to[:], p.repo[:]); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `INSERT INTO erased (pool_id, object_id, removal_id, record, tail_salt, changes_salt, git_tree_salt, signed_tail_salt)
+		SELECT $2, object_id, removal_id, record, tail_salt, changes_salt, git_tree_salt, signed_tail_salt FROM erased
+		WHERE pool_id=$1 AND object_id IN (SELECT tag_id FROM tags WHERE pool_id=$2)
+		ON CONFLICT (pool_id, object_id) DO NOTHING`, p.from[:], p.to[:])
+	return err
 }
 
 // end is the last transaction: what is new, the block list, the switch.
@@ -426,16 +487,17 @@ func (p *splitter) end(ctx context.Context) (removal bool, err error) {
 		if removal, err = p.removal(ctx, tx); err != nil || removal {
 			return err
 		}
-		if err := p.gitTrees(ctx, tx, p.to); err != nil {
-			return err
-		}
 		for more := true; more; {
 			if more, err = p.copy(ctx, tx, splitBatch); err != nil {
 				return err
 			}
 		}
+		if err := p.tags(ctx, tx); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `UPDATE changesets SET chain_id=(SELECT o.chain_id FROM changesets o
-			WHERE o.pool_id=$2 AND o.changeset_id=changesets.changeset_id) WHERE pool_id=$1`, p.to[:], p.from[:]); err != nil {
+			WHERE o.pool_id=$2 AND o.changeset_id=changesets.changeset_id) WHERE pool_id=$1
+			AND changeset_id IN (SELECT changeset_id FROM changesets WHERE pool_id=$2)`, p.to[:], p.from[:]); err != nil {
 			return err
 		}
 		if err := p.blockList(ctx, tx); err != nil {
@@ -464,6 +526,9 @@ func (p *splitter) end(ctx context.Context) (removal bool, err error) {
 		if err := s.AddJob(ctx, tx, "collect/"+newRowID().String(), "collect", format.RowID{}, w, 0); err != nil {
 			return err
 		}
+		if err := p.leftOver(ctx, tx); err != nil {
+			return err
+		}
 		if err := s.AddJob(ctx, tx, "unborrow/"+repo.String(), "unborrow", repo, struct{}{}, 0); err != nil {
 			return err
 		}
@@ -477,6 +542,26 @@ func (p *splitter) end(ctx context.Context) (removal bool, err error) {
 		return nil
 	})
 	return removal, err
+}
+
+// leftOver collects, in the new pool, what left the old one after its batch: a
+// draft, an upload or an LFS object can expire meanwhile.
+func (p *splitter) leftOver(ctx context.Context, tx *sql.Tx) (err error) {
+	w := collectWork{Pool: p.to}
+	// These kept the chain number that only a copy has.
+	if w.Changesets, err = column(ctx, tx, `SELECT changeset_id FROM changesets WHERE pool_id=$1 AND chain_id<0`, p.to[:]); err != nil {
+		return err
+	}
+	if w.Contents, err = column(ctx, tx, `SELECT content_id FROM contents c WHERE pool_id=$1
+		AND NOT EXISTS (SELECT 1 FROM changeset_files f WHERE f.pool_id=$1 AND f.content_id=c.content_id)
+		AND NOT EXISTS (SELECT 1 FROM uploads u WHERE u.pool_id=$1 AND u.content_id=c.content_id)
+		AND NOT EXISTS (SELECT 1 FROM lfs_objects l WHERE l.pool_id=$1 AND l.oid=c.content_id)`, p.to[:]); err != nil {
+		return err
+	}
+	if len(w.Changesets) == 0 && len(w.Contents) == 0 {
+		return nil
+	}
+	return p.s.AddJob(ctx, tx, "collect/"+newRowID().String(), "collect", format.RowID{}, w, 0)
 }
 
 // blockList takes what was removed from the old pool along, so that a removed
