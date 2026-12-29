@@ -36,6 +36,10 @@ type NewChangeset struct {
 	// has: the caller has checked that it may use it, by an upload of its own or
 	// a file of a readable revision.
 	Contents []*Content
+	// Check, if set, runs in the transaction of the write, before anything is
+	// written, and again on each repeat. The caller reads there what must still
+	// hold: its right, the mode of the repository. An error stores nothing.
+	Check func(*sql.Tx) error
 }
 
 // Stored is what StoreChangeset did.
@@ -54,7 +58,9 @@ func (r *Stored) Cleanup() { removeFiles(r.unused) }
 var errStale = fmt.Errorf("%w: the pool changed during the call", db.ErrUnavailable)
 
 // StoreChangeset stores one changeset of a repository as a draft of 14 days:
-// its contents, trees, files, origin and draft, in one transaction.
+// its contents, trees, files, origin and draft, in one transaction. It refuses
+// what a removal keeps out (RemovedError) and a draft above open_drafts
+// (LimitError).
 func (s *Store) StoreChangeset(ctx context.Context, in NewChangeset) (*Stored, error) {
 	if in.Caller == nil {
 		return nil, access.ErrDenied
@@ -74,6 +80,15 @@ func (s *Store) StoreChangeset(ctx context.Context, in NewChangeset) (*Stored, e
 		}
 	}
 	if err != nil {
+		// What was removed must not wait on disk for the sweep.
+		var removed *RemovedError
+		if errors.As(err, &removed) {
+			for _, c := range in.Contents {
+				if used, err := named(ctx, s.db.Read, c); err == nil && !used {
+					removeFiles([]string{s.contentPath(c)})
+				}
+			}
+		}
 		return nil, err
 	}
 	fault.Point("changeset.committed")
@@ -282,6 +297,11 @@ func (s *Store) write(ctx context.Context, tx *sql.Tx, in NewChangeset, p *plan,
 	if err := s.db.LockPool(ctx, tx, p.pool); err != nil {
 		return err
 	}
+	if in.Check != nil {
+		if err := in.Check(tx); err != nil {
+			return err
+		}
+	}
 	var key []byte
 	if err := tx.QueryRowContext(ctx, `SELECT salt_key FROM pools WHERE pool_id=$1`, p.pool[:]).Scan(&key); err != nil {
 		return err
@@ -324,6 +344,24 @@ func (s *Store) write(ctx context.Context, tx *sql.Tx, in NewChangeset, p *plan,
 	}
 	if stored {
 		if out.Existed, err = readable(ctx, tx, p.pool, in.Repo, out.ID); err != nil {
+			return err
+		}
+	}
+
+	if !stored {
+		if err := refuseRemoved(ctx, tx, p.pool, in.Repo, p.changes); err != nil {
+			return err
+		}
+	}
+	// A draft that exists already does not count again, and a push is never
+	// refused by this limit (access.md).
+	if in.Via != "git" {
+		var one int
+		err := tx.QueryRowContext(ctx, `SELECT 1 FROM drafts WHERE repo_id=$1 AND changeset_id=$2`, in.Repo[:], out.ID[:]).Scan(&one)
+		if errors.Is(err, sql.ErrNoRows) {
+			err = roomForDraft(ctx, tx, in.Caller)
+		}
+		if err != nil {
 			return err
 		}
 	}
