@@ -1,0 +1,17 @@
+POST /v1/ref_set
+{
+  "repo": "ana/app",
+  "ref": "topic",
+  "expect": null,
+  "to": "<id1>"
+}
+
+200
+Content-Type: application/json
+{
+  "ref": "refs/heads/topic",
+  "old": null,
+  "new": "<id1>",
+  "forced": false,
+  "event_no": 4
+}

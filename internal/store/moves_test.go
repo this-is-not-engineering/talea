@@ -314,11 +314,18 @@ func TestMoveRefsProtected(t *testing.T) {
 		}}}}
 		refused(t, s, scoped, access.ErrDenied)
 
-		// Nobody can report a check yet, so a required one is missing.
+		// A required check is missing: nothing moves, and the check is asked for,
+		// which is the one thing that a refused call writes.
 		protect(t, s, repo, "refs/heads/m*", "test")
-		why := refused(t, s, callOf(repo, to(main_, after, *scoped.Moves[0].New)), ErrChecksMissing)
-		if !slices.Equal(why.Details["missing"].([]string), []string{"test"}) {
-			t.Errorf("details: %v", why.Details)
+		want := numbers(t, s, repo)
+		want[1]++ // the event of the request
+		_, err := s.MoveRefs(ctx, callOf(repo, to(main_, after, *scoped.Moves[0].New)))
+		var why *MoveError
+		if !errors.As(err, &why) || !errors.Is(err, ErrChecksMissing) || !slices.Equal(why.Details["missing"].([]string), []string{"test"}) {
+			t.Errorf("got %v", err)
+		}
+		if got := numbers(t, s, repo); got != want {
+			t.Errorf("wrote %v, want %v", got, want)
 		}
 		noFaults(t, s)
 	})
@@ -629,7 +636,7 @@ func TestDefaultBranchFollows(t *testing.T) {
 		got, err := s.Events(ctx, ana, EventsInput{Repo: "ana/first"})
 		must(t, err)
 		want := `{"change":"default_branch","from":"refs/heads/main","to":"refs/heads/master"}`
-		if n := len(got.Events); n != 2 || string(got.Events[1].Data) != want || got.Events[1].Kind != "repo" {
+		if n := len(got.Events); n != 3 || string(got.Events[2].Data) != want || got.Events[2].Kind != "repo" {
 			t.Errorf("events: %+v", got.Events)
 		}
 		noFaults(t, s)
@@ -726,6 +733,48 @@ func TestCheckMove(t *testing.T) {
 		}
 		if numbers(t, s, repo) != before {
 			t.Error("a dry run wrote")
+		}
+		noFaults(t, s)
+	})
+}
+
+// A repeated land finds the draft that it made before, and no other.
+func TestLandCandidates(t *testing.T) {
+	eachStore(t, func(t *testing.T, s *Store) {
+		owner(t, s)
+		repo, _ := newRepo(t, s, "r")
+		a := commit(t, s, repo, "a", map[string]string{"f": "1"})
+		source := commit(t, s, repo, "source", map[string]string{"g": "2"}, a)
+		made := func(message, via, how string, by *access.Caller) format.ID {
+			in := input(t, s, repo, message, map[string]string{"g": "2"}, a)
+			in.Via, in.Caller = via, by
+			in.Rewrite = &Rewrite{From: []format.ID{source}, How: how, Onto: a}
+			return store(t, s, in).ID
+		}
+		run := *ana
+		run.Launcher = format.RowID{8}
+		old := made("older", "land", "rebase", ana)
+		next := made("newer", "land", "rebase", ana)
+		made("combined", "mcp", "rebase", ana)
+		made("squashed", "land", "squash", ana)
+		ran := made("of a run", "land", "rebase", &run)
+		find := func(by *access.Caller, onto format.ID) []format.ID {
+			ids, err := s.LandCandidates(ctx, repo, by, source, onto, "rebase")
+			must(t, err)
+			return ids
+		}
+		if got := find(ana, a); !slices.Equal(got, []format.ID{next, old}) {
+			t.Errorf("candidates: %v", got)
+		}
+		if got := find(&run, a); !slices.Equal(got, []format.ID{ran}) {
+			t.Errorf("of the run: %v", got)
+		}
+		if got := find(ana, source); got != nil {
+			t.Errorf("on another tip: %v", got)
+		}
+		exec(t, s, `UPDATE drafts SET expires_at=0 WHERE changeset_id=$1`, next[:])
+		if got := find(ana, a); !slices.Equal(got, []format.ID{old}) {
+			t.Errorf("after expiry: %v", got)
 		}
 		noFaults(t, s)
 	})

@@ -18,7 +18,7 @@ import (
 	"github.com/this-is-not-engineering/talea/internal/read"
 )
 
-// The commands of step 1 that call the server. Text from others goes through
+// The commands that call the server, those of step 1. Text from others goes through
 // read.Show, so that it cannot steer a terminal.
 
 type uploaded struct {
@@ -237,10 +237,11 @@ func show(ctx context.Context, args []string) error {
 
 var hexID = regexp.MustCompile(`^[0-9a-f]{16,64}$`)
 
-// parent gives the full id of --parent: an id and not a branch.
-func (c *client) parent(ctx context.Context, repo, id string) (string, error) {
+// changeset gives the full id of an argument that names a changeset to write
+// from: an id and not a branch.
+func (c *client) changeset(ctx context.Context, what, repo, id string) (string, error) {
 	if !hexID.MatchString(id) {
-		return "", fmt.Errorf("--parent is the id of a changeset (16 hex digits or more) or none, not %q", id)
+		return "", fmt.Errorf("%s is the id of a changeset (16 hex digits or more), not %q", what, id)
 	}
 	if len(id) == 64 {
 		return id, nil
@@ -250,7 +251,7 @@ func (c *client) parent(ctx context.Context, repo, id string) (string, error) {
 		return "", err
 	}
 	if out.Ref != "" {
-		return "", fmt.Errorf("--parent %q is the name of a branch or tag: give the id of the changeset", id)
+		return "", fmt.Errorf("%s %q is the name of a branch or tag: give the id of the changeset", what, id)
 	}
 	return out.ChangesetID.String(), nil
 }
@@ -341,7 +342,7 @@ func changesetCreate(ctx context.Context, args []string) error {
 		in.Message = string(b)
 	}
 	if *parent != "none" {
-		id, err := c.parent(ctx, in.Repo, *parent)
+		id, err := c.changeset(ctx, "--parent", in.Repo, *parent)
 		if err != nil {
 			return err
 		}

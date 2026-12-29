@@ -14,6 +14,7 @@ import (
 	"syscall"
 
 	"github.com/this-is-not-engineering/talea/internal/db"
+	"github.com/this-is-not-engineering/talea/internal/gitcopy"
 	"github.com/this-is-not-engineering/talea/internal/server"
 	"github.com/this-is-not-engineering/talea/internal/store"
 )
@@ -37,10 +38,25 @@ With TAL_SERVER and TAL_TOKEN:
   show <repo> [<rev>] [--json]
   changeset create <repo> --parent <id|none> (-m <text> | -F <file>)
       [--put <path>[=<file>]]... [--delete <path>]... [--input <file.json|->] [--json]
+  log <repo> [<rev>] [--path <p>] [--base <rev>] [--first-parent] [-n <n>] [--json]
+  diff <repo> <rev> [--base <rev>] [--merge-base] [--glob <glob>] [--stat] [--json]
+  land <repo> <changeset> [--to <branch>] [--how rebase|exact] [--dry-run] [--json]
+  import <url|directory|bundle> <repo> [--json]
+  import --follow <url> <repo> [--json]
+  import --stop <repo>
+  ssh-key add <file.pub> [--label <text>] [--days <n>] [--json]
+  ssh-key list [<account>] [--json]
+  ssh-key revoke <key id>
+  check list <repo> <rev> [--ref <branch>] [--wait] [--json]
+  check set <repo> <changeset> <name> <requested|pass|fail> [--output <file|->] [--source-repo <fork>]
   mcp
 `
 
 func main() {
+	// Started by git through a link in data_dir/hooks (servers.md).
+	if gitcopy.IsHook(os.Args[0]) {
+		os.Exit(gitcopy.RunHook(os.Args[0], os.Stdin, os.Stdout, os.Stderr))
+	}
 	ctx := context.Background()
 	// tal mcp waits in a read of stdin, which no context ends: there a signal has
 	// its usual effect.
@@ -109,7 +125,7 @@ func run(ctx context.Context, args []string) error {
 		return errUsage
 	}
 	name, rest := args[0], args[1:]
-	if (name == "admin" || name == "db" || name == "changeset") && len(rest) > 0 {
+	if (name == "admin" || name == "db" || name == "changeset" || name == "ssh-key" || name == "check") && len(rest) > 0 {
 		name, rest = name+" "+rest[0], rest[1:]
 	}
 	switch name {
@@ -125,6 +141,24 @@ func run(ctx context.Context, args []string) error {
 		return show(ctx, rest)
 	case "changeset create":
 		return changesetCreate(ctx, rest)
+	case "log":
+		return logCommand(ctx, rest)
+	case "diff":
+		return diffCommand(ctx, rest)
+	case "land":
+		return landCommand(ctx, rest)
+	case "import":
+		return importCommand(ctx, rest)
+	case "ssh-key add":
+		return sshKeyAdd(ctx, rest)
+	case "ssh-key list":
+		return sshKeyList(ctx, rest)
+	case "ssh-key revoke":
+		return sshKeyRevoke(ctx, rest)
+	case "check list":
+		return checkList(ctx, rest)
+	case "check set":
+		return checkSet(ctx, rest)
 	case "mcp":
 		return mcpProxy(ctx, rest, os.Stdin, os.Stdout)
 	case "help", "-h", "--help":

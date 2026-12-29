@@ -1,0 +1,29 @@
+POST /v1/blame
+{
+  "repo": "ana/app",
+  "path": "a.txt"
+}
+
+200
+Content-Type: application/json
+{
+  "changeset_id": "<id1>",
+  "ref": "refs/heads/main",
+  "path": "a.txt",
+  "ranges": [
+    {
+      "start": 1,
+      "lines": 1,
+      "changeset_id": "<id1>",
+      "path": "a.txt",
+      "source_start": 1
+    }
+  ],
+  "changesets": {
+    "<id1>": {
+      "author": "Ana Example \u003cana@example.com\u003e",
+      "committed_at": <micros>,
+      "subject": "left"
+    }
+  }
+}

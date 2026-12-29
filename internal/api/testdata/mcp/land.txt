@@ -1,0 +1,10 @@
+tools/call land
+{
+  "repo": "ana/app",
+  "ref": "main",
+  "source": "<id1>",
+  "dry_run": true
+}
+
+200 isError=false
+== dry run: land would move main to <id1>; nothing was written

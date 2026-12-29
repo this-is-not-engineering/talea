@@ -1,6 +1,10 @@
 package api
 
-import "encoding/json"
+import (
+	"encoding/json"
+
+	"github.com/this-is-not-engineering/talea/internal/store"
+)
 
 // version is the protocol: v1beta from step 1, v1 at the end of step 5.
 const version = "v1beta"
@@ -35,10 +39,20 @@ func OpenAPI() []byte {
 		"parameters": []obj{in("owner"), in("name")}, "requestBody": bytes,
 		"responses": answers(content(schemaOf[uploaded]())),
 	}}
+	paths["/v1/repos/{owner}/{name}/import"] = obj{"put": obj{
+		"operationId": "import_bundle", "summary": "Import a git bundle, with Content-Length.",
+		"parameters": []obj{in("owner"), in("name")}, "requestBody": bytes,
+		"responses": answers(content(schemaOf[store.Import]())),
+	}}
 	paths["/v1/repos/{owner}/{name}/raw/{rev}/{path}"] = obj{"get": obj{
 		"operationId": "raw", "summary": "The bytes of a file. A slash in rev is %2F; path may have slashes.",
 		"parameters": []obj{in("owner"), in("name"), in("rev"), in("path")},
 		"responses":  answers(obj{"content": bytes["content"]}),
+	}}
+	paths["/v1/repos/{owner}/{name}/archive/{rev}.tar"] = obj{"get": obj{
+		"operationId": "archive", "summary": "A tar of all files of a revision. A slash in rev is %2F.",
+		"parameters": []obj{in("owner"), in("name"), in("rev")},
+		"responses":  answers(obj{"content": obj{"application/x-tar": obj{"schema": obj{"type": "string", "format": "binary"}}}}),
 	}}
 	str := obj{"type": "string"}
 	failure := obj{"type": "object", "required": []string{"code", "message", "retry"}, "properties": obj{

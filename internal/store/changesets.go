@@ -100,19 +100,31 @@ func (s *Store) StoreChangeset(ctx context.Context, in NewChangeset) (*Stored, e
 	return out, nil
 }
 
-// committedAt is the time of the committer line, in microseconds.
+// committedAt is the time of the committer line, in microseconds. An imported
+// commit can have a time that cannot be read: it counts as 0, as git shows it.
+// One outside the range of the column is set to its limit (reading.md).
 func committedAt(tail []byte) (int64, error) {
 	head, _, _ := bytes.Cut(tail, []byte("\n\n"))
-	if _, line, ok := bytes.Cut(head, []byte("\ncommitter ")); ok {
-		line, _, _ = bytes.Cut(line, []byte("\n"))
-		if f := bytes.Fields(line[bytes.LastIndexByte(line, '>')+1:]); len(f) == 2 {
-			t, err := strconv.ParseInt(string(f[0]), 10, 64)
-			if err == nil && t >= 0 && t <= math.MaxInt64/1_000_000 {
-				return t * 1_000_000, nil
-			}
-		}
+	_, line, ok := bytes.Cut(head, []byte("\ncommitter "))
+	if !ok {
+		return 0, fmt.Errorf("%w: the tail has no committer line", format.ErrInvalid)
 	}
-	return 0, fmt.Errorf("%w: the tail has no committer line with a time", format.ErrInvalid)
+	line, _, _ = bytes.Cut(line, []byte("\n"))
+	// git looks for the time after the last ">".
+	i := bytes.LastIndexByte(line, '>')
+	f := bytes.Fields(line[i+1:])
+	if i < 0 || len(f) == 0 {
+		return 0, nil
+	}
+	// ParseInt gives 0 for what is no number, and the limit for one too large.
+	t, _ := strconv.ParseInt(string(f[0]), 10, 64)
+	switch {
+	case t > math.MaxInt64/1_000_000:
+		return math.MaxInt64, nil
+	case t < math.MinInt64/1_000_000:
+		return math.MinInt64, nil
+	}
+	return t * 1_000_000, nil
 }
 
 type parent struct {
@@ -481,10 +493,15 @@ func insertChangeset(ctx context.Context, tx *sql.Tx, in NewChangeset, p *plan, 
 		}
 	}
 	root := p.root.ID()
+	// The part git_tree of the record: an id covers it, so it is kept.
+	var fix []byte
+	if g := p.root.GitTree(); g != nil {
+		fix = g[:]
+	}
 	res, err := tx.ExecContext(ctx, `INSERT INTO changesets
-		(pool_id, changeset_id, tail, git_id, tree_id, generation, chain_id, depth, committed_at, created_at)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT (pool_id, changeset_id) DO NOTHING`,
-		p.pool[:], p.id[:], p.tail, p.gitID[:], root[:], generation, chain, depth, p.committed, now())
+		(pool_id, changeset_id, tail, git_tree_fix, git_id, tree_id, generation, chain_id, depth, committed_at, created_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT (pool_id, changeset_id) DO NOTHING`,
+		p.pool[:], p.id[:], p.tail, fix, p.gitID[:], root[:], generation, chain, depth, p.committed, now())
 	if err != nil {
 		return false, err
 	}

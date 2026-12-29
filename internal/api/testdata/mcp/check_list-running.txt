@@ -1,0 +1,12 @@
+tools/call check_list
+{
+  "repo": "ana/app",
+  "rev": "<id1>",
+  "ref": "main"
+}
+
+200 isError=false
+== <id1> (git <git1>)
+missing for refs/heads/main: test
+test: running
+Call check_list again with wait_s to wait for a result.

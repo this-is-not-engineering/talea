@@ -1,0 +1,10 @@
+tools/call ref_set
+{
+  "repo": "ana/app",
+  "ref": "refs/heads/topic2",
+  "expect": "<id1>",
+  "to": null
+}
+
+200 isError=false
+== deleted refs/heads/topic2, was <id1>

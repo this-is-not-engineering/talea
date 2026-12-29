@@ -1,0 +1,22 @@
+POST /v1/ref_list
+{
+  "repo": "ana/app",
+  "contains": "<id1>"
+}
+
+200
+Content-Type: application/json
+{
+  "refs": [
+    {
+      "ref": "refs/heads/main",
+      "changeset_id": "<id2>",
+      "git_id": "<git1>",
+      "moved_at": <micros>,
+      "by": "ana"
+    }
+  ],
+  "event_no": 3,
+  "default_branch": "refs/heads/main",
+  "mode": "normal"
+}

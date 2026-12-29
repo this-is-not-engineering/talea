@@ -26,6 +26,7 @@ import (
 	"github.com/this-is-not-engineering/talea/internal/access"
 	"github.com/this-is-not-engineering/talea/internal/db"
 	"github.com/this-is-not-engineering/talea/internal/format"
+	"github.com/this-is-not-engineering/talea/internal/gitcopy"
 	"github.com/this-is-not-engineering/talea/internal/merge"
 	"github.com/this-is-not-engineering/talea/internal/read"
 	"github.com/this-is-not-engineering/talea/internal/store"
@@ -48,6 +49,14 @@ type Config struct {
 	Server  format.RowID       // the home of a new repository
 	DataDir string
 	Log     *slog.Logger
+	Copies  merge.GitCopy // of this server; nil: land brings and shows nothing
+	// Of the imports: the key of their credentials, and who takes a bundle.
+	CredentialKey []byte
+	Importer      *gitcopy.Importer // nil: no bundle is taken
+	// Of the follows: who asks a source for the first time, nil: none, and the
+	// public_url without a slash at its end, for the address of the hook.
+	Probe     func(context.Context, *access.Caller, string, *store.ImportCredential) (string, error)
+	PublicURL string
 }
 
 type api struct {
@@ -73,6 +82,7 @@ func newAPI(c Config) *api {
 	a := &api{Config: c, read: read.New(c.Store), merge: merge.New(c.DB, c.Store, c.Limiter, c.Key),
 		ops: map[string]*operation{}, mux: http.NewServeMux(),
 		touched: map[format.RowID]time.Time{}, blocked: map[string]time.Time{}}
+	a.merge.AtHome(c.Server, c.Copies)
 	for _, o := range operations() {
 		a.ops[o.name] = o
 	}
@@ -82,7 +92,9 @@ func newAPI(c Config) *api {
 		a.fail(w, state(r.Context()), invalidError("an operation is called with POST"))
 	})
 	a.mux.HandleFunc("PUT /v1/repos/{owner}/{name}/blobs", a.upload)
+	a.mux.HandleFunc("PUT /v1/repos/{owner}/{name}/import", a.uploadBundle)
 	a.mux.HandleFunc("GET /v1/repos/{owner}/{name}/raw/{rev}/{path...}", a.raw)
+	a.mux.HandleFunc("GET /v1/repos/{owner}/{name}/archive/{file}", a.archive)
 	a.mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		a.fail(w, state(r.Context()), a.toError(state(r.Context()), fmt.Errorf("%w: no such path", access.ErrNotFound)))
 	})
@@ -179,7 +191,10 @@ func (a *api) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 	}
 	r = r.WithContext(context.WithValue(r.Context(), requestKey{}, st))
 	defer func() {
-		if p := recover(); p != nil {
+		p := recover()
+		if p == http.ErrAbortHandler {
+			defer panic(p) // the server breaks the connection, after the log
+		} else if p != nil {
 			e := a.toError(st, fmt.Errorf("panic: %v\n%s", p, debug.Stack()))
 			if w.status == 0 {
 				a.fail(w, st, e)
@@ -194,6 +209,7 @@ func (a *api) ServeHTTP(out http.ResponseWriter, r *http.Request) {
 			f()
 		}
 		a.writeLog(r.Context(), st, lines, w, time.Since(start))
+		a.count(st, r, lines, w, time.Since(start))
 	}()
 	if err := a.admit(w, r, st); err != nil {
 		a.fail(w, st, a.toError(st, err))
@@ -304,6 +320,9 @@ func (a *api) authenticate(r *http.Request, st *request, via string) error {
 		}
 	}
 	st.caller = nil
+	if len(header) > 0 {
+		db.AuthFailures.Add(1, via)
+	}
 	if reason != "" {
 		refusal.cause = reason
 	}

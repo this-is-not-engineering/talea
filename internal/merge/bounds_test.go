@@ -52,7 +52,7 @@ func TestStrictReadsAContentOnce(t *testing.T) {
 		// Bytes that do not compress, so that the file is stored as it is.
 		var b strings.Builder
 		line := make([]byte, 48)
-		for b.Len() < 2<<20 {
+		for b.Len() < 1<<20 { // more, and the race detector makes the call too slow
 			rand.Read(line)
 			b.WriteString("# " + base64.StdEncoding.EncodeToString(line) + "\n")
 		}
@@ -62,8 +62,8 @@ func TestStrictReadsAContentOnce(t *testing.T) {
 			changes = append(changes, Change{Path: fmt.Sprintf("d%d/.gitmodules", i), ContentID: id})
 		}
 		n := allocated(func() { e.create(in(root, changes...)) })
-		if n > 40<<20 {
-			t.Errorf("a call with 2 MiB at 40 paths allocated %d MiB", n>>20)
+		if n > 20<<20 {
+			t.Errorf("a call with 1 MiB at 40 paths allocated %d MiB", n>>20)
 		}
 	})
 }

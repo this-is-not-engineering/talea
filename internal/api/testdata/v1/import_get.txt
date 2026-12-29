@@ -1,0 +1,15 @@
+POST /v1/import_get
+{
+  "repo": "ana/imported"
+}
+
+200
+Content-Type: application/json
+{
+  "url": "https://example.com/team/app.git",
+  "state": "waiting",
+  "progress": null,
+  "report": null,
+  "started_at": <micros>,
+  "finished_at": null
+}

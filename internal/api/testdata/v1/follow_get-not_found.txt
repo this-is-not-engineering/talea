@@ -1,0 +1,14 @@
+POST /v1/follow_get
+{
+  "repo": "ana/followed"
+}
+
+404
+Content-Type: application/json
+{
+  "error": {
+    "code": "not_found",
+    "message": "this repository follows no other one",
+    "retry": false
+  }
+}

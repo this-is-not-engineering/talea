@@ -1,0 +1,10 @@
+GET /v1/repos/ana/app/archive/main.tar
+
+200
+Content-Type: application/x-tar
+Cache-Control: private, no-cache
+ETag: "tar1-<id1>-0"
+Talea-Changeset: <id1>
+X-Content-Type-Options: nosniff
+a.txt "left\n"
+docs/b.txt "one\r\ntwo\r\n"

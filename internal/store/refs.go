@@ -49,8 +49,8 @@ func opened(ctx context.Context, tx *sql.Tx, c *access.Caller, name string) (rep
 type RefListInput struct {
 	Repo     string `json:"repo"`
 	Prefix   string `json:"prefix,omitempty"`
-	Contains string `json:"contains,omitempty"` // a revision
-	Limit    int    `json:"limit,omitempty"`    // default 100, at most 1,000
+	Contains string `json:"contains,omitempty" jsonschema:"only refs that contain this revision"`
+	Limit    int    `json:"limit,omitempty"` // default 100, at most 1,000
 	Cursor   string `json:"cursor,omitempty"`
 }
 

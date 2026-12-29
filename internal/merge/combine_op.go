@@ -148,7 +148,10 @@ func (m *Merger) Combine(ctx context.Context, c *access.Caller, in Combine) (out
 	if err := m.spend(ctx, c, plan.charge); err != nil {
 		return out, err
 	}
-	cleanup, err := m.storePlan(ctx, c, repo, Rebase, onto, plan)
+	cleanup, err := m.storePlan(ctx, c, repo, Rebase, onto, plan, c.Via, func(tx *sql.Tx) error {
+		_, err := writable(ctx, tx, c, repo.Access.ID.String())
+		return err
+	})
 	if err != nil {
 		return out, err
 	}
@@ -196,9 +199,10 @@ func (m *Merger) target(ctx context.Context, repo *store.Repo, onto string) (id 
 }
 
 // storePlan stores the changesets of a plan as drafts, in order, each with its
-// rows of rewrites. Call cleanup after the answer is sent.
+// rows of rewrites. via goes to origins, and check runs in each transaction.
+// Call cleanup after the answer is sent.
 func (m *Merger) storePlan(ctx context.Context, c *access.Caller, repo *store.Repo, how How, onto format.ID,
-	p *Plan) (cleanup func(), err error) {
+	p *Plan, via string, check func(*sql.Tx) error) (cleanup func(), err error) {
 	var stored []*store.Stored
 	cleanup = func() {
 		for _, s := range stored {
@@ -222,12 +226,8 @@ func (m *Merger) storePlan(ctx context.Context, c *access.Caller, repo *store.Re
 			}
 		}
 		s, err := m.store.StoreChangeset(ctx, store.NewChangeset{
-			Repo: repo.Access.ID, Caller: c, Via: c.Via, Parents: n.Body.Parents, Tail: n.Body.Tail, Changes: n.Body.Changes,
-			Contents: contents,
-			Check: func(tx *sql.Tx) error {
-				_, err := writable(ctx, tx, c, repo.Access.ID.String())
-				return err
-			},
+			Repo: repo.Access.ID, Caller: c, Via: via, Parents: n.Body.Parents, Tail: n.Body.Tail, Changes: n.Body.Changes,
+			Contents: contents, Check: check,
 			Rewrite: &store.Rewrite{From: n.From, How: string(how), Onto: onto, Merged: merged[n.ID], Resolved: n.Resolved},
 		})
 		if err != nil {
@@ -238,6 +238,7 @@ func (m *Merger) storePlan(ctx context.Context, c *access.Caller, repo *store.Re
 			return nil, fmt.Errorf("merge: the commit of %s is there already as %s", n.ID, s.ID)
 		}
 		stored = append(stored, s)
+		countCreated(s)
 	}
 	return cleanup, nil
 }

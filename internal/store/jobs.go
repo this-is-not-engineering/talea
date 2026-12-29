@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/this-is-not-engineering/talea/internal/db"
 	"github.com/this-is-not-engineering/talea/internal/fault"
 	"github.com/this-is-not-engineering/talea/internal/format"
 )
@@ -265,6 +266,12 @@ func (s *Store) Work(ctx context.Context, j *Job) (time.Duration, error) {
 		return 7 * 24 * time.Hour, s.Sweep(ctx)
 	case "verify_rows":
 		faults, err := s.CheckRows(ctx)
+		if err == nil {
+			db.VerifyFaults.Reset()
+		}
+		for _, f := range faults {
+			db.VerifyFaults.Add(1, f.Rule)
+		}
 		for _, f := range faults {
 			slog.ErrorContext(ctx, "a row rule failed", "rule", f.Rule, "object", f.Object)
 		}

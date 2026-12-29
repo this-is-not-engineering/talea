@@ -34,6 +34,16 @@ var inputs = map[string]string{
 	"draft_list":         `{"repo":"$R"}`,
 	"repo_create":        `{"repo":"$R"}`,
 	"repo_get":           `{"repo":"$R"}`,
+	"import_start":       `{"repo":"$R","url":"https://example.com/a.git"}`,
+	"import_get":         `{"repo":"$R"}`,
+	"import_stop":        `{"repo":"$R"}`,
+	"follow_start":       `{"repo":"$R","direction":"in","url":"https://example.com/a.git"}`,
+	"follow_get":         `{"repo":"$R"}`,
+	"follow_run":         `{"repo":"$R"}`,
+	"follow_stop":        `{"repo":"$R"}`,
+	"check_set":          `{"repo":"$R","changeset_id":"0000000000000000000000000000000000000000000000000000000000000000","name":"test","state":"requested"}`,
+	"check_list":         `{"repo":"$R","rev":"main"}`,
+	"claim":              `{"name":"test","minutes":10}`,
 	"whoami":             `{"repo":"$R"}`,
 	"token_create":       `{"scope":[{"in":["$R"],"rights":["read"]}],"label":"l","seconds":60}`,
 	"token_list":         `{"principal":"ana"}`,
@@ -45,6 +55,22 @@ var inputs = map[string]string{
 	"limit_set":          `{"principal":"ana","name":"calls_per_minute","value":1}`,
 	"access_change_list": `{"repo":"$R"}`,
 	"email_set":          `{"principal":"ana","email":"eve@example.com","primary":false,"remove":false}`,
+	"search":             `{"repo":"$R","pattern":"one"}`,
+	"history":            `{"repo":"$R"}`,
+	"diff":               `{"repo":"$R","rev":"main"}`,
+	"blame":              `{"repo":"$R","path":"a.txt"}`,
+	"land":               `{"repo":"$R","ref":"main","source":"0000000000000000000000000000000000000000000000000000000000000000"}`,
+	"changeset_combine":  `{"repo":"$R","how":"rebase","source":"0000000000000000000000000000000000000000000000000000000000000000","onto":"main"}`,
+	"ref_list":           `{"repo":"$R"}`,
+	"ref_set":            `{"repo":"$R","ref":"topic","expect":null,"to":"main"}`,
+	"ancestry":           `{"repo":"$R","a":"main","b":"main"}`,
+	"ref_log":            `{"repo":"$R"}`,
+	"rule_set":           `{"repo":"$R","ref":"refs/heads/main","protect":true}`,
+	"rule_list":          `{"repo":"$R"}`,
+	"events":             `{"repo":"$R"}`,
+	"ssh_key_add":        `{"public_key":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB","label":"l","seconds":60}`,
+	"ssh_key_list":       `{}`,
+	"ssh_key_revoke":     `{"key_id":"00000000000000000000000000000001"}`,
 }
 
 func input(t testing.TB, o *operation, repo string) string {
@@ -546,7 +572,7 @@ func TestAgent(t *testing.T) {
 		}
 		tools, err := session.ListTools(ctx, nil)
 		e.must(err)
-		if len(tools.Tools) != 5 {
+		if len(tools.Tools) != 15 {
 			t.Errorf("%d tools", len(tools.Tools))
 		}
 		call := func(name string, arguments obj) (string, bool) {

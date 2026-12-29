@@ -33,11 +33,13 @@ type Command struct {
 	// Stdin must end or fail by itself: Run returns only when it has been read.
 	Stdin  io.Reader
 	Stdout io.Writer
+	Stderr io.Writer // gets all of standard error; an Error keeps only its head
 	// ExtraFiles hands the lock of data_dir to the programs that write refs, and to repack.
 	ExtraFiles []*os.File
 	DataLimit  uint64        // RLIMIT_DATA, for a program that reads a pack from outside; 0 sets none
 	Timeout    time.Duration // 0: only the context
 	MaxOutput  int64         // bytes of standard output; 0: any number
+	Nice       int           // of the whole process group; 0: as this server
 }
 
 // Error is a git program that did not end well. It counts as "unavailable".
@@ -105,6 +107,9 @@ func Run(ctx context.Context, c Command) error {
 	}
 	stderr := &head{}
 	cmd.Stderr = stderr
+	if c.Stderr != nil {
+		cmd.Stderr = io.MultiWriter(stderr, c.Stderr)
+	}
 	var in *gate
 	if c.Stdin != nil {
 		in = &gate{r: c.Stdin, open: make(chan struct{})}
@@ -125,8 +130,14 @@ func Run(ctx context.Context, c Command) error {
 		}
 		return &Error{Args: c.Args, Err: err}
 	}
+	service := serviceOf(c.Args)
+	db.GitProcesses.Add(1, service)
 	// git gets no byte of input before its limits are set.
 	limitErr := limit(cmd.Process.Pid, c.DataLimit)
+	if c.Nice != 0 {
+		// A lower priority is a courtesy: without it the work is the same.
+		syscall.Setpriority(syscall.PRIO_PGRP, cmd.Process.Pid, c.Nice)
+	}
 	if limitErr != nil {
 		cancel(limitErr)
 	}
@@ -135,6 +146,10 @@ func Run(ctx context.Context, c Command) error {
 		close(in.open)
 	}
 	err := cmd.Wait()
+	db.GitProcesses.Add(-1, service)
+	if s := cmd.ProcessState; s != nil {
+		db.GitCPUSeconds.Add((s.UserTime() + s.SystemTime()).Seconds(), service)
+	}
 	if kill != nil {
 		kill.Stop()
 	}
@@ -148,6 +163,18 @@ func Run(ctx context.Context, c Command) error {
 	// Nothing that git started may stay behind.
 	syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 	return &Error{Args: c.Args, Stderr: stderr.b, Err: err}
+}
+
+// serviceOf is the git program of a command line, without the settings before it.
+func serviceOf(args []string) string {
+	for i := 0; i < len(args); i++ {
+		if args[i] == "-c" {
+			i++
+		} else {
+			return args[i]
+		}
+	}
+	return ""
 }
 
 // gate holds back the input until open is closed.

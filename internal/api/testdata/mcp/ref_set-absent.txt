@@ -1,0 +1,10 @@
+tools/call ref_set
+{
+  "repo": "ana/app",
+  "ref": "topic",
+  "expect": null,
+  "to": null
+}
+
+200 isError=false
+== refs/heads/topic is absent; nothing moved

@@ -11,8 +11,8 @@ Found while the code was written, from 2026-12-29 on. Each line is a place where
 | `access.md`, "Erase a person" | An erased account that is enabled again gets its old tokens back. | Open |
 | `access.md`, "Operations" | `principal_admin` can add an address to an account with `server_admin`. | Open |
 | `format.md`, "Rewriting" | The name `erased-<token>` can make a path longer than 2,048 bytes. | Open, step 5 |
-| `format.md`, "When `GitTree` is set" | A new changeset cannot carry a tree that differs from its parent only in form, so such an imported commit gets a wrong git id. | Open, needed in step 3 |
-| `format.md` with `storage.md` | An import may keep a committer time that is negative or unreadable. No rule says what `committed_at` is then. | Refused. Needed in step 3 |
+| `format.md`, "When `GitTree` is set" | A new changeset cannot carry a tree that differs from its parent only in form, so such an imported commit gets a wrong git id. | The received tree is stored and `git_tree_fix` written; git ids stay equal |
+| `format.md` with `storage.md` | An import may keep a committer time that is negative or unreadable. No rule says what `committed_at` is then. | Unreadable is 0, negative is kept, too large is cut to the limit |
 | `format.md`, "Creating a changeset", step 6 | After an erasure, a row is found only by its git id. New trees and contents may then have no owner. | Open, step 5 |
 | `format-vectors.json`, `erased` | It renames one path, while `removal.md` names a component. The bytes of the new content are missing, so four tree ids cannot be checked. | Open, before the freeze |
 | `large-files.md` with `quality.md` | The rules for pointers refuse three forms that git-lfs accepts. The fuzz target wants the same verdict. | The rules of `large-files.md` |
@@ -26,6 +26,35 @@ Found while the code was written, from 2026-12-29 on. Each line is a place where
 | `access.md`, `reading.md` | Nothing about `Origin`, JSON-RPC batches or a client that reads nothing. | Foreign origins without a token and all batches are refused. An answer without progress ends after 60 s. |
 | `events.md`, `reading.md` | No default `limit` for `repo_list` and `dir_list`, no text form for `changeset_get` and `dir_list`. | 100, at most 1,000. A short text form. |
 | `access.md`, "Records" | Unclear whether `repo_create` writes to `access_changes`. | It does not |
+| `reading.md`, "History of a path" with `base` | git leaves out the merge sides that use excluded commits, so exact equality with git is not possible. | Our own rule; differs once in 400 cases |
+| `reading.md`, test 12 | A query with `OR` over two paths does not use `changeset_files_by_path`. | `UNION ALL` |
+| `merging.md`, "Tests that prove it", and `quality.md` | `git merge-tree` follows renames and we do not, so the results differ for renames. | Compared without renames |
+| `merging.md`, "Conflicts" | `done` and the paths have no limit, so the 24 KiB of MCP can cut off `next`. | Open |
+| `merging.md`, "Operations" | `combine` advises `merge` or `squash` for a chain with a merge. Both come in step 5. | Open |
+| `merging.md`, "How `land` works", step 2 | The `merged_files` of an earlier result cannot be built again. | Answered empty |
+| `storage.md`, `moveRefs` steps 3 and 4 | Path rules before the check of readability would tell paths of an unreadable changeset. | Readability first |
+| `events.md`, expiry, with `quality.md`, `event_last` | To delete all old events breaks the rule. | The last event stays |
+| `servers.md`, "Opening the git copy" | The rename of the copy at the claim of a home is missing from "Start". | `KeepCurrent` does it |
+| `git-side.md`, "What a person sees" | No text for the limit of unknown ids and for a malformed request. | Own texts |
+| `import.md`, "Operations" | "Same address" has no meaning for a bundle. | A second bundle gets `conflict` |
+| `import.md`, "On the command line" | `--branches --tags` brings no default branch. | `tal` adds `HEAD` |
+| `import.md`, stop | A stop just before the refs move can still let them move: `MoveRefs` does not ask for the state of the import in its own transaction. | Open |
+| `import.md`, staging | A new import uses the staging of a stopped one again, so objects of another source count as sent to this repository. | Open |
+| `import.md`, "Large repositories" | `cat-file` and `ls-remote` of the converter have no memory limit. | Open |
+| `merging.md`, "Security", and `land` step 9 | `land` can answer `already: true` for a changeset whose work is missing: chain A, B; `changeset_combine` of B drops the work of A (`take: branch`, or `since` A); that result lands; then `land` of B. | Open, medium |
+| `access.md`, path rules | A protected tag counts as reached, so a new protected branch from its history skips the path check. | Open |
+| `events.md` | A change of a grant writes no event. | Open |
+| `access.md`, "SSH keys" | No proof that the person has the private key. Whoever registers the public key of somebody else first gets that person's SSH sessions in the own account. | Open |
+| `access.md`, "SSH keys" | A revoked or expired key cannot be registered again for 400 days. A git-lfs token can live one hour longer than its key. | Open |
+| `git-side.md` and `servers.md`, memory | The limit of memory for requests is for each account. Many accounts or addresses together have none. A pack of millions of objects is listed in memory before a limit counts it. | Open, medium |
+| `checks.md`, "Data" | Runner A loses its lease, B takes the check and reports `fail`; a late `pass` of A replaces it and the branch can move. | As the design says. Open, medium |
+| `servers.md`, "Repack and prune", with `events.md` | A push that renames a branch beside a full repack can leave the git copy without its objects. The rows keep them, so the copy can be built again. | Open, medium |
+| `servers.md`, "Repack and prune" | Nothing protected a running clone, push or import from a prune. | A full repack waits for the runs before it |
+| `git-side.md`, "Security" | Who may push can learn whether the shared store has an object: git answers for unknown ids before the hook. | Open, low |
+| `events.md`, "The incoming hook" | `/hooks/follow/<token>` has the form of a git path of a repository `hooks/follow`. | Routed first |
+| `events.md`, follow, step 3 | A source whose refs are all skipped is not covered. It would delete every branch here. | Treated as empty, the follow stops |
+| `internal.proto` | The hooks are defined as gRPC. | JSON over the unix socket, without a generated client |
+| `checks.md` | `land` as a dry run says to wait for checks that it did not request. | Open, low |
 
 ## Settled in the code
 

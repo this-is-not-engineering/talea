@@ -1,0 +1,20 @@
+POST /v1/import_start
+{
+  "repo": "ana/imported",
+  "url": "https://example.com/team/app.git",
+  "credential": {
+    "user": "ana",
+    "password": "not in any answer"
+  }
+}
+
+200
+Content-Type: application/json
+{
+  "url": "https://example.com/team/app.git",
+  "state": "waiting",
+  "progress": null,
+  "report": null,
+  "started_at": <micros>,
+  "finished_at": null
+}

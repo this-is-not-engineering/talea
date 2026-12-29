@@ -1,0 +1,10 @@
+tools/call check_set
+{
+  "repo": "ana/app",
+  "changeset_id": "<id1>",
+  "name": "test",
+  "state": "requested"
+}
+
+200 isError=false
+test on <id1>: requested

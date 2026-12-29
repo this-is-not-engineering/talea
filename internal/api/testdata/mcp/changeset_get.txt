@@ -15,5 +15,6 @@ tools/call changeset_get
 == acting for admin init, as the caller claims
 == sent over http on <minute>
 == signed
+== landed on refs/heads/main as <id1>
 == message
     Add files

@@ -1,0 +1,16 @@
+POST /v1/rule_set
+{
+  "repo": "ana/app",
+  "ref": "refs/heads/main",
+  "check": "test"
+}
+
+200
+Content-Type: application/json
+{
+  "ref": "refs/heads/main",
+  "check": "test",
+  "branches": [
+    "refs/heads/main"
+  ]
+}

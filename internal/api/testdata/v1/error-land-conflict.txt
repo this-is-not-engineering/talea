@@ -1,0 +1,51 @@
+POST /v1/land
+{
+  "repo": "ana/app",
+  "ref": "main",
+  "source": "<id1>"
+}
+
+409
+Content-Type: application/json
+{
+  "error": {
+    "code": "conflict",
+    "message": "changeset <short> conflicts in a.txt",
+    "retry": false,
+    "details": {
+      "at": "<id1>",
+      "at_subject": "right",
+      "conflicts": [
+        {
+          "path": "a.txt",
+          "kind": "content",
+          "hunks": [
+            {
+              "n": 1,
+              "line": 1,
+              "before": "",
+              "base": "hello\n",
+              "branch": "left\n",
+              "change": "right\n",
+              "after": ""
+            }
+          ]
+        }
+      ],
+      "done": [],
+      "how": "rebase",
+      "next": {
+        "operation": "changeset_combine",
+        "arguments": {
+          "repo": "ana/app",
+          "how": "rebase",
+          "source": "<id1>",
+          "since": "<id2>",
+          "onto": "<id3>"
+        },
+        "text": "Send this call with resolve[] for each path. Then land the new head."
+      },
+      "onto": "<id3>"
+    }
+  }
+}

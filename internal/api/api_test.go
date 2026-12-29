@@ -49,6 +49,28 @@ func (s *syncBuffer) String() string {
 	return s.b.String()
 }
 
+var testServer = format.RowID{1}
+
+// shownCopy stands for the git copies of a server: it shows the events of a
+// move at once. The git side is tested in gitcopy and in cmd/tal.
+type shownCopy struct{ s *store.Store }
+
+func (shownCopy) Bring(context.Context, format.RowID, bool, ...format.ID) (func(), error) {
+	return nil, nil
+}
+
+func (c shownCopy) Sync(ctx context.Context, repo format.RowID, _ int64) error {
+	epoch, err := c.s.Epoch(ctx, repo, testServer)
+	if err != nil {
+		return err
+	}
+	last, _, _, err := c.s.Hidden(ctx, repo)
+	if err != nil {
+		return err
+	}
+	return c.s.ShowEvents(ctx, repo, epoch, last)
+}
+
 // env is one server with the account ana, who administers it.
 type env struct {
 	t   testing.TB
@@ -75,7 +97,7 @@ func each(t *testing.T, f func(t *testing.T, e *env)) {
 func newEnv(t testing.TB, d *db.DB) *env {
 	e := &env{t: t, d: d, dir: t.TempDir(), log: &syncBuffer{}}
 	e.s = store.New(d, e.dir)
-	e.a = newAPI(Config{DB: d, Store: e.s, Limiter: access.NewLimiter(), DataDir: e.dir,
+	e.a = newAPI(Config{DB: d, Store: e.s, Limiter: access.NewLimiter(), DataDir: e.dir, Server: testServer, Copies: shownCopy{e.s}, CredentialKey: make([]byte, 32),
 		Key: ed25519.NewKeyFromSeed(bytes.Repeat([]byte{7}, ed25519.SeedSize)),
 		Log: slog.New(slog.NewJSONHandler(e.log, nil))})
 	server := httptest.NewServer(e.a)

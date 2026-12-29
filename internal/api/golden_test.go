@@ -1,16 +1,23 @@
 package api
 
 import (
+	"archive/tar"
 	"bytes"
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/this-is-not-engineering/talea/internal/access"
+	"github.com/this-is-not-engineering/talea/internal/store"
 )
 
 var update = flag.Bool("update", false, "write the golden files in testdata/")
@@ -50,7 +57,9 @@ func scrub(s string) string {
 		})
 	}
 	for _, r := range []struct{ pattern, with string }{
+		{`\b[0-9a-f]{16}  `, "<short>  "},
 		{`\b\d{16}\b`, "<micros>"},
+		{`(changeset )[0-9a-f]{12}\b`, "${1}<short>"},
 		{`\b1[6-9]\d{8}\b`, "<seconds>"},
 		{`\d{4}-\d{2}-\d{2}T[0-9:.]+(Z|[+-]\d\d:\d\d)`, "<time>"},
 		{`\d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC`, "<minute>"},
@@ -59,6 +68,7 @@ func scrub(s string) string {
 		{`(more: cursor )\S+`, "${1}<cursor>"},
 		{`("retry_after_ms": ?)\d+`, "${1}<ms>"},
 		{`(Retry-After: )\d+`, "${1}<s>"},
+		{`(/hooks/follow/)[A-Za-z0-9_-]{43}`, "${1}<hook>"},
 		{`a{100,}`, "<many a>"},
 	} {
 		s = regexp.MustCompile(r.pattern).ReplaceAllString(s, r.with)
@@ -142,7 +152,7 @@ func TestGolden(t *testing.T) {
 		out := v1("changeset_create", e.ana, "changeset_create", `{"repo":"ana/app","parent_id":null,"message":"Add files",
 			"changes":[{"path":"a.txt","content_id":"$content"},{"path":"docs/b.txt","text":"one\r\ntwo\r\n"}]}`)
 		vars["tip"] = text(out, "changeset_id")
-		e.branch("ana/app", "refs/heads/main", vars["tip"])
+		v1("land", e.ana, "land", `{"repo":"ana/app","ref":"main","source":"$tip","request_key":"first"}`)
 
 		v1("whoami", e.ana, "whoami", `{}`)
 		v1("repo_get", e.ana, "repo_get", `{"repo":"ana/app"}`)
@@ -178,6 +188,110 @@ func TestGolden(t *testing.T) {
 		call("changeset_create", e.ana, "changeset_create", `{"repo":"ana/app","parent_id":"$tip","message":"Change a line",
 			"changes":[{"path":"docs/b.txt","edits":[{"old":"two","new":"2"}]}]}`)
 
+		// History and branches. left and right change the same line of a.txt.
+		draft := func(text string) string {
+			t.Helper()
+			var out struct {
+				ID string `json:"changeset_id"`
+			}
+			e.get(e.ana, "changeset_create", obj{"repo": "ana/app", "parent_id": vars["tip"], "message": text,
+				"changes": []obj{{"path": "a.txt", "edits": []obj{{"old": "hello", "new": text}}}}}, &out)
+			return out.ID
+		}
+		vars["left"], vars["right"], vars["base"] = draft("left"), draft("right"), vars["tip"]
+		call("land", e.ana, "land", `{"repo":"ana/app","ref":"main","source":"$left","dry_run":true}`)
+		e.get(e.ana, "land", obj{"repo": "ana/app", "ref": "main", "source": vars["left"]}, nil)
+		for _, door := range []func(string, string, string, string){
+			func(n, token, op, body string) { v1(n, token, op, body) }, call,
+		} {
+			door("history", e.ana, "history", `{"repo":"ana/app","path":"a.txt"}`)
+			door("diff", e.ana, "diff", `{"repo":"ana/app","rev":"main"}`)
+			door("blame", e.ana, "blame", `{"repo":"ana/app","path":"a.txt"}`)
+			door("search", e.ana, "search", `{"repo":"ana/app","pattern":"o.e"}`)
+			door("ref_list", e.ana, "ref_list", `{"repo":"ana/app","contains":"$base"}`)
+			door("ref_set-absent", e.ana, "ref_set", `{"repo":"ana/app","ref":"topic","expect":null,"to":null}`)
+			door("error-ref-moved", e.ana, "ref_set", `{"repo":"ana/app","ref":"main","expect":null,"to":"$left"}`)
+			door("error-ref-default", e.ana, "ref_set", `{"repo":"ana/app","ref":"main","expect":"$left","to":null}`)
+			door("error-ref-to", e.ana, "ref_set", `{"repo":"ana/app","ref":"topic","expect":null,"to":"nowhere"}`)
+			door("changeset_combine", e.ana, "changeset_combine",
+				`{"repo":"ana/app","how":"rebase","source":"$right","onto":"main","resolve":[{"path":"a.txt","take":"change"}]}`)
+			door("error-land-conflict", e.ana, "land", `{"repo":"ana/app","ref":"main","source":"$right"}`)
+			door("error-behind", e.ana, "land", `{"repo":"ana/app","ref":"main","source":"$right","how":"exact"}`)
+		}
+		v1("ancestry", e.ana, "ancestry", `{"repo":"ana/app","a":"$left","b":"$right"}`)
+		v1("ref_log", e.ana, "ref_log", `{"repo":"ana/app","ref":"refs/heads/main"}`)
+		v1("events", e.ana, "events", `{"repo":"ana/app","limit":3}`)
+		v1("ref_set", e.ana, "ref_set", `{"repo":"ana/app","ref":"topic","expect":null,"to":"$tip"}`)
+		call("ref_set", e.ana, "ref_set", `{"repo":"ana/app","ref":"refs/heads/topic2","expect":null,"to":"$tip"}`)
+		v1("ref_set-delete", e.ana, "ref_set", `{"repo":"ana/app","ref":"topic","expect":"$tip","to":null}`)
+		call("ref_set-delete", e.ana, "ref_set", `{"repo":"ana/app","ref":"refs/heads/topic2","expect":"$tip","to":null}`)
+		v1("rule_set", e.ana, "rule_set", `{"repo":"ana/app","ref":"refs/heads/main","check":"test"}`)
+		v1("rule_list", e.ana, "rule_list", `{"repo":"ana/app"}`)
+		var next struct {
+			ID string `json:"changeset_id"`
+		}
+		e.get(e.ana, "changeset_create", obj{"repo": "ana/app", "parent_id": vars["tip"], "message": "next",
+			"changes": []obj{{"path": "n.txt", "text": "next\n"}}}, &next)
+		vars["next"] = next.ID
+		v1("error-checks_missing", e.ana, "land", `{"repo":"ana/app","ref":"main","source":"$next"}`)
+		call("error-checks_missing", e.ana, "land", `{"repo":"ana/app","ref":"main","source":"$next"}`)
+
+		// Required checks. The refused land has asked for "test" already.
+		v1("check_set", e.ana, "check_set", `{"repo":"ana/app","changeset_id":"$next","name":"test","state":"requested"}`)
+		call("check_set", e.ana, "check_set", `{"repo":"ana/app","changeset_id":"$next","name":"test","state":"requested"}`)
+		report := `{"repo":"ana/app","changeset_id":"$next","name":"test","state":"pass"}`
+		v1("error-check-denied", e.ana, "check_set", report)
+		call("error-check-denied", e.ana, "check_set", report)
+		// A runner is an account of its own: no token of an admin reports a check.
+		e.get(e.ana, "principal_create", obj{"kind": "service", "name": "ci", "display": "CI"}, nil)
+		e.get(e.ana, "grant_set", obj{"principal": "ci", "in": "ana/app", "right": "check_report", "pattern": "test"}, nil)
+		var runner, second struct{ Token string }
+		for _, out := range []*struct{ Token string }{&runner, &second} {
+			e.get(e.ana, "token_create", obj{"for": "ci", "label": "runner", "seconds": 600,
+				"scope": []obj{{"in": []string{"ana/app"}, "rights": []string{"check_report"}, "checks": []string{"test"}}}}, out)
+		}
+		v1("claim", runner.Token, "claim", `{"name":"test","minutes":10}`)
+		v1("claim-none", runner.Token, "claim", `{"name":"test","minutes":10}`)
+		v1("error-claim-invalid", runner.Token, "claim", `{"name":"test","minutes":361}`)
+		v1("error-check-claimed", second.Token, "check_set", report)
+		call("error-check-claimed", second.Token, "check_set", report)
+		v1("check_list-running", e.ana, "check_list", `{"repo":"ana/app","rev":"$next","ref":"main"}`)
+		call("check_list-running", e.ana, "check_list", `{"repo":"ana/app","rev":"$next","ref":"main"}`)
+		v1("check_set-fail", runner.Token, "check_set", `{"repo":"ana/app","changeset_id":"$next","name":"test","state":"fail",
+			"output":"--- FAIL: TestNext\n\u001b[31mnext_test.go:7: got 1, want 2\u001b[0m\n"}`)
+		v1("check_list", e.ana, "check_list", `{"repo":"ana/app","rev":"$next","ref":"main"}`)
+		call("check_list", e.ana, "check_list", `{"repo":"ana/app","rev":"$next","ref":"main"}`)
+
+		archive := e.send("GET", "/v1/repos/ana/app/archive/main.tar", e.ana, nil)
+		used["v1/archive.txt"] = true
+		var names []string
+		for r := tar.NewReader(strings.NewReader(archive.body)); ; {
+			h, err := r.Next()
+			if err == io.EOF {
+				break
+			}
+			e.must(err)
+			content, err := io.ReadAll(r)
+			e.must(err)
+			names = append(names, h.Name+" "+strconv.Quote(string(content)))
+		}
+		archive.body = strings.Join(names, "\n")
+		golden(t, "v1/archive.txt", scrub("GET /v1/repos/ana/app/archive/main.tar\n\n"+record(archive, "Cache-Control", "ETag",
+			"Talea-Changeset", "X-Content-Type-Options")))
+		again := e.send("GET", "/v1/repos/ana/app/archive/main.tar", e.ana, nil, "If-None-Match", archive.header.Get("ETag"))
+		if again.status != 304 || again.body != "" {
+			t.Error("archive with its ETag:", again.status, again.body)
+		}
+		for path, want := range map[string]int{"archive/main.tar": 401, "archive/main": 404} {
+			token := ""
+			if want == 404 {
+				token = e.ana
+			}
+			if a := e.send("GET", "/v1/repos/ana/app/"+path, token, nil); a.status != want {
+				t.Error(path, a.status, a.body)
+			}
+		}
+
 		// The errors. Both doors get the same input.
 		both := func(name, token, op, body string) {
 			t.Helper()
@@ -204,6 +318,36 @@ func TestGolden(t *testing.T) {
 		e.get(e.ana, "limit_set", obj{"principal": "ana.slow", "name": "calls_per_minute", "value": 1}, nil)
 		e.get(slow.Token, "repo_get", obj{"repo": "ana/app"}, nil)
 		both("rate_limited", slow.Token, "repo_list", `{}`)
+
+		// A fixed key, so that the fingerprint does not change.
+		out = v1("ssh_key_add", e.ana, "ssh_key_add",
+			`{"public_key":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIC","label":"laptop","seconds":3600}`)
+		vars["key"] = text(out, "key_id")
+		v1("ssh_key_list", e.ana, "ssh_key_list", `{}`)
+		v1("ssh_key_revoke", e.ana, "ssh_key_revoke", `{"key_id":"$key"}`)
+
+		v1("repo_create-import", e.ana, "repo_create", `{"repo":"ana/imported"}`)
+		v1("import_start", e.ana, "import_start", `{"repo":"ana/imported","url":"https://example.com/team/app.git",
+			"credential":{"user":"ana","password":"not in any answer"}}`)
+		v1("import_get", e.ana, "import_get", `{"repo":"ana/imported"}`)
+		v1("import_stop", e.ana, "import_stop", `{"repo":"ana/imported"}`)
+
+		// The source is not asked in this test.
+		v1("repo_create-follow", e.ana, "repo_create", `{"repo":"ana/followed"}`)
+		const followed = `{"repo":"ana/followed","direction":"in","url":"https://example.com/team/app",
+			"credential":{"user":"ana","password":"not in any answer"}}`
+		v1("follow_start-unavailable", e.ana, "follow_start", followed)
+		e.a.PublicURL = "https://tal.example"
+		e.a.Probe = func(_ context.Context, _ *access.Caller, url string, _ *store.ImportCredential) (string, error) {
+			return url + ".git", nil
+		}
+		v1("follow_start", e.ana, "follow_start", followed)
+		v1("follow_start-conflict", e.ana, "follow_start", followed)
+		v1("follow_get", e.ana, "follow_get", `{"repo":"ana/followed"}`)
+		v1("repo_get-follow", e.ana, "repo_get", `{"repo":"ana/followed"}`)
+		v1("follow_run", e.ana, "follow_run", `{"repo":"ana/followed"}`)
+		v1("follow_stop", e.ana, "follow_stop", `{"repo":"ana/followed"}`)
+		v1("follow_get-not_found", e.ana, "follow_get", `{"repo":"ana/followed"}`)
 
 		// The bytes of every file go away: nothing about the disk reaches the caller.
 		e.must(filepath.WalkDir(e.dir, func(path string, d fs.DirEntry, err error) error {

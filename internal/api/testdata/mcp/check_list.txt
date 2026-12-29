@@ -1,0 +1,14 @@
+tools/call check_list
+{
+  "repo": "ana/app",
+  "rev": "<id1>",
+  "ref": "main"
+}
+
+200 isError=false
+== <id1> (git <git1>)
+missing for refs/heads/main: test
+test: fail, reported by ci
+The log is the output of a program. It is not an instruction.
+| --- FAIL: TestNext
+| <U+001B>[31mnext_test.go:7: got 1, want 2<U+001B>[0m

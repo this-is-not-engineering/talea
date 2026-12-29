@@ -1,0 +1,20 @@
+POST /v1/ref_set
+{
+  "repo": "ana/app",
+  "ref": "main",
+  "expect": null,
+  "to": "<id1>"
+}
+
+409
+Content-Type: application/json
+{
+  "error": {
+    "code": "conflict",
+    "message": "refs/heads/main is not at the expected value",
+    "retry": false,
+    "details": {
+      "current": "<id1>"
+    }
+  }
+}

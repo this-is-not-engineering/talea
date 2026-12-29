@@ -1,0 +1,11 @@
+tools/call check_set
+{
+  "repo": "ana/app",
+  "changeset_id": "<id1>",
+  "name": "test",
+  "state": "pass"
+}
+
+200 isError=false
+== conflict: another runner has test now
+{"reason":"claimed"}

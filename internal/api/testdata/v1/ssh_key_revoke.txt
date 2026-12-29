@@ -1,0 +1,18 @@
+POST /v1/ssh_key_revoke
+{
+  "key_id": "<row1>"
+}
+
+200
+Content-Type: application/json
+{
+  "key_id": "<row1>",
+  "account": "ana",
+  "fingerprint": "SHA256:baqJQcVDEweKmw1OiZxGooCG2MGxYtwsQQzzOstxmiA",
+  "token_id": "<row2>",
+  "scope": null,
+  "label": "laptop",
+  "created_at": <micros>,
+  "expires_at": <micros>,
+  "revoked_at": <micros>
+}

@@ -23,6 +23,7 @@ import (
 	"github.com/this-is-not-engineering/talea/internal/db"
 	"github.com/this-is-not-engineering/talea/internal/format"
 	"github.com/this-is-not-engineering/talea/internal/gitcopy"
+	"github.com/this-is-not-engineering/talea/internal/merge"
 	"github.com/this-is-not-engineering/talea/internal/store"
 )
 
@@ -104,12 +105,35 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger, listening func(net.
 		return err
 	}
 	limiter := access.NewLimiter()
+	// run ends when the server cannot go on; jobs, git and the lease outlive ctx.
+	run, fail := context.WithCancelCause(context.WithoutCancel(ctx))
+	defer fail(nil)
+	copies := gitcopy.New(run, gitcopy.Config{DB: d, Store: st, Limiter: limiter, DataDir: cfg.DataDir, Server: s.id,
+		Lock: lock, Log: log})
+	defer copies.Close()
+	credentials, err := readKey(cfg.DataDir, credentialKey)
+	if err != nil {
+		return err
+	}
+	imports, err := gitcopy.NewImporter(ctx, copies, credentials, cfg.OutgoingHosts)
+	if err != nil {
+		return err
+	}
+	landing := merge.New(d, st, limiter, key)
+	landing.AtHome(s.id, copies)
+	copies.LandWith(landPushed(landing))
+	if err := copies.Hooks(); err != nil {
+		return err
+	}
 	mux := http.NewServeMux()
+	copies.Register(mux)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { answer(w, true) })
 	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) { answer(w, s.ready(r.Context())) })
 	mux.HandleFunc("GET /v1/signing_keys", signingKeys(d, limiter, cfg.Host(), log))
-	mux.Handle("/", api.New(api.Config{DB: d, Store: st, Limiter: limiter, Key: key, Server: s.id, DataDir: cfg.DataDir, Log: log}))
-	web := &http.Server{Handler: cfg.withCallerAddr(mux), ReadHeaderTimeout: 10 * time.Second,
+	mux.Handle("/", api.New(api.Config{DB: d, Store: st, Limiter: limiter, Key: key, Server: s.id, DataDir: cfg.DataDir, Log: log,
+		Copies: copies, CredentialKey: credentials, Importer: imports, Probe: imports.Probe,
+		PublicURL: strings.TrimSuffix(cfg.PublicURL, "/")}))
+	web := &http.Server{Handler: cfg.withCallerAddr(withFollowHook(mux, followHook(d, st, limiter, log))), ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout: time.Minute, // an upload moves it with each read
 		IdleTimeout: 2 * time.Minute, ErrorLog: slog.NewLogLogger(log.Handler(), slog.LevelWarn)}
 
@@ -120,13 +144,25 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger, listening func(net.
 	if cfg.TLS.Cert == "" {
 		listener = onlyTrusted{listener, cfg}
 	}
-	// run ends when the server cannot go on; jobs and the lease outlive ctx.
-	run, fail := context.WithCancelCause(context.WithoutCancel(ctx))
-	defer fail(nil)
+	if cfg.MetricsAddr != "" {
+		stopMetrics, err := s.serveMetrics(run, version)
+		if err != nil {
+			listener.Close()
+			return err
+		}
+		defer stopMetrics()
+	}
 	jobs, stopJobs := context.WithCancel(run)
 	defer stopJobs()
 	jobsDone, leaseDone := make(chan struct{}), make(chan struct{})
-	go func() { defer close(jobsDone); runJobs(jobs, st, s.leased, log) }()
+	go func() {
+		defer close(jobsDone)
+		defer loseChecks(jobs, st, s.leased, log)()
+		runJobs(jobs, st, imports.Run, copies.Repack, s.leased, log)
+	}()
+	// After the homes are taken: the copies of this server that lack a move.
+	keptDone := make(chan struct{})
+	go func() { defer close(keptDone); copies.KeepCurrent(jobs) }()
 	go func() { defer close(leaseDone); s.keepLease(run, fail) }()
 	served := make(chan error, 1)
 	go func() {
@@ -152,6 +188,7 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger, listening func(net.
 		failed = context.Cause(run)
 	case failed = <-served:
 	}
+	st.StopEvents() // waiting calls return with what they have
 	closing, cancel := context.WithTimeout(context.Background(), requestWait)
 	defer cancel()
 	if err := web.Shutdown(closing); err != nil {
@@ -160,6 +197,8 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger, listening func(net.
 	}
 	stopJobs()
 	<-jobsDone
+	<-keptDone
+	copies.Close()         // ends the git programs that still run
 	fail(context.Canceled) // ends the lease loop
 	<-leaseDone
 	if failed != nil {

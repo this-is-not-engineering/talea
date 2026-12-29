@@ -1,0 +1,26 @@
+POST /v1/land
+{
+  "repo": "ana/app",
+  "ref": "main",
+  "source": "<id1>",
+  "request_key": "first"
+}
+
+200
+Content-Type: application/json
+{
+  "ref": "refs/heads/main",
+  "old": null,
+  "new": "<id1>",
+  "new_git_id": "<git1>",
+  "move_no": 1,
+  "event_no": 2,
+  "mapping": [
+    {
+      "from": "<id1>",
+      "to": "<id1>"
+    }
+  ],
+  "merged_files": [],
+  "already": false
+}

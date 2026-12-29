@@ -1,0 +1,15 @@
+POST /v1/claim
+{
+  "name": "test",
+  "minutes": 361
+}
+
+400
+Content-Type: application/json
+{
+  "error": {
+    "code": "invalid",
+    "message": "minutes is 1 to 360",
+    "retry": false
+  }
+}

@@ -2,7 +2,7 @@
 
 An open source-control server, written in Go, for teams where people and AI agents work in the same repositories. It is meant as a base that forge products can be built on, as GitHub and GitLab were built on git.
 
-**Status: under construction. A server of one machine runs and does what step 1 of the plan builds: an agent can create and read changesets. There are no branches to land on and no git clone yet.** [Try it](#try-it).
+**Status: under construction. A server of one machine runs and does what steps 1 to 3 of the plan build: an agent can create, read and land changesets, a stock `git` can clone, fetch and push over HTTPS, and `tal import` brings in a git repository. A branch can require checks. There is no git over SSH yet.** [Try it](#try-it).
 
 ## What it will be
 
@@ -51,6 +51,32 @@ id=$(tail -n 1 $d/out)
 tal show ana/shop $id
 tal ls ana/shop --rev $id
 tal cat ana/shop README.md --rev $id
+
+# Land it on main. A stock git clones it, with the token as the password.
+tal land ana/shop $id
+git -c credential.helper= -c credential.helper='!f() { echo username=ana; echo "password=$TAL_TOKEN"; }; f' \
+  clone $TAL_SERVER/ana/shop $d/shop
+git -C $d/shop log --format='%h %an: %s'
+git -C $d/shop fsck
+
+# A second change, landed, read without a clone.
+echo 'hello again' > $d/readme
+tal changeset create ana/shop --parent $id -m 'Say more' --put README.md=$d/readme | tee $d/out
+id=$(tail -n 1 $d/out)
+tal land ana/shop $id
+tal log ana/shop
+tal diff ana/shop main
+
+# A third change, with a stock git. The committer must be an address of ana.
+login='!f() { echo username=ana; echo "password=$TAL_TOKEN"; }; f'
+git -C $d/shop config credential.helper "$login"
+git -C $d/shop config user.name ana
+git -C $d/shop config user.email ana@users.127.0.0.1
+git -C $d/shop pull -q --rebase
+echo bye >> $d/shop/README.md
+git -C $d/shop commit -q -a -m 'Say bye'
+git -C $d/shop push
+tal log ana/shop
 
 # A token for an agent, which then uses the tools over MCP.
 api principal_create '{"kind":"agent","name":"ana.claude","display":"Claude"}'

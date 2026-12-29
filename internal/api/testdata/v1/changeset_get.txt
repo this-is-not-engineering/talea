@@ -23,5 +23,11 @@ Content-Type: application/json
     "via": "http",
     "at": <micros>
   },
-  "landed": []
+  "landed": [
+    {
+      "ref": "refs/heads/main",
+      "move_no": 1,
+      "landed_id": "<id1>"
+    }
+  ]
 }

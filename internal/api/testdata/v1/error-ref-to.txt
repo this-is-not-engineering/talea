@@ -1,0 +1,20 @@
+POST /v1/ref_set
+{
+  "repo": "ana/app",
+  "ref": "topic",
+  "expect": null,
+  "to": "nowhere"
+}
+
+404
+Content-Type: application/json
+{
+  "error": {
+    "code": "not_found",
+    "message": "to: no such changeset",
+    "retry": false,
+    "details": {
+      "field": "to"
+    }
+  }
+}

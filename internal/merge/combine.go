@@ -72,9 +72,14 @@ type MergedFile struct {
 	Path      []byte
 }
 
-// MarshalJSON gives the path in the form of the API.
+// MarshalJSON gives the path in the form of the API. A zero changeset is left
+// out: a dry run of land does not know it.
 func (f MergedFile) MarshalJSON() ([]byte, error) {
-	return json.Marshal(map[string]any{"changeset_id": f.Changeset, "path": read.PathOut(f.Path)})
+	out := map[string]any{"path": read.PathOut(f.Path)}
+	if f.Changeset != (format.ID{}) {
+		out["changeset_id"] = f.Changeset
+	}
+	return json.Marshal(out)
 }
 
 // The limits of one call (merging.md, "Merging the text of one file").

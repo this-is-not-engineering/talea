@@ -18,6 +18,7 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -53,11 +54,16 @@ type Merger struct {
 	store   *store.Store
 	limiter *access.Limiter
 	key     ed25519.PrivateKey
+
+	// For land: this server, its git copies and the locks of its branches.
+	server format.RowID
+	copies GitCopy
+	locks  sync.Map
 }
 
 // New gives the merger of a server. key signs the commits that it writes.
 func New(d *db.DB, s *store.Store, l *access.Limiter, key ed25519.PrivateKey) *Merger {
-	return &Merger{d, s, l, key}
+	return &Merger{db: d, store: s, limiter: l, key: key}
 }
 
 // ChangesetCreate is the input of changeset_create.
@@ -149,6 +155,7 @@ type Error struct {
 	Message    string
 	Details    map[string]any
 	RetryAfter time.Duration // for a limit that waiting helps
+	GitLines   []string      // what git prints for checks_missing
 }
 
 func (e *Error) Error() string { return e.Code.Error() + ": " + e.Message }
@@ -334,6 +341,7 @@ func (m *Merger) Create(ctx context.Context, c *access.Caller, in ChangesetCreat
 	}
 	out.ChangesetID, out.GitID, out.Time = stored.ID, stored.Git, seconds
 	out.Existed, out.ExpiresAt, out.cleanup = stored.Existed, stored.ExpiresAt, stored.Cleanup
+	countCreated(stored)
 	return out, nil
 }
 
@@ -376,6 +384,11 @@ func (m *Merger) view(ctx context.Context, fn func(*sql.Tx) error) error {
 // writable finds the repository and checks the right and the mode. The
 // transaction of the write asks again.
 func writable(ctx context.Context, tx *sql.Tx, c *access.Caller, name string) (*store.Repo, error) {
+	return permitted(ctx, tx, c, name, access.Ask{Right: "write"})
+}
+
+// permitted is writable for any right that a write of this package needs.
+func permitted(ctx context.Context, tx *sql.Tx, c *access.Caller, name string, ask access.Ask) (*store.Repo, error) {
 	repo, err := store.FindRepo(ctx, tx, name)
 	if errors.Is(err, access.ErrNotFound) {
 		return nil, refuse(access.ErrNotFound, map[string]any{"field": "repo"}, "no such repository")
@@ -383,7 +396,6 @@ func writable(ctx context.Context, tx *sql.Tx, c *access.Caller, name string) (*
 	if err != nil {
 		return nil, err
 	}
-	ask := access.Ask{Right: "write"}
 	switch err := access.Require(ctx, tx, c, ask, &repo.Access, repo.Name); {
 	case errors.Is(err, access.ErrNotFound):
 		return nil, refuse(access.ErrNotFound, map[string]any{"field": "repo"}, "no such repository")
@@ -394,8 +406,8 @@ func writable(ctx context.Context, tx *sql.Tx, c *access.Caller, name string) (*
 		} else if answer == access.NoScope {
 			lacks = "token"
 		}
-		return nil, refuse(access.ErrDenied, map[string]any{"right": "write", "lacks": lacks},
-			"the %s has no right write on %s", lacks, repo.Name)
+		return nil, refuse(access.ErrDenied, map[string]any{"right": ask.Right, "lacks": lacks},
+			"the %s has no right %s on %s", lacks, ask.Right, repo.Name)
 	case err != nil:
 		return nil, err
 	}

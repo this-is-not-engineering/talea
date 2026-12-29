@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/this-is-not-engineering/talea/internal/db"
 	"github.com/this-is-not-engineering/talea/internal/fault"
 	"github.com/this-is-not-engineering/talea/internal/format"
 )
@@ -295,6 +296,7 @@ func (s *Store) Expire(ctx context.Context) (full bool, err error) {
 		_, err := tx.ExecContext(ctx, `DELETE FROM ssh_keys WHERE expires_at<$1`, old)
 		return err
 	}))
+	failed = append(failed, s.emptyOutput(ctx))
 	return drafts == expireBatch || uploads == expireBatch, errors.Join(failed...)
 }
 
@@ -316,6 +318,7 @@ func (s *Store) expireRow(ctx context.Context, tx *sql.Tx, row expiredRow, t int
 	if err != nil || n == 0 {
 		return err
 	}
+	db.Changesets.Add(1, "expired")
 	// The checks of a changeset that no ref reaches go with its draft.
 	if _, err := tx.ExecContext(ctx, `DELETE FROM checks WHERE repo_id=$1 AND changeset_id=$2 AND NOT EXISTS (
 		SELECT 1 FROM changesets c CROSS JOIN reached h

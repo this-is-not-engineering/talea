@@ -22,3 +22,13 @@ func limit(pid int, data uint64) error {
 	}
 	return nil
 }
+
+// memoryLimit is RLIMIT_DATA of the git programs of one import: a quarter of the
+// machine, because two can run at once.
+func memoryLimit() uint64 {
+	var s unix.Sysinfo_t
+	if err := unix.Sysinfo(&s); err != nil {
+		return 0
+	}
+	return uint64(s.Totalram) * uint64(s.Unit) / 4
+}

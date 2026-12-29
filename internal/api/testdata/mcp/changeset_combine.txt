@@ -1,0 +1,18 @@
+tools/call changeset_combine
+{
+  "repo": "ana/app",
+  "how": "rebase",
+  "source": "<id1>",
+  "onto": "main",
+  "resolve": [
+    {
+      "path": "a.txt",
+      "take": "change"
+    }
+  ]
+}
+
+200 isError=false
+== head <id2>
+== <id1> is now <id2>
+== what is new is stored as drafts; no branch moved

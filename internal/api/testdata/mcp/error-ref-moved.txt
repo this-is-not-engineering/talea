@@ -1,0 +1,11 @@
+tools/call ref_set
+{
+  "repo": "ana/app",
+  "ref": "main",
+  "expect": null,
+  "to": "<id1>"
+}
+
+200 isError=false
+== conflict: refs/heads/main is not at the expected value
+{"current":"<id1>"}

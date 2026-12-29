@@ -1,0 +1,10 @@
+tools/call check_set
+{
+  "repo": "ana/app",
+  "changeset_id": "<id1>",
+  "name": "test",
+  "state": "pass"
+}
+
+200 isError=true
+== denied: the token does not allow check_report on ana/app test
