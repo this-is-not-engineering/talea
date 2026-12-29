@@ -40,12 +40,15 @@ ON CONFLICT (repo_id, changeset_id, name) DO UPDATE SET
 WHERE checks.state = 'fail'
 RETURNING state`
 
-// No row means that another runner has the job.
+// No row means that another runner has the job. A fail of a runner is not
+// turned into a pass by one that lost the job before it.
 const reportCheck = insertCheck + `VALUES ($1,$2,$3,$4,$5,$6,NULL,$7,NULL,0,0,$8,$7)
 ON CONFLICT (repo_id, changeset_id, name) DO UPDATE SET
   state = excluded.state, output = excluded.output, lease_until = 0,
   reported_by = excluded.reported_by, updated_at = excluded.updated_at
-WHERE checks.state <> 'running' OR checks.lease_until <= $7 OR checks.claimed_by = $9
+WHERE (checks.state <> 'running' OR checks.lease_until <= $7 OR checks.claimed_by = $9)
+  AND NOT (checks.state = 'fail' AND excluded.state = 'pass'
+    AND checks.claimed_by IS NOT NULL AND checks.claimed_by IS DISTINCT FROM $9)
 RETURNING state`
 
 // lockChecks takes the repository row, as moveRefs does, so that a result and a
@@ -314,7 +317,7 @@ func (s *Store) CheckSet(ctx context.Context, c *access.Caller, in CheckSetInput
 		err = tx.QueryRowContext(ctx, reportCheck, repo.Access.ID[:], id[:], in.Name, repo.Pool[:], in.State,
 			cleanOutput(in.Output), t, c.Principal[:], orNull(c.TokenID)).Scan(&state)
 		if errors.Is(err, sql.ErrNoRows) {
-			return noMove(access.ErrConflict, map[string]any{"reason": "claimed"}, "another runner has %s now", in.Name)
+			return noMove(access.ErrConflict, map[string]any{"reason": "claimed"}, "another runner took %s after you", in.Name)
 		}
 		if err != nil || was == state { // a repeated report writes no event
 			return err
