@@ -352,7 +352,10 @@ func TestRefusedReads(t *testing.T) {
 		diffs := func(c *access.Caller, in Diff) error { _, err := x.r.Diff(ctx, c, in); return err }
 		blame := func(c *access.Caller, in Blame) error { _, err := x.r.Blame(ctx, c, in); return err }
 		ancestry := func(c *access.Caller, in Ancestry) error { _, err := x.r.Ancestry(ctx, c, in); return err }
-		archive := func(c *access.Caller, rev string) error { _, err := x.r.Archive(ctx, c, "ana/app", rev); return err }
+		archive := func(c *access.Caller, rev string) error {
+			_, err := x.r.Archive(ctx, c, "ana/app", rev, false)
+			return err
+		}
 		app := "ana/app"
 		for name, c := range map[string]struct {
 			err  error
@@ -579,7 +582,7 @@ func TestArchive(t *testing.T) {
 			"caf\xe9": text("c\n"), long: text("long\n"),
 		})
 		x.branch(x.repo, "refs/heads/main", tip)
-		a, err := x.r.Archive(ctx, x.ana, "ana/app", "main")
+		a, err := x.r.Archive(ctx, x.ana, "ana/app", "main", false)
 		must(t, err)
 		if a.ChangesetID != tip || a.ETag != "tar1-"+tip.String()+"-0" {
 			t.Errorf("%s %s", a.ChangesetID, a.ETag)

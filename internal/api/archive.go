@@ -30,7 +30,7 @@ func (a *api) archive(w http.ResponseWriter, r *http.Request) {
 	}
 	if err == nil {
 		err = a.guarded(ctx, st, name, []string{rev}, func() (err error) {
-			tree, err = a.read.Archive(ctx, st.caller, name, rev)
+			tree, err = a.read.Archive(ctx, st.caller, name, rev, r.URL.Query().Get("lfs") == "true")
 			return err
 		})
 	}
@@ -43,11 +43,13 @@ func (a *api) archive(w http.ResponseWriter, r *http.Request) {
 	}
 	etag := `"` + tree.ETag + `"`
 	h := w.Header()
-	h.Set("ETag", etag)
+	if tree.ETag != "" {
+		h.Set("ETag", etag)
+	}
 	h.Set("Talea-Changeset", tree.ChangesetID.String())
 	h.Set("Cache-Control", "private, no-cache")
 	h.Set("X-Content-Type-Options", "nosniff")
-	if slices.Contains(strings.Split(strings.ReplaceAll(r.Header.Get("If-None-Match"), " ", ""), ","), etag) {
+	if tree.ETag != "" && slices.Contains(strings.Split(strings.ReplaceAll(r.Header.Get("If-None-Match"), " ", ""), ","), etag) {
 		st.log(l)
 		w.WriteHeader(http.StatusNotModified)
 		return
