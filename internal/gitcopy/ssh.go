@@ -25,17 +25,19 @@ import (
 // Variables only for the tests.
 var firstCommand = 6 * time.Hour // from the list of refs to the commands of a push
 
-// SSHSession is one exec of git-upload-pack or git-receive-pack on a
-// connection that has signed with a registered key.
+// SSHSession is one exec of git-upload-pack, git-receive-pack or
+// git-lfs-authenticate on a connection that has signed with a registered key.
 type SSHSession struct {
-	Service     string // "git-upload-pack" or "git-receive-pack"
+	Service     string // "git-upload-pack", "git-receive-pack" or "git-lfs-authenticate"
 	Repo        string // owner/name in lower case, without .git
 	Fingerprint []byte // of the key that signed
 	Addr        netip.Addr
 	Protocol    string // GIT_PROTOCOL: "", "version=1" or "version=2"
 	In          io.Reader
 	Out         io.Writer
-	Cut         func() // closes the connection: the time limit of a quiet client
+	Errors      io.Writer // of git-lfs-authenticate: what it prints for a person
+	Upload      bool      // of git-lfs-authenticate
+	Cut         func()    // closes the connection: the time limit of a quiet client
 }
 
 // sshRun is a session with its time limits.
@@ -103,8 +105,11 @@ func (c *Copies) ServeSSH(ctx context.Context, session SSHSession) int {
 	r.RemoteAddr = netip.AddrPortFrom(session.Addr, 0).String()
 	s := &sshRun{SSHSession: session, r: r}
 	op := "git_upload_pack"
-	if s.Service == "git-receive-pack" {
+	switch s.Service {
+	case "git-receive-pack":
 		op = "git_receive_pack"
+	case "git-lfs-authenticate":
+		op = "git_lfs_authenticate"
 	}
 	defer func(start time.Time) {
 		db.RequestSeconds.Since(start, op, "git_ssh")
@@ -113,8 +118,11 @@ func (c *Copies) ServeSSH(ctx context.Context, session SSHSession) int {
 		db.RequestBytes.Add(float64(s.in), "git_ssh", "in")
 		db.RequestBytes.Add(float64(s.out), "git_ssh", "out")
 	}(time.Now())
-	if op == "git_receive_pack" {
+	switch op {
+	case "git_receive_pack":
 		return c.sshReceive(ctx, s)
+	case "git_lfs_authenticate":
+		return c.sshAuthenticate(ctx, s)
 	}
 	return c.sshUpload(ctx, s)
 }

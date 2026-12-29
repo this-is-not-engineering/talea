@@ -58,6 +58,7 @@ func (c *Copies) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /{owner}/{name}/info/refs", measured("git_refs", c.infoRefs))
 	mux.HandleFunc("POST /{owner}/{name}/git-upload-pack", measured("git_upload_pack", c.uploadPack))
 	mux.HandleFunc("POST /{owner}/{name}/git-receive-pack", measured("git_receive_pack", c.receivePack))
+	c.registerLFS(mux)
 }
 
 // measured counts the time and the bytes of one git request; log counts its

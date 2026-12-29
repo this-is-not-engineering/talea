@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/this-is-not-engineering/talea/internal/access"
@@ -23,6 +24,8 @@ import (
 type Store struct {
 	db  *db.DB
 	dir string // data_dir
+
+	objectsSwept atomic.Int64 // when expireObjects last ran, in microseconds
 
 	durable sync.Map // directories whose own entry is on disk
 

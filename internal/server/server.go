@@ -109,7 +109,7 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger, listening func(net.
 	run, fail := context.WithCancelCause(context.WithoutCancel(ctx))
 	defer fail(nil)
 	copies := gitcopy.New(run, gitcopy.Config{DB: d, Store: st, Limiter: limiter, DataDir: cfg.DataDir, Server: s.id,
-		Lock: lock, Log: log})
+		Lock: lock, Log: log, PublicURL: strings.TrimSuffix(cfg.PublicURL, "/")})
 	defer copies.Close()
 	credentials, err := readKey(cfg.DataDir, credentialKey)
 	if err != nil {
