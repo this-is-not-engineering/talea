@@ -71,6 +71,8 @@ var inputs = map[string]string{
 	"ref_set":            `{"repo":"$R","ref":"topic","expect":null,"to":"main"}`,
 	"ancestry":           `{"repo":"$R","a":"main","b":"main"}`,
 	"ref_log":            `{"repo":"$R"}`,
+	"change_get":         `{"repo":"$R","change_id":"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"}`,
+	"change_list":        `{"repo":"$R"}`,
 	"rule_set":           `{"repo":"$R","ref":"refs/heads/main","protect":true}`,
 	"rule_list":          `{"repo":"$R"}`,
 	"events":             `{"repo":"$R"}`,
@@ -227,6 +229,9 @@ func TestCredentials(t *testing.T) {
 			want := 401
 			if o.reads && o.name != "whoami" {
 				want = 200
+			}
+			if o.name == "change_get" {
+				want = 404 // no input can name a change: its id is random
 			}
 			if a := e.v1("", o.name, input(t, o, "ana/app")); a.status != want {
 				t.Errorf("%s without a credential: %d %s", o.name, a.status, a.body)

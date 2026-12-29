@@ -91,6 +91,8 @@ func goodData(t *testing.T, s *Store) {
 
 	exec(t, s, `INSERT INTO rewrites (repo_id, changeset_id, from_id, pool_id, how, onto_id, principal_id, merged_files, resolved_files, created_at)
 		VALUES ($1,$2,$3,$4,'rebase',$3,$5,0,0,0)`, r, c3[:], c2[:], p, who)
+	// The stored changesets have changes of their own: c3 gets the one below.
+	exec(t, s, `DELETE FROM change_versions WHERE changeset_id=$1`, c3[:])
 	exec(t, s, `INSERT INTO changes (repo_id, change_id, label, target, versions, created_at) VALUES ($1,$2,'x',$3,1,0)`, r, id(8), main)
 	exec(t, s, `INSERT INTO change_versions (repo_id, change_id, version, changeset_id, pool_id) VALUES ($1,$2,1,$3,$4)`, r, id(8), c3[:], p)
 	exec(t, s, `INSERT INTO checks (repo_id, changeset_id, name, pool_id, state, output, requested_at, lease_until, attempts, reported_by, updated_at)

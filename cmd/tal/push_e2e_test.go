@@ -351,6 +351,36 @@ func TestPushForBranchEndToEnd(t *testing.T) {
 		if f.head(merger, "origin/main^2") != pushed {
 			t.Errorf("the second parent is %s, pushed %s", f.head(merger, "origin/main^2"), pushed)
 		}
+
+		// A refused push stays as a change; the amended commit is its next
+		// version, by the trailer.
+		taltest.Git(t, other, "pull", "--quiet", "--rebase")
+		f.commit(other, "ours", "clash.txt", "ours\n")
+		f.push(other, "origin", "HEAD:refs/for/main")
+		f.commit(merger, "theirs\n\nChange-Id: Ie2e", "clash.txt", "theirs\n")
+		for _, subject := range []string{"theirs", "theirs, said better"} {
+			taltest.Git(t, merger, "commit", "--quiet", "--amend", "-m", subject+"\n\nChange-Id: Ie2e")
+			f.refused(merger, []string{"conflict"}, "origin", "HEAD:refs/for/main")
+		}
+		var open struct {
+			Changes []struct {
+				ID    string `json:"change_id"`
+				Label string
+			}
+		}
+		must200(t, f.p.url, f.admin, "change_list", `{"repo":"ana/shop"}`, &open)
+		var got struct {
+			Target   string
+			Versions []struct{ Version int }
+		}
+		for _, c := range open.Changes {
+			if c.Label == "Ie2e" {
+				must200(t, f.p.url, f.admin, "change_get", fmt.Sprintf(`{"repo":"ana/shop","change_id":%q}`, c.ID), &got)
+			}
+		}
+		if got.Target != "refs/heads/main" || len(got.Versions) != 2 {
+			t.Errorf("the change of the trailer: %+v of %+v", got, open)
+		}
 		verify(t, f.in.config)
 	})
 }

@@ -230,6 +230,8 @@ func TestCollectPool(t *testing.T) {
 		exec(t, s, `INSERT INTO git_trees (pool_id, git_id, data) VALUES ($1,$2,$3)`, p, tag[:20], []byte{})
 		exec(t, s, `DELETE FROM drafts`)
 		exec(t, s, `DELETE FROM homes`)
+		exec(t, s, `DELETE FROM change_versions`)
+		exec(t, s, `DELETE FROM changes`)
 		exec(t, s, `DELETE FROM repos`)
 		must(t, s.inTx(func(tx *sql.Tx) error {
 			return s.AddJob(ctx, tx, "collect/x", "collect", format.RowID{}, collectWork{Pool: pool, Changesets: []format.ID{tip}}, 0)
