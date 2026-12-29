@@ -35,6 +35,8 @@ type Config struct {
 	Server  format.RowID // this server: it keeps the copies of which it is the home
 	Lock    *os.File     // of DataDir; every git that writes refs holds it too
 	Log     *slog.Logger
+	// PublicURL is the public_url without a slash at its end: git-lfs gets it.
+	PublicURL string
 }
 
 // Copies is the git copies of the repositories whose home is this server.
@@ -53,6 +55,7 @@ type Copies struct {
 	touched map[format.RowID]time.Time // when a token was last noted as used
 	blocked map[string]time.Time       // who has used up unknown_ids_per_day, and until when
 	push    receiver                   // receive.go
+	bases   sync.Mutex                 // held while a base is made or old ones are deleted
 }
 
 // gitCopy is what this process knows of one copy.
@@ -252,6 +255,13 @@ func (c *Copies) adopt(ctx context.Context) {
 		if repo.UnmarshalText([]byte(d.Name())) != nil {
 			continue
 		}
+		// Of a repository that was purged while its directory stayed.
+		if _, err := c.info(ctx, repo); errors.Is(err, access.ErrNotFound) {
+			if err := os.RemoveAll(filepath.Join(c.DataDir, "git", repo.String())); err != nil {
+				c.Log.Warn("remove a git copy", "repo_id", repo.String(), "cause", err.Error())
+			}
+			continue
+		}
 		c.with(ctx, repo, func(ctx context.Context, g *gitCopy) error {
 			if epoch, err := c.Store.Epoch(ctx, repo, c.Server); err == nil {
 				// Fails if there is none, or if this epoch has a copy.
@@ -260,6 +270,15 @@ func (c *Copies) adopt(ctx context.Context) {
 			return nil
 		})
 	}
+}
+
+// Purge is the job purge_repo: the rows go, then the copy on disk.
+func (c *Copies) Purge(ctx context.Context, j *store.Job) (time.Duration, error) {
+	gone, again, err := c.Store.PurgeRepo(ctx, j)
+	if err == nil && gone {
+		err = os.RemoveAll(filepath.Join(c.DataDir, "git", j.Repo.String()))
+	}
+	return again, err
 }
 
 // KeepCurrent is called once after each start, when the homes are taken. It
@@ -273,6 +292,7 @@ func (c *Copies) KeepCurrent(ctx context.Context) {
 		if err != nil && ctx.Err() == nil {
 			c.Log.Error("look for copies that are behind", "cause", err.Error())
 		}
+		c.dropBases(ctx)
 		for _, repo := range behind {
 			c.with(ctx, repo, func(ctx context.Context, g *gitCopy) error {
 				if err := c.open(ctx, g, repo); err != nil {
@@ -312,7 +332,7 @@ func (c *Copies) open(ctx context.Context, g *gitCopy, repo format.RowID) error 
 	}
 	if dir, have := g.opened(); dir != "" && have == epoch {
 		if _, err := os.Stat(filepath.Join(dir, "HEAD")); err == nil {
-			return nil
+			return c.followDefault(ctx, g, repo) // repo_set may have changed it
 		}
 	}
 	g.set("", 0)
@@ -352,6 +372,11 @@ func (c *Copies) open(ctx context.Context, g *gitCopy, repo format.RowID) error 
 	if err := c.Store.RepackWeekly(ctx, repo); err != nil {
 		return err
 	}
+	return c.followDefault(ctx, g, repo)
+}
+
+// followDefault sets HEAD to the default branch of the rows. g.mu is held.
+func (c *Copies) followDefault(ctx context.Context, g *gitCopy, repo format.RowID) error {
 	info, err := c.info(ctx, repo)
 	if err != nil {
 		return err
@@ -390,7 +415,13 @@ func (c *Copies) build(ctx context.Context, repo format.RowID, final string, rem
 	if err := os.WriteFile(filepath.Join(tmp, "removal_no"), []byte(strconv.FormatInt(removalNo, 10)+"\n"), 0o600); err != nil {
 		return busy("%w", err)
 	}
-	pool, err := c.pool(ctx, repo)
+	info, err := c.info(ctx, repo)
+	if err != nil {
+		return err
+	}
+	pool := info.Pool
+	// A fork borrows what the base of its pool has.
+	how, not, err := c.borrow(ctx, info, dir)
 	if err != nil {
 		return err
 	}
@@ -404,14 +435,16 @@ func (c *Copies) build(ctx context.Context, repo format.RowID, final string, rem
 		want = append(want, id)
 		fmt.Fprintf(&set, "create %s %s\n", name, id)
 	}
-	if err := c.derive(ctx, repo, pool, dir, want, haveNone); err != nil {
+	if err := c.derive(ctx, repo, pool, dir, want, how); err != nil {
 		return err
 	}
 	if err := c.updateRefs(ctx, dir, set.Bytes()); err != nil {
 		return err
 	}
 	// Nothing that a ref needs may be missing.
-	if err := Run(ctx, Command{GitDir: dir, Args: []string{"rev-list", "--quiet", "--objects", "--all"}}); err != nil {
+	// What the base holds was checked when it was made.
+	if err := Run(ctx, Command{GitDir: dir, Args: []string{"rev-list", "--quiet", "--objects", "--all", "--stdin"},
+		Stdin: strings.NewReader(not)}); err != nil {
 		return err
 	}
 	fault.Point("rebuild.temp_ready")

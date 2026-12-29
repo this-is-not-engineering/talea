@@ -30,7 +30,7 @@ var renewEvery = time.Minute
 const Once time.Duration = -1
 
 // StoreJobs are the kinds that Work runs.
-var StoreJobs = []string{"expire", "collect", "unlink", "objects_sweep", "verify_rows", "events_expire"}
+var StoreJobs = []string{"expire", "collect", "unlink", "objects_sweep", "verify_rows", "events_expire", "split_pool"}
 
 var errLease = errors.New("store: another worker has the job")
 
@@ -276,8 +276,10 @@ func (s *Store) Work(ctx context.Context, j *Job) (time.Duration, error) {
 			slog.ErrorContext(ctx, "a row rule failed", "rule", f.Rule, "object", f.Object)
 		}
 		return 24 * time.Hour, err
+	case "split_pool":
+		return s.splitPool(ctx, j)
 	case "events_expire":
-		return 24 * time.Hour, s.ExpireEvents(ctx)
+		return 24 * time.Hour, errors.Join(s.ExpireEvents(ctx), s.expireChanges(ctx))
 	}
 	return Once, fmt.Errorf("store: no job of the kind %q", j.Kind)
 }

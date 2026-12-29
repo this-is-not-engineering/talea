@@ -245,7 +245,11 @@ func (x *importRun) followRun(ctx context.Context, repo *store.Repo) (err error)
 	}
 	if equal {
 		x.report.Skipped = append(x.report.Skipped, passed...)
-		return x.Sync(ctx, x.j.Repo, math.MaxInt64)
+		if err := x.Sync(ctx, x.j.Repo, math.MaxInt64); err != nil {
+			return err
+		}
+		// What the source did not give last time.
+		return x.objects(ctx, listed)
 	}
 
 	// Steps 4 and 5.
@@ -267,6 +271,9 @@ func (x *importRun) followRun(ctx context.Context, repo *store.Repo) (err error)
 	// Step 3 again: step 5 can find that no ref of the source can be held here.
 	if len(take) == 0 && ours > 0 {
 		return failure("source_empty", "the source has no branch and no tag that can be held here, and this repository has %d", ours)
+	}
+	if err := x.objects(ctx, take); err != nil {
+		return err
 	}
 	// Step 6.
 	if err := x.lock(ctx); err != nil {

@@ -29,6 +29,7 @@ type FileRead struct {
 	Repo     string    `json:"repo"`
 	Rev      string    `json:"rev,omitempty"`
 	Files    []FileReq `json:"files" jsonschema:"1 to 20"`
+	LFS      bool      `json:"lfs,omitempty" jsonschema:"read the object behind an LFS pointer"`
 	MaxBytes int       `json:"max_bytes,omitempty" jsonschema:"default 24576, up to 262144"`
 }
 
@@ -59,7 +60,10 @@ type File struct {
 	EOL        string  `json:"eol,omitempty"` // "crlf": every line of the file ends so
 	Omitted    string  `json:"omitted,omitempty"`
 	Link       *string `json:"link,omitempty"`
-	Error      *Error  `json:"error,omitempty"`
+	// LFS: the file is a pointer; with "lfs" the other fields but content_id
+	// speak of its object.
+	LFS   *store.LFS `json:"lfs,omitempty"`
+	Error *Error     `json:"error,omitempty"`
 }
 
 // FileReadOutput is the answer of file_read.
@@ -105,7 +109,7 @@ func (r *Reader) FileRead(ctx context.Context, c *access.Caller, in FileRead) (o
 	for i, req := range in.Files {
 		// What a small file does not use goes to the later ones.
 		share := left / (len(in.Files) - i)
-		f, used, err := r.file(ctx, at, req, share, mcp)
+		f, used, err := r.file(ctx, at, req, share, mcp, in.LFS)
 		if err != nil {
 			return FileReadOutput{}, err
 		}
@@ -123,7 +127,7 @@ func failed(f File, code, message string) (File, int, error) {
 
 // file reads one file in at most about share bytes of the answer. It returns the
 // bytes that it used.
-func (r *Reader) file(ctx context.Context, at *store.Readable, req FileReq, share int, mcp bool) (File, int, error) {
+func (r *Reader) file(ctx context.Context, at *store.Readable, req FileReq, share int, mcp, lfs bool) (File, int, error) {
 	f := File{Path: req.Path}
 	path, err := readPath(req.Path)
 	if err != nil {
@@ -145,7 +149,20 @@ func (r *Reader) file(ctx context.Context, at *store.Readable, req FileReq, shar
 	f.ContentID, f.Size = &entry.ID, &size
 	// The lines of the server around the text.
 	used := len(f.Path) + 160
-	content, _, err := r.store.OpenContent(ctx, at.Repo(), at.Pool(), entry.ID)
+	id := entry.ID
+	if f.LFS, err = r.pointer(ctx, at, entry); err != nil {
+		return f, 0, err
+	}
+	if f.LFS != nil {
+		used += 120
+		if lfs {
+			if !f.LFS.Available {
+				return failed(f, "not_found", noObject)
+			}
+			id, size = f.LFS.OID, f.LFS.Size
+		}
+	}
+	content, stored, err := r.store.OpenContent(ctx, at.Repo(), at.Pool(), id)
 	if errors.Is(err, store.ErrBlocked) {
 		f.Omitted = "blocked"
 		return f, used, nil
@@ -154,6 +171,7 @@ func (r *Reader) file(ctx context.Context, at *store.Readable, req FileReq, shar
 		return r.unreadable(ctx, f, err)
 	}
 	defer content.Close()
+	size = stored // a pointer only claims the size of its object
 	in := bufio.NewReaderSize(content, 64<<10)
 	if entry.Mode == format.ModeLink {
 		target, err := io.ReadAll(io.LimitReader(in, format.MaxPath+1))
@@ -342,6 +360,9 @@ func (o FileReadOutput) Text() string {
 	o.head.write(&b, o.ChangesetID, o.Ref)
 	for _, f := range o.Files {
 		b.WriteString("== " + show(f.Path))
+		if f.Error == nil && f.LFS != nil {
+			b.WriteString("  " + lfsNote(f.LFS))
+		}
 		switch {
 		case f.Error != nil:
 			fmt.Fprintf(&b, "  %s: %s\n", f.Error.Code, show(strings.TrimPrefix(f.Error.Message, f.Error.Code+": ")))

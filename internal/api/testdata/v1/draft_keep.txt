@@ -1,0 +1,12 @@
+POST /v1/draft_keep
+{
+  "repo": "ana/app",
+  "changeset_id": "<id1>",
+  "days": 30
+}
+
+200
+Content-Type: application/json
+{
+  "expires_at": <micros>
+}

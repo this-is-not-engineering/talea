@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -1063,6 +1064,224 @@ func FuzzWants(f *testing.F) {
 			if got, err := hex.DecodeString(string(body[a.at : a.at+40])); err != nil || !bytes.Equal(got, a.id[:]) {
 				t.Fatalf("the id is not where it is said to be: %q", body)
 			}
+		}
+	})
+}
+
+// repo_set changes HEAD of an open copy, and the copy of a deleted repository
+// still gets its moves.
+func TestCopyFollowsRepoChanges(t *testing.T) {
+	eachServed(t, func(t *testing.T, e *served) {
+		repo := e.repo("ana/r")
+		one := e.commit(repo, "one", map[string]string{"a": "1\n"})
+		e.set(repo, "refs/heads/main", format.ID{}, one)
+		dir := e.copyDir(repo)
+		trunk := "refs/heads/trunk"
+		_, err := e.s.RepoSet(bg, e.ana, store.RepoSetInput{Repo: "ana/r", DefaultBranch: &trunk})
+		e.must(err)
+		e.copyDir(repo)
+		if got := trimmed(t, dir, "symbolic-ref", "HEAD"); got != trunk {
+			t.Error("HEAD is", got)
+		}
+
+		e.refs(repo, nil, move("refs/heads/trunk", format.ID{}, one)) // the copy is behind
+		_, err = e.s.RepoDelete(bg, e.ana, store.RepoGetInput{Repo: "ana/r"})
+		e.must(err)
+		e.copyDir(repo)
+		last, shown, _, err := e.s.Hidden(bg, repo)
+		e.must(err)
+		if shown != last {
+			t.Errorf("events shown to %d of %d", shown, last)
+		}
+	})
+}
+
+// purge_repo takes the rows and the copy on disk; so does a start that finds a
+// copy without a repository.
+func TestCopyPurge(t *testing.T) {
+	eachServed(t, func(t *testing.T, e *served) {
+		repo := e.repo("ana/r")
+		e.set(repo, "refs/heads/main", format.ID{}, e.commit(repo, "one", map[string]string{"a": "1\n"}))
+		dir := filepath.Dir(e.copyDir(repo)) // data_dir/git/<repo>/<epoch>
+		dir = filepath.Dir(dir)
+		_, err := e.s.RepoDelete(bg, e.ana, store.RepoGetInput{Repo: "ana/r"})
+		e.must(err)
+		e.tx(func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(bg, `UPDATE jobs SET run_after=0 WHERE kind='purge_repo'`)
+			return err
+		})
+		j, err := e.s.TakeJob(bg, "purge_repo")
+		e.must(err)
+		e.must(e.s.RunJob(bg, j, e.c.Purge))
+		if _, err := os.Stat(dir); !errors.Is(err, fs.ErrNotExist) {
+			t.Error("the copy stays:", err)
+		}
+
+		e.must(os.MkdirAll(dir, 0o700))
+		e.c.adopt(bg)
+		if _, err := os.Stat(dir); !errors.Is(err, fs.ErrNotExist) {
+			t.Error("the stray copy stays:", err)
+		}
+	})
+}
+
+// A fork borrows from the base of its pool. It copies nothing of what the base
+// has, and shows nothing of it that its own rows do not.
+func TestCopyForkBorrows(t *testing.T) {
+	eachServed(t, func(t *testing.T, e *served) {
+		source := e.repo("ana/src")
+		base := e.commit(source, "base", map[string]string{"a": "one\n"})
+		e.set(source, "refs/heads/main", format.ID{}, base)
+		secret := e.commit(source, "secret", map[string]string{"key": "hunter2\n"}, base)
+		e.set(source, "refs/heads/secret", format.ID{}, secret)
+		hidden := e.git(secret, source)
+		dev := e.commit(source, "dev", map[string]string{"a": "dev\n"}, base)
+		e.set(source, "refs/heads/dev", format.ID{}, dev)
+
+		run := func(kind string) {
+			t.Helper()
+			works := map[string]func(context.Context, *store.Job) (time.Duration, error){"base": e.c.Base,
+				"git_copy": e.c.ForkCopy, "repack": e.c.Repack, "split_pool": e.s.Work, "unborrow": e.c.Unborrow}
+			j, err := e.s.TakeJob(bg, kind)
+			e.must(err)
+			if j == nil {
+				t.Fatal("no job", kind)
+			}
+			e.must(e.s.RunJob(bg, j, works[kind]))
+		}
+		fork := func(name string) (format.RowID, string) {
+			t.Helper()
+			r, err := e.s.RepoFork(bg, e.ana, e.server, store.RepoForkInput{Repo: "ana/src", To: name})
+			e.must(err)
+			return r.ID, r.Repo
+		}
+
+		first, _ := fork("ana/one")
+		// The copy waits for the base, and the events with it.
+		run("git_copy")
+		if _, err := e.c.Open(bg, first); !errors.Is(err, db.ErrUnavailable) {
+			t.Error("open before the base is there:", err)
+		}
+		run("base")
+		e.tx(func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(bg, `UPDATE jobs SET run_after=0 WHERE kind='git_copy'`)
+			return err
+		})
+		run("git_copy")
+		last, shown, _, err := e.s.Hidden(bg, first)
+		e.must(err)
+		if shown != last || last != 4 {
+			t.Errorf("events shown to %d of %d", shown, last)
+		}
+		dir := e.copyDir(first)
+		alternates, err := os.ReadFile(filepath.Join(dir, "objects", "info", "alternates"))
+		e.must(err)
+		packs, err := filepath.Glob(filepath.Join(dir, "objects", "pack", "*.pack"))
+		e.must(err)
+		if len(packs) != 0 {
+			t.Error("the fork has objects of its own:", packs)
+		}
+		fsck(t, dir)
+
+		// The second fork does not get the deleted branch, though the base has it.
+		e.set(source, "refs/heads/secret", secret, format.ID{})
+		second, name := fork("ana/two")
+		if j, err := e.s.TakeJob(bg, "base"); j != nil || err != nil {
+			t.Error("a second base:", err)
+		}
+		run("git_copy")
+		other := e.copyDir(second)
+		if b, err := os.ReadFile(filepath.Join(other, "objects", "info", "alternates")); err != nil || string(b) != string(alternates) {
+			t.Error("the second fork borrows elsewhere:", err)
+		}
+		work := t.TempDir()
+		taltest.Git(t, work, "clone", "--quiet", e.url(name), "c")
+		clone := filepath.Join(work, "c")
+		if out, err := stock(t, clone, "fetch", "origin", hidden); err == nil {
+			t.Error("fetched a hidden commit:", out)
+		}
+		// Nor may a push name what only the base has.
+		if out, err := stock(t, clone, "push", "origin", hidden+":refs/heads/mine"); err == nil {
+			t.Error("pushed a hidden commit:", out)
+		}
+
+		// The repack of a fork copies nothing out of the base.
+		commit := e.commit(second, "own", map[string]string{"a": "two\n"}, base)
+		e.set(second, "refs/heads/main", base, commit)
+		e.tx(func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(bg, `DELETE FROM jobs WHERE kind='repack'`)
+			return err
+		})
+		e.must(e.s.RepackDue(bg, second))
+		run("repack")
+		fsck(t, other)
+		if count := trimmed(t, other, "count-objects", "-v"); !strings.Contains(count, "in-pack: 3\n") {
+			t.Error("the fork copied its base:", count)
+		}
+
+		// A fetch that began before a branch went still finds what it reads.
+		side := e.commit(second, "side", map[string]string{"a": "side\n"}, commit)
+		e.set(second, "refs/heads/side", format.ID{}, side)
+		// And one on a commit that only the base holds, once dev has left it.
+		young := e.commit(second, "young", map[string]string{"a": "young\n"}, dev)
+		e.set(second, "refs/heads/young", format.ID{}, young)
+		youngGit := e.git(young, second)
+		e.set(second, "refs/heads/dev", dev, format.ID{})
+		e.set(second, "refs/heads/young", young, format.ID{})
+		_, err = e.c.Open(bg, second)
+		e.must(err)
+		done := e.c.Reading(second)
+		e.set(second, "refs/heads/side", side, format.ID{})
+
+		// A fork that leaves the pool borrows nothing any more.
+		public := "public"
+		_, err = e.s.RepoSet(bg, e.ana, store.RepoSetInput{Repo: "ana/two", Visibility: &public,
+			ConfirmForks: []string{source.String(), first.String()}})
+		e.must(err)
+		run("split_pool")
+		ran := make(chan struct{})
+		go func() {
+			defer close(ran)
+			run("unborrow")
+		}()
+		select {
+		case <-ran:
+			t.Error("unborrow did not wait for the run that reads")
+		case <-time.After(time.Second):
+		}
+		done()
+		<-ran
+		if _, err := os.Stat(filepath.Join(other, "objects", "info", "alternates")); !errors.Is(err, fs.ErrNotExist) {
+			t.Error("still borrows:", err)
+		}
+		fsck(t, other)
+		again := t.TempDir()
+		taltest.Git(t, again, "clone", "--quiet", e.url(name), "c")
+		// A commit that the copy still serves comes with its history.
+		if out, err := stock(t, filepath.Join(again, "c"), "fetch", "origin", youngGit); err != nil {
+			t.Error("fetch a commit that left its branch:", out)
+		}
+
+		// A base without a row goes once no copy borrows from it.
+		bases := func() int {
+			dirs, err := os.ReadDir(filepath.Join(e.data, "git", "base"))
+			e.must(err)
+			return len(dirs)
+		}
+		e.tx(func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(bg, `DELETE FROM snapshots`)
+			return err
+		})
+		e.c.dropBases(bg)
+		if bases() != 1 {
+			t.Error("a base that copies borrow from is gone")
+		}
+		for _, repo := range []format.RowID{first, second} {
+			e.must(os.RemoveAll(filepath.Join(e.data, "git", repo.String())))
+		}
+		e.c.dropBases(bg)
+		if bases() != 0 {
+			t.Error("an unused base stays")
 		}
 	})
 }

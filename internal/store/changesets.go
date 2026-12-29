@@ -39,12 +39,16 @@ type NewChangeset struct {
 	// has: the caller has checked that it may use it, by an upload of its own or
 	// a file of a readable revision.
 	Contents []*Content
+	// Objects are the LFS objects that the pointers of this call name.
+	Objects []Object
 	// Check, if set, runs in the transaction of the write, before anything is
 	// written, and again on each repeat. The caller reads there what must still
 	// hold: its right, the mode of the repository. An error stores nothing.
 	Check func(*sql.Tx) error
 	// Rewrite, if set, says what the changeset was made from (merging.md).
 	Rewrite *Rewrite
+	// Replaces is the draft that this one is a new version of; zero: none.
+	Replaces format.ID
 }
 
 // Stored is what StoreChangeset did.
@@ -335,6 +339,10 @@ func (s *Store) write(ctx context.Context, tx *sql.Tx, in NewChangeset, p *plan,
 	if !bytes.Equal(key, p.key) {
 		return errStale
 	}
+	// A split keeps the key and moves the repository.
+	if now, err := poolOf(ctx, tx, in.Repo); err != nil || now != p.pool {
+		return cmp.Or(err, errStale)
+	}
 	var generation int64
 	for i, id := range in.Parents {
 		par, err := readParent(ctx, tx, p.pool, id)
@@ -420,6 +428,15 @@ func (s *Store) write(ctx context.Context, tx *sql.Tx, in NewChangeset, p *plan,
 		}
 	}
 
+	objects := slices.SortedFunc(slices.Values(in.Objects), func(a, b Object) int { return bytes.Compare(a.ID[:], b.ID[:]) })
+	for _, o := range objects {
+		unused, err := s.giveObject(ctx, tx, in.Repo, p.pool, in.Caller, o)
+		if err != nil {
+			return err
+		}
+		out.unused = append(out.unused, unused...)
+	}
+
 	if !stored {
 		inserted, err := insertChangeset(ctx, tx, in, p, generation+1)
 		if err != nil {
@@ -435,6 +452,21 @@ func (s *Store) write(ctx context.Context, tx *sql.Tx, in NewChangeset, p *plan,
 	}
 	if err := s.show(ctx, tx, in, p.pool, out); err != nil {
 		return err
+	}
+	if !out.Existed {
+		n := naming{before: in.Replaces, replaces: in.Replaces != format.ID{}}
+		if r := in.Rewrite; r != nil {
+			n.how = r.How
+			switch {
+			case r.How == "rebase" && len(r.From) > 0:
+				n.before = r.From[0] // what follows was dropped
+			case r.How == "squash" && len(r.From) > 0:
+				n.before = r.From[len(r.From)-1] // the source; the rest stands below it
+			}
+		}
+		if err := nameChange(ctx, tx, in.Repo, p.pool, out.ID, p.tail, n); err != nil {
+			return err
+		}
 	}
 	return insertRewrite(ctx, tx, in, p.pool, out.ID)
 }

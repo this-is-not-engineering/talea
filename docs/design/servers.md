@@ -2,7 +2,7 @@
 
 This part says how `tal serve` runs: on one machine, and on several machines over one database and one object store. It covers which server may write to a repository, how git copies are saved and restored, how requests find the right server, how servers talk to each other, how git's programs are set up and limited, and how to install, upgrade and recover. `git-side.md` has the way of one git request: the handlers for HTTPS and SSH, the check of the ids in a fetch, and a push with its hooks. The main decision: **PostgreSQL decides who may write, with a number called the epoch. No correct result depends on a clock.** One server with SQLite uses the same tables and the same code.
 
-Nothing here is built. `[P]` marks what a probe showed; see the last section.
+The last section says what is built. `[P]` marks what a probe showed; see the last section.
 
 Words: the **home** of a repository is the one server that writes to it and keeps its main git copy. A **read copy** is a further git copy on another server. A **run** is one started `git upload-pack` or `git receive-pack`.
 
@@ -314,9 +314,11 @@ A fork borrows the objects of its source from a **base**: a bare git directory w
 2. Pack all that they reach with `git pack-objects --revs` into `git/base/<snapshot_id>/r.git`.
 3. With object storage, `Put` the files. Insert the row in `snapshots` with `kind = 'base'`.
 
+A new copy that finds no file of the base on its disk, as after a restore, borrows nothing and is built complete.
+
 A pool has at most one base. Later forks use it too, and store what is newer in their own copy. The base stays while any repository is in the pool, also after the source was deleted, and goes with the pool (`storage.md`). Only a removal replaces it, and deletes the old row. The source itself does not borrow: with a base git writes no bitmap `[P]`, and the source is the repository that most people clone. The price is the disk for one more copy in each pool with a fork.
 
-A fork that leaves the pool (`split_pool` in `storage.md`) must not need the base any more. When the rows have moved, its home makes the copy complete with `git repack -a -d` without `-l`, deletes `objects/info/alternates` and its rows in `snapshots`, and makes a new snapshot. This is the job `unborrow`. A server deletes its own `git/base/<snapshot_id>` only when the row is gone and no copy on it borrows from there. So it does not matter if the old pool is deleted while the job waits. If the home changes in that time too, the new home derives the copy from the rows.
+A fork that leaves the pool (`split_pool` in `storage.md`) must not need the base any more. When the rows have moved, its home makes the copy complete. It first waits for the git runs that began earlier, because they may read what only the base has. Then, under the maintenance lock, it runs `git repack -a -d -q` without `-l`, and `git commit-graph write --reachable`. What no ref reaches goes at once: a cruft pack would keep a young commit without a parent that only the base has `[P]`. The server derives such a commit again when it is asked for. It deletes `objects/info/alternates` and the rows of this copy in `snapshots`, and makes a new snapshot. The row of the base stays, also if this repository built it: the other forks use it. This is the job `unborrow`. A server deletes its own `git/base/<snapshot_id>` only when the row is gone and no copy on it borrows from there. So it does not matter if the old pool is deleted while the job waits. If the home changes in that time too, the new home derives the copy from the rows.
 
 ### Moving a home on purpose
 
@@ -886,3 +888,5 @@ All on 2026-12-27, on Linux with 4 processors that other work loaded heavily (lo
 **From documentation, not run:** Google's S3 interface has its own header for conditional writes. Reports say that Backblaze B2 has none. Both work here, because nothing depends on it.
 
 **Not checked:** object storage in a cloud; a move with `repo_place`, `tal admin init`, `tal db copy` and `tal contents copy`, which are text only; read copies over HTTP; real servers on several machines; a failover of PostgreSQL; the systemd unit and the first start; `oom_score_adj` in real shortage; the memory limit with an import of ten million objects; `core.bigFileThreshold` and the memory settings; a whole land or push with real conversion, and so every number about them; the pack cache with git 2.98; the slot limits and the machine sizes, which are guesses.
+
+**Built (2026-12-29):** the base of a pool and `unborrow` with git on one machine. Not built: object storage, so no snapshot is made after `unborrow` and a missing base is not fetched.

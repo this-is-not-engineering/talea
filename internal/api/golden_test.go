@@ -47,6 +47,7 @@ func golden(t *testing.T, name, got string) {
 func scrub(s string) string {
 	for _, r := range []struct{ pattern, name string }{
 		{`tal_[a-z2-7]{58}`, "token"}, {`\b[0-9a-f]{64}\b`, "id"}, {`\b[0-9a-f]{40}\b`, "git"}, {`\b[0-9a-f]{32}\b`, "row"},
+		{`\b[k-z]{32}\b`, "change"},
 	} {
 		seen := map[string]string{}
 		s = regexp.MustCompile(r.pattern).ReplaceAllStringFunc(s, func(v string) string {
@@ -172,6 +173,9 @@ func TestGolden(t *testing.T) {
 		v1("email_set", e.ana, "email_set", `{"principal":"ana","email":"ana@example.com","primary":true,"remove":false}`)
 		v1("grant_set", e.ana, "grant_set", `{"principal":"bob","in":"ana/app","right":"read","expires":4000000000000000}`)
 		v1("grant_list", e.ana, "grant_list", `{"principal":"bob"}`)
+		e.get(e.ana, "principal_create", obj{"kind": "group", "name": "team", "display": "Team"}, nil)
+		v1("member_set", e.ana, "member_set", `{"group":"team","principal":"bob"}`)
+		v1("member_set-remove", e.ana, "member_set", `{"group":"team","principal":"bob","remove":true}`)
 		v1("limit_set", e.ana, "limit_set", `{"principal":"bob","name":"calls_per_minute","value":5}`)
 
 		out = v1("token_create", e.ana, "token_create",
@@ -221,6 +225,10 @@ func TestGolden(t *testing.T) {
 		v1("ancestry", e.ana, "ancestry", `{"repo":"ana/app","a":"$left","b":"$right"}`)
 		v1("ref_log", e.ana, "ref_log", `{"repo":"ana/app","ref":"refs/heads/main"}`)
 		v1("events", e.ana, "events", `{"repo":"ana/app","limit":3}`)
+		// Landed changes only: how often the calls above made a version of an
+		// open one depends on the clock.
+		v1("change_get", e.ana, "change_get", `{"repo":"ana/app","changeset_id":"$left"}`)
+		v1("change_list", e.ana, "change_list", `{"repo":"ana/app","state":"landed"}`)
 		v1("ref_set", e.ana, "ref_set", `{"repo":"ana/app","ref":"topic","expect":null,"to":"$tip"}`)
 		call("ref_set", e.ana, "ref_set", `{"repo":"ana/app","ref":"refs/heads/topic2","expect":null,"to":"$tip"}`)
 		v1("ref_set-delete", e.ana, "ref_set", `{"repo":"ana/app","ref":"topic","expect":"$tip","to":null}`)
@@ -238,6 +246,7 @@ func TestGolden(t *testing.T) {
 
 		// Required checks. The refused land has asked for "test" already.
 		v1("check_set", e.ana, "check_set", `{"repo":"ana/app","changeset_id":"$next","name":"test","state":"requested"}`)
+		v1("draft_keep", e.ana, "draft_keep", `{"repo":"ana/app","changeset_id":"$next","days":30}`)
 		call("check_set", e.ana, "check_set", `{"repo":"ana/app","changeset_id":"$next","name":"test","state":"requested"}`)
 		report := `{"repo":"ana/app","changeset_id":"$next","name":"test","state":"pass"}`
 		v1("error-check-denied", e.ana, "check_set", report)
@@ -325,6 +334,17 @@ func TestGolden(t *testing.T) {
 		vars["key"] = text(out, "key_id")
 		v1("ssh_key_list", e.ana, "ssh_key_list", `{}`)
 		v1("ssh_key_revoke", e.ana, "ssh_key_revoke", `{"key_id":"$key"}`)
+
+		v1("lfs_missing", e.ana, "lfs_missing", `{"repo":"ana/app"}`)
+
+		v1("repo_fork", e.ana, "repo_fork", `{"repo":"ana/app","to":"ana/app-fork"}`)
+		v1("repo_set-forks", e.ana, "repo_set", `{"repo":"ana/app","visibility":"public"}`)
+		v1("repo_create-rename", e.ana, "repo_create", `{"repo":"ana/old"}`)
+		v1("repo_rename", e.ana, "repo_rename", `{"repo":"ana/old","to":"ana/new"}`)
+		v1("repo_set", e.ana, "repo_set", `{"repo":"ana/new","default_branch":"refs/heads/trunk","archived":true}`)
+		v1("repo_delete", e.ana, "repo_delete", `{"repo":"ana/new"}`)
+		v1("repo_get-deleted", e.ana, "repo_get", `{"repo":"ana/new"}`)
+		v1("repo_restore", e.ana, "repo_restore", `{"repo":"ana/new"}`)
 
 		v1("repo_create-import", e.ana, "repo_create", `{"repo":"ana/imported"}`)
 		v1("import_start", e.ana, "import_start", `{"repo":"ana/imported","url":"https://example.com/team/app.git",

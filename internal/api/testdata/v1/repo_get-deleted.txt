@@ -1,0 +1,18 @@
+POST /v1/repo_get
+{
+  "repo": "ana/new"
+}
+
+200
+Content-Type: application/json
+{
+  "repo_id": "<row1>",
+  "repo": "ana/new",
+  "visibility": "private",
+  "default_branch": "refs/heads/trunk",
+  "mode": "deleted",
+  "created_at": <micros>,
+  "event_no": 5,
+  "stored_bytes": 0,
+  "purge_at": <micros>
+}

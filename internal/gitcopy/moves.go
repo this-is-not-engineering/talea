@@ -27,6 +27,7 @@ const (
 // Landed is what a land of refs/for did.
 type Landed struct {
 	Head       format.GitID // the commit that the branch has now
+	Merged     bool         // Head is a new merge commit, above what was pushed
 	CopyBehind bool
 }
 
@@ -272,6 +273,11 @@ func (c *Copies) landPushed(ctx context.Context, run *pushRun, p *pushed, messag
 		c.Log.Error("push: land", "repo", run.repo.Name, "cause", err.Error())
 		p.result.Refusal = faultText
 		return false
+	}
+	if landed.Head.String() != p.New && landed.Merged {
+		*messages = append(*messages, fmt.Sprintf("Landed on %s as %s, merged.", clean(name), landed.Head.String()[:12]),
+			"Run: git pull")
+		return landed.CopyBehind
 	}
 	if landed.Head.String() != p.New {
 		*messages = append(*messages, fmt.Sprintf("Landed on %s as %s, rebased.", clean(name), landed.Head.String()[:12]),

@@ -70,6 +70,10 @@ func historyTools() []*operation {
 // historyCalls are the operations of step 2 that are no tools.
 func historyCalls() []*operation {
 	return []*operation{
+		op("lfs_missing", func(in store.LFSMissingInput) (string, []string) { return in.Repo, nil },
+			func(ctx context.Context, a *api, c *access.Caller, in store.LFSMissingInput) (store.LFSMissingOutput, error) {
+				return a.Store.LFSMissing(ctx, c, in)
+			}).read(),
 		op("ancestry", func(in read.Ancestry) (string, []string) { return in.Repo, []string{in.A, in.B} },
 			func(ctx context.Context, a *api, c *access.Caller, in read.Ancestry) (read.AncestryOutput, error) {
 				return a.read.Ancestry(ctx, c, in)
@@ -78,6 +82,14 @@ func historyCalls() []*operation {
 			func(ctx context.Context, a *api, c *access.Caller, in store.RefLogInput) (refLog, error) {
 				rows, next, err := a.Store.RefLog(ctx, c, in)
 				return refLog{append([]store.RefLogRow{}, rows...), next}, err
+			}).read(),
+		op("change_get", func(in store.ChangeGetInput) (string, []string) { return in.Repo, []string{in.ChangesetID} },
+			func(ctx context.Context, a *api, c *access.Caller, in store.ChangeGetInput) (store.Change, error) {
+				return a.Store.ChangeGet(ctx, c, in)
+			}).read(),
+		op("change_list", func(in store.ChangeListInput) (string, []string) { return in.Repo, nil },
+			func(ctx context.Context, a *api, c *access.Caller, in store.ChangeListInput) (store.ChangeListOutput, error) {
+				return a.Store.ChangeList(ctx, c, in)
 			}).read(),
 		op("rule_set", func(in store.RuleSetInput) (string, []string) { return in.Repo, nil },
 			func(ctx context.Context, a *api, c *access.Caller, in store.RuleSetInput) (store.RuleSetOutput, error) {

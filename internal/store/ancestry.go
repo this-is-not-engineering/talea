@@ -104,19 +104,26 @@ func (s *Store) Contains(ctx context.Context, pool format.RowID, tip, id format.
 // reachOf is advance in memory: how far these tips reach on each chain.
 func reachOf(ctx context.Context, tx *sql.Tx, pool format.RowID, todo []position) (map[int64]int64, error) {
 	depth := map[int64]int64{}
+	_, err := extend(ctx, tx, pool, depth, todo)
+	return depth, err
+}
+
+// extend adds to have what todo reaches, and gives the ranges that it added.
+func extend(ctx context.Context, tx *sql.Tx, pool format.RowID, have map[int64]int64, todo []position) (added []span, err error) {
 	for len(todo) > 0 {
 		p := todo[len(todo)-1]
 		todo = todo[:len(todo)-1]
-		old := depth[p.chain]
+		old := have[p.chain]
 		if old >= p.depth {
 			continue
 		}
-		depth[p.chain] = p.depth
+		have[p.chain] = p.depth
+		added = append(added, span{p.chain, old, p.depth})
 		parents, err := parentsOffChain(ctx, tx, pool, span{p.chain, old, p.depth})
 		if err != nil {
 			return nil, err
 		}
 		todo = append(todo, parents...)
 	}
-	return depth, nil
+	return added, nil
 }

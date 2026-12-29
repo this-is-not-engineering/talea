@@ -562,7 +562,7 @@ CREATE TABLE rewrites (                  -- the server made this changeset from 
   onto_id      BYTEA  NOT NULL,          -- the changeset that the call named as the target
   principal_id BYTEA  NOT NULL,
   merged_files BIGINT NOT NULL,          -- files in it whose contents the server merged
-  resolved_files BIGINT NOT NULL,        -- files in it that the caller sent in `resolve`
+  resolved_files BIGINT NOT NULL,        -- files that the caller sent in `resolve`; at least 1 if work of from_id is left out
   created_at   BIGINT NOT NULL,
   PRIMARY KEY (pool_id, changeset_id, repo_id, from_id),
   FOREIGN KEY (repo_id, pool_id)      REFERENCES repos (repo_id, pool_id) ON UPDATE CASCADE,
@@ -583,6 +583,8 @@ CREATE TABLE changes (                   -- one piece of work, whatever its chan
 ) /*sqlite STRICT */;
 CREATE UNIQUE INDEX changes_by_label ON changes (repo_id, label, target)
   WHERE landed_id IS NULL AND label <> '';
+CREATE INDEX changes_open ON changes (repo_id, target, change_id)
+  WHERE landed_id IS NULL;
 
 -- [merging.md, step 5] the changesets that a change had
 CREATE TABLE change_versions (

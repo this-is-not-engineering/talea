@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -18,14 +19,19 @@ import (
 	"github.com/this-is-not-engineering/talea/internal/store"
 )
 
-// combine: docs/design/merging.md, "One function: combine". Step 2 builds
-// rebase.
+// combine: docs/design/merging.md, "One function: combine".
 
 // How is a way to combine.
 type How string
 
-// Rebase puts each changeset of the chain on the new base.
-const Rebase How = "rebase"
+// The ways of merging.md.
+const (
+	Rebase How = "rebase" // each changeset of the chain on the new base
+	Pick   How = "pick"   // as rebase, and a new change
+	Squash How = "squash" // one changeset with one parent
+	Merge  How = "merge"  // one changeset with two parents
+	Revert How = "revert" // one changeset that undoes a range
+)
 
 // Options is what a call of combine brings besides its changesets.
 type Options struct {
@@ -33,7 +39,8 @@ type Options struct {
 	Key         ed25519.PrivateKey // signs the new commits
 	Name, Email string             // of the caller's account, for the committer line
 	Time        int64              // of the call, in whole seconds
-	Message     string             // a rebase keeps each message
+	Message     string             // for squash, merge and revert; the others keep each message
+	From        *store.Repo        // where source is, if not in the repository of the call
 	Into        string             // the branch; "" or 12 digits of a git id if onto is an id
 	Resolve     []Resolve          // for the lowest changeset of the range
 }
@@ -43,6 +50,9 @@ type Plan struct {
 	New     []NewChangeset // in order; the last one is the head
 	Mapping []store.Pair   // from, to; several from-ids may share one to-id
 	Merged  []MergedFile   // contents were merged there
+	Note    string         // what the caller should know about a revert
+	// Lost are changesets below source whose work a squash does not keep.
+	Lost []format.ID
 
 	charge int64 // of the text that resolve brought, for upload_bytes_per_day
 }
@@ -62,6 +72,7 @@ type NewChangeset struct {
 	From     []format.ID      // its sources; each one becomes a row in rewrites
 	Resolved int              // for rewrites.resolved_files
 	Contents [][]byte         // new contents that the store must write
+	objects  []*object        // the LFS objects of its new pointers
 
 	root *format.Node
 }
@@ -93,17 +104,23 @@ const (
 
 // combiner is one run of combine.
 type combiner struct {
-	s    *store.Store
-	repo *store.Repo
-	pool format.RowID
-	o    Options
-	plan *Plan
+	s     *store.Store
+	repo  *store.Repo
+	from  *store.Repo // of source
+	how   How
+	graph *read.Reader
+	pool  format.RowID
+	o     Options
+	plan  *Plan
 
 	nodes    map[format.ID]*format.Node // trees that no row may hold
 	contents map[format.ID][]byte       // merged and sent bytes, likewise
+	objects  map[format.ID]*object      // by the pointer of a resolved large file
 	dir      string                     // for git merge-file; "": not made yet
 	files    int                        // texts merged
 	kept     int                        // bytes of merged text and hunks
+	inner    int                        // merges of merge bases
+	partial  bool                       // work of source is left out or resolved
 }
 
 // link is one changeset of the chain.
@@ -112,20 +129,40 @@ type link struct {
 	h  *store.Header
 }
 
+// unit is one three-way step, and what it becomes.
+type unit struct {
+	at           link        // a conflict names it; its tail gives the author and message
+	from         []format.ID // the changesets that the result stands for
+	base, change *format.Node
+	bad          map[string]bool // paths without a usable base
+	files        []format.Change // what differs between base and change
+	since        format.ID       // of the call that goes on after a conflict
+	below        format.GitID    // of a revert: the parent of the lowest one
+}
+
 // combine computes new changesets. It reads rows and contents and writes
-// nothing. repo is the repository of the call, and it may show source, since and
-// onto. A zero since means the chain down to what onto has. On a conflict it
+// nothing. repo is the repository of the call, and it may show onto; source and
+// since are of o.From. A zero since is the default of how. On a conflict it
 // returns both: the plan then holds the finished changesets below the conflict.
-func combine(ctx context.Context, s *store.Store, repo, pool format.RowID, how How, source, since, onto format.ID,
+func (m *Merger) combine(ctx context.Context, repo, pool format.RowID, how How, source, since, onto format.ID,
 	o Options) (*Plan, *Conflict, error) {
-	if how != Rebase {
-		return nil, nil, badField("how", "how", "how is rebase")
-	}
+	s := m.store
 	r, err := s.RepoByID(ctx, repo)
 	if err != nil {
 		return nil, nil, err
 	}
-	at, err := s.Resolve(ctx, r, source.String())
+	x := &combiner{s: s, repo: r, from: r, how: how, graph: m.graph, pool: pool, o: o, plan: &Plan{},
+		nodes: map[format.ID]*format.Node{}, contents: map[format.ID][]byte{},
+		objects: map[format.ID]*object{}}
+	if o.From != nil {
+		x.from = o.From
+	}
+	defer func() {
+		if x.dir != "" {
+			os.RemoveAll(x.dir)
+		}
+	}()
+	at, err := s.Resolve(ctx, x.from, source.String())
 	if err != nil {
 		return nil, nil, revisionError(err, "source", "")
 	}
@@ -133,38 +170,43 @@ func combine(ctx context.Context, s *store.Store, repo, pool format.RowID, how H
 	if err != nil {
 		return nil, nil, revisionError(err, "onto", "")
 	}
-	x := &combiner{s: s, repo: r, pool: pool, o: o, plan: &Plan{},
-		nodes: map[format.ID]*format.Node{}, contents: map[format.ID][]byte{}}
-	defer func() {
-		if x.dir != "" {
-			os.RemoveAll(x.dir)
-		}
-	}()
 
-	chain, err := x.chain(ctx, at, since, onto)
+	var units []*unit
+	switch how {
+	case Rebase, Pick:
+		units, err = x.replayed(ctx, at, since, onto)
+	case Squash, Merge:
+		units, err = x.joined(ctx, at, tip)
+	case Revert:
+		units, err = x.undone(ctx, at, since)
+	default:
+		err = badField("how", "how", "how is rebase, pick, squash, merge or revert")
+	}
 	if err != nil {
 		return nil, nil, err
 	}
-	if len(chain) == 0 {
+	if len(units) == 0 {
 		if len(o.Resolve) > 0 {
 			return nil, nil, badField("resolve", "nothing_to_resolve", "onto has source already")
 		}
 		return x.plan, nil, nil
 	}
 	// Nothing to rewrite: the ids stay, merges included.
-	if p := chain[0].h.Parents; len(o.Resolve) == 0 && len(p) > 0 && p[0].ID == onto {
-		for _, l := range chain {
-			x.plan.Mapping = append(x.plan.Mapping, store.Pair{From: l.at.ID(), To: l.at.ID()})
+	if p := units[0].at.h.Parents; how == Rebase && len(o.Resolve) == 0 && len(p) > 0 && p[0].ID == onto {
+		for _, u := range units {
+			x.plan.Mapping = append(x.plan.Mapping, store.Pair{From: u.at.at.ID(), To: u.at.at.ID()})
 		}
 		return x.plan, nil, nil
 	}
-	for _, l := range chain {
-		if len(l.h.Parents) > 1 {
-			return nil, nil, refuse(format.ErrInvalid, map[string]any{"reason": "chain_has_merge", "changeset_id": l.at.ID()},
-				"%s is a merge, and a rebase cannot replay it: use merge or squash", l.at.ID().String()[:12])
+	if how == Rebase {
+		for _, u := range units {
+			if l := u.at; len(l.h.Parents) > 1 {
+				return nil, nil, refuse(format.ErrInvalid, map[string]any{"reason": "chain_has_merge", "changeset_id": l.at.ID()},
+					"%s is a merge, and a rebase cannot replay it: use merge or squash", l.at.ID().String()[:12])
+			}
 		}
 	}
-	conflict, err := x.replay(ctx, chain, tip)
+	conflict, err := x.replay(ctx, units, tip)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -172,6 +214,181 @@ func combine(ctx context.Context, s *store.Store, repo, pool format.RowID, how H
 		return nil, nil, err
 	}
 	return x.plan, conflict, nil
+}
+
+// replayed is one step for each changeset of the chain.
+func (x *combiner) replayed(ctx context.Context, at *store.Readable, since, onto format.ID) ([]*unit, error) {
+	var chain []link
+	var err error
+	switch {
+	case x.how == Pick && since == (format.ID{}): // only source
+		var h *store.Header
+		h, err = x.s.Header(ctx, at)
+		chain = []link{{at, h}}
+	case x.how == Pick:
+		chain, err = x.span(ctx, at, since)
+	default:
+		chain, err = x.chain(ctx, at, since, onto)
+	}
+	if err != nil || len(chain) == 0 {
+		return nil, err
+	}
+	base := &format.Node{}
+	if p := chain[0].h.Parents; len(p) > 0 {
+		if base, err = x.tree(ctx, chain[0].at, p[0].ID); err != nil {
+			return nil, err
+		}
+	}
+	var out []*unit
+	for _, l := range chain {
+		u := &unit{at: l, from: []format.ID{l.at.ID()}, base: base}
+		if u.change, err = x.node(ctx, l.at.Tree()); err != nil {
+			return nil, err
+		}
+		base = u.change
+		if u.files, err = x.s.Changes(ctx, l.at); err != nil {
+			return nil, err
+		}
+		if len(l.h.Parents) > 0 {
+			u.since = l.h.Parents[0].ID
+		}
+		out = append(out, u)
+	}
+	return out, nil
+}
+
+// joined is the one step of squash and merge: from the merge base to source.
+func (x *combiner) joined(ctx context.Context, at, tip *store.Readable) ([]*unit, error) {
+	if has, err := x.s.Contains(ctx, x.pool, tip.ID(), at.ID()); has || err != nil {
+		return nil, err
+	}
+	h, err := x.s.Header(ctx, at)
+	if err != nil {
+		return nil, err
+	}
+	base, err := x.baseOf(ctx, []*store.Readable{tip}, at)
+	if err != nil {
+		return nil, err
+	}
+	if base == nil {
+		return nil, refuse(format.ErrInvalid, map[string]any{"reason": "unrelated"},
+			"source and onto have no common history")
+	}
+	u := &unit{at: link{at, h}, from: []format.ID{at.ID()}, base: base.tree, bad: base.bad}
+	if x.how == Squash {
+		chain, err := x.chain(ctx, at, format.ID{}, tip.ID())
+		if err != nil {
+			return nil, err
+		}
+		if len(chain) > 0 {
+			u.from = nil
+			for _, l := range chain {
+				u.from = append(u.from, l.at.ID())
+			}
+		}
+	}
+	if u.change, err = x.node(ctx, at.Tree()); err != nil {
+		return nil, err
+	}
+	if x.how == Squash {
+		if x.plan.Lost, err = x.lost(ctx, u.from, at, u.change); err != nil {
+			return nil, err
+		}
+	}
+	u.files, err = x.differ(ctx, u.base, u.change)
+	return []*unit{u}, err
+}
+
+// lost gives those of ids, but not source itself, that changed a path which the
+// tree of source holds otherwise: their land must not answer "already".
+func (x *combiner) lost(ctx context.Context, ids []format.ID, source *store.Readable, tree *format.Node) ([]format.ID, error) {
+	var out []format.ID
+	for _, id := range ids {
+		if id == source.ID() {
+			continue
+		}
+		at, err := x.s.Ancestor(ctx, source, id)
+		if err != nil {
+			return nil, err
+		}
+		had, err := x.node(ctx, at.Tree())
+		if err != nil {
+			return nil, err
+		}
+		files, err := x.s.Changes(ctx, at)
+		if err != nil {
+			return nil, err
+		}
+		for _, c := range files {
+			a, err := x.lookup(ctx, had, c.Path)
+			if err != nil {
+				return nil, err
+			}
+			b, err := x.lookup(ctx, tree, c.Path)
+			if err != nil {
+				return nil, err
+			}
+			if !same(a, b) {
+				out = append(out, id)
+				break
+			}
+		}
+	}
+	return out, nil
+}
+
+// undone is the one step of revert: from source back to since.
+func (x *combiner) undone(ctx context.Context, at *store.Readable, since format.ID) ([]*unit, error) {
+	var chain []link
+	var err error
+	if since == (format.ID{}) {
+		var h *store.Header
+		h, err = x.s.Header(ctx, at)
+		chain = []link{{at, h}}
+	} else {
+		chain, err = x.span(ctx, at, since)
+	}
+	if err != nil || len(chain) == 0 {
+		return nil, err
+	}
+	top := chain[len(chain)-1]
+	u := &unit{at: top, since: since, change: &format.Node{}}
+	for _, l := range chain {
+		u.from = append(u.from, l.at.ID())
+		if len(l.h.Parents) > 1 {
+			x.plan.Note = "a second merge of the same branch brings only its new commits: revert this revert first"
+		}
+	}
+	if u.base, err = x.node(ctx, at.Tree()); err != nil {
+		return nil, err
+	}
+	if p := chain[0].h.Parents; len(p) > 0 {
+		u.below = p[0].Git
+		if u.change, err = x.tree(ctx, chain[0].at, p[0].ID); err != nil {
+			return nil, err
+		}
+	}
+	u.files, err = x.differ(ctx, u.base, u.change)
+	return []*unit{u}, err
+}
+
+// tree is the root directory of an ancestor of at.
+func (x *combiner) tree(ctx context.Context, at *store.Readable, id format.ID) (*format.Node, error) {
+	below, err := x.s.Ancestor(ctx, at, id)
+	if err != nil {
+		return nil, err
+	}
+	return x.node(ctx, below.Tree())
+}
+
+// differ gives the changes from one tree to another.
+func (x *combiner) differ(ctx context.Context, old, new *format.Node) ([]format.Change, error) {
+	return format.Diff(old, new, func(id format.ID) (*format.Node, error) { return x.node(ctx, id) })
+}
+
+// span is the chain from source down to since, which is left out, lowest first.
+func (x *combiner) span(ctx context.Context, at *store.Readable, since format.ID) ([]link, error) {
+	return x.walk(ctx, at, since, func(format.ID) (bool, error) { return false, nil })
 }
 
 // chain is source and its first parents down to since, lowest first. Without
@@ -185,15 +402,27 @@ func (x *combiner) chain(ctx context.Context, at *store.Readable, since, onto fo
 	if ref != "" && !strings.HasPrefix(ref, "refs/") {
 		ref = "refs/heads/" + ref
 	}
+	if since == (format.ID{}) {
+		return x.walk(ctx, at, since, func(id format.ID) (bool, error) { return x.there(ctx, id, onto, ref) })
+	}
+	out, err := x.span(ctx, at, since)
+	if err != nil {
+		return nil, err
+	}
+	// What since leaves behind is missing from the result.
+	has, err := x.there(ctx, since, onto, ref)
+	x.partial = x.partial || !has
+	return out, err
+}
+
+// walk goes down the first parents from at, to since or to the first one that
+// there accepts, and gives what is above it, lowest first.
+func (x *combiner) walk(ctx context.Context, at *store.Readable, since format.ID, there func(format.ID) (bool, error)) ([]link, error) {
 	var out []link
-	for {
-		if since != (format.ID{}) {
-			if at.ID() == since {
-				break
-			}
-		} else if there, err := x.there(ctx, at.ID(), onto, ref); err != nil {
+	for at.ID() != since {
+		if done, err := there(at.ID()); err != nil {
 			return nil, err
-		} else if there {
+		} else if done {
 			break
 		}
 		h, err := x.s.Header(ctx, at)
@@ -227,8 +456,8 @@ func (x *combiner) there(ctx context.Context, id, onto format.ID, ref string) (b
 	return x.s.Contains(ctx, x.pool, onto, landed)
 }
 
-// replay does the step of each changeset of the chain, on tip.
-func (x *combiner) replay(ctx context.Context, chain []link, tip *store.Readable) (*Conflict, error) {
+// replay does the step of each unit, on tip.
+func (x *combiner) replay(ctx context.Context, units []*unit, tip *store.Readable) (*Conflict, error) {
 	onto, err := x.s.Header(ctx, tip)
 	if err != nil {
 		return nil, err
@@ -238,28 +467,13 @@ func (x *combiner) replay(ctx context.Context, chain []link, tip *store.Readable
 	if err != nil {
 		return nil, err
 	}
-	base := &format.Node{}
-	if p := chain[0].h.Parents; len(p) > 0 {
-		below, err := x.s.Ancestor(ctx, chain[0].at, p[0].ID)
-		if err != nil {
-			return nil, err
-		}
-		if base, err = x.node(ctx, below.Tree()); err != nil {
-			return nil, err
-		}
+	into := strings.TrimPrefix(x.o.Into, "refs/heads/")
+	if into == "" {
+		into = onto.Git.String()[:12]
 	}
-	committer := format.Ident{Name: x.o.Name, Email: x.o.Email, Time: x.o.Time}
-	for i, l := range chain {
-		id := l.at.ID()
-		st := &step{base: base, branch: branch, result: map[string]*format.Entry{},
-			conflicts: map[string]*conflicted{}, merged: map[string]bool{}}
-		if st.change, err = x.node(ctx, l.at.Tree()); err != nil {
-			return nil, err
-		}
-		base = st.change
-		if st.files, err = x.s.Changes(ctx, l.at); err != nil {
-			return nil, err
-		}
+	for i, u := range units {
+		st := &step{base: u.base, branch: branch, change: u.change, files: u.files, bad: u.bad,
+			result: map[string]*format.Entry{}, conflicts: map[string]*conflicted{}, merged: map[string]bool{}}
 		if err := x.merge(ctx, st); err != nil {
 			return nil, err
 		}
@@ -267,25 +481,32 @@ func (x *combiner) replay(ctx context.Context, chain []link, tip *store.Readable
 		if err != nil {
 			return nil, err
 		}
-		resolved := 0
 		if i == 0 && len(x.o.Resolve) > 0 {
 			if err := x.resolve(ctx, st, tip, shape); err != nil {
 				return nil, err
 			}
-			resolved = len(x.o.Resolve)
+			x.partial = true
 			if shape, err = x.structural(ctx, st); err != nil {
 				return nil, err
 			}
 		}
 		maps.Copy(st.conflicts, shape)
 		if len(st.conflicts) > 0 {
-			return x.conflict(ctx, st, l, tip.ID())
+			c, err := x.conflict(ctx, st, u.at, tip.ID())
+			if c != nil {
+				c.since = u.since
+			}
+			return c, err
 		}
 		changes := st.changes()
-		if len(changes) == 0 && len(st.files) > 0 { // nothing of it is left
-			x.plan.Mapping = append(x.plan.Mapping, store.Pair{From: id, To: head})
+		// Nothing of it is left. A merge is made all the same: it records what
+		// it brought in.
+		if len(changes) == 0 && len(st.files) > 0 && x.how != Merge {
+			for _, id := range u.from {
+				x.plan.Mapping = append(x.plan.Mapping, store.Pair{From: id, To: head})
+			}
 			if n := len(x.plan.New); n > 0 {
-				x.plan.New[n-1].From = append(x.plan.New[n-1].From, id)
+				x.plan.New[n-1].From = append(x.plan.New[n-1].From, u.from...)
 			}
 			continue
 		}
@@ -293,21 +514,35 @@ func (x *combiner) replay(ctx context.Context, chain []link, tip *store.Readable
 		if err != nil {
 			return nil, err
 		}
-		tail, err := format.Restamp(l.h.Tail, committer)
+		tail, err := x.tail(u, into)
 		if err != nil {
 			return nil, err
 		}
-		signature, err := access.Sign(x.o.Key, format.CommitBytes(root.GitID(), []format.GitID{headGit}, tail))
+		parents, gits := []format.ID{head}, []format.GitID{headGit}
+		if x.how == Merge {
+			parents, gits = append(parents, u.at.at.ID()), append(gits, u.at.h.Git)
+		}
+		signature, err := access.Sign(x.o.Key, format.CommitBytes(root.GitID(), gits, tail))
 		if err != nil {
 			return nil, err
 		}
-		n := NewChangeset{From: []format.ID{id}, Resolved: resolved, root: root, Body: format.Changeset{
-			Parents: []format.ID{head}, Tail: format.AppendHeader(tail, "gpgsig", signature),
+		// Once work is left out or resolved, this changeset and all above it may
+		// lack it. resolved_files above 0 keeps land from counting them for
+		// their sources (merging.md, "Security").
+		resolved := 0
+		if x.partial {
+			resolved = max(1, len(x.o.Resolve))
+		}
+		n := NewChangeset{From: slices.Clone(u.from), Resolved: resolved, root: root, Body: format.Changeset{
+			Parents: parents, Tail: format.AppendHeader(tail, "gpgsig", signature),
 			GitTree: root.GitTree(), Changes: changes}}
 		if n.ID, err = x.s.SealedID(ctx, x.pool, &n.Body); err != nil {
 			return nil, err
 		}
 		for _, c := range changes {
+			if o := x.objects[c.Blob]; o != nil && c.Mode != format.ModeDeleted {
+				n.objects = append(n.objects, o)
+			}
 			if b := x.contents[c.Blob]; b != nil && c.Mode != format.ModeDeleted && c.Mode != format.ModeSubmodule {
 				n.Contents = append(n.Contents, b)
 			}
@@ -316,12 +551,72 @@ func (x *combiner) replay(ctx context.Context, chain []link, tip *store.Readable
 			}
 		}
 		x.plan.New = append(x.plan.New, n)
-		x.plan.Mapping = append(x.plan.Mapping, store.Pair{From: id, To: n.ID})
-		headGit = format.GitHash("commit", format.CommitBytes(root.GitID(), []format.GitID{headGit}, n.Body.Tail))
+		for _, id := range u.from {
+			x.plan.Mapping = append(x.plan.Mapping, store.Pair{From: id, To: n.ID})
+		}
+		headGit = format.GitHash("commit", format.CommitBytes(root.GitID(), gits, n.Body.Tail))
 		head, branch = n.ID, root
 	}
 	return nil, nil
 }
+
+// tail is the git commit of a unit from "author " on, without the signature
+// (merging.md, "The commit bytes of a new changeset").
+func (x *combiner) tail(u *unit, into string) ([]byte, error) {
+	me := format.Ident{Name: x.o.Name, Email: x.o.Email, Time: x.o.Time}
+	h := u.at.h
+	_, message, _ := bytes.Cut(h.Tail, []byte("\n\n"))
+	subject, _, _ := strings.Cut(strings.ToValidUTF8(string(message), "\uFFFD"), "\n")
+	text := x.o.Message
+	switch x.how {
+	case Rebase:
+		return format.Restamp(h.Tail, me)
+	case Pick:
+		tail, err := format.Restamp(h.Tail, me)
+		if err != nil {
+			return nil, err
+		}
+		return picked(format.DropHeader(tail, "change-id"), h.Git), nil
+	case Squash:
+		return format.SquashTail(h.Tail, me, text)
+	case Merge:
+		if text == "" {
+			text = fmt.Sprintf("Merge %s into %s\n\n%s", h.Git.String()[:12], into, clip(subject, 200))
+		}
+	case Revert:
+		if text == "" {
+			title := `Revert "` + clip(subject, 200) + `"`
+			// git's word for the revert of a revert.
+			if of, ok := strings.CutPrefix(subject, `Revert "`); ok && !strings.HasPrefix(of, `Revert "`) {
+				title = `Reapply "` + clip(of, 200)
+			}
+			text = fmt.Sprintf("%s\n\nThis reverts commit %s", title, h.Git)
+			switch {
+			case len(u.from) > 1:
+				text = fmt.Sprintf("%s\n\nThis reverts commits %s..%s", title, u.below, h.Git)
+			case len(h.Parents) > 1:
+				text += fmt.Sprintf(", reversing changes made to %s", h.Parents[0].Git)
+			}
+			text += "."
+		}
+	}
+	return format.NewTail(me, me, text)
+}
+
+// picked adds git's line of cherry-pick -x: below the trailers if the message
+// ends with them, else after an empty line.
+func picked(tail []byte, from format.GitID) []byte {
+	head, message, _ := bytes.Cut(tail, []byte("\n\n"))
+	body := strings.TrimRight(string(message), "\n")
+	sep := "\n\n"
+	if i := strings.LastIndex(body, "\n\n"); i >= 0 && !slices.ContainsFunc(strings.Split(body[i+2:], "\n"),
+		func(line string) bool { return !trailerLine.MatchString(line) }) {
+		sep = "\n"
+	}
+	return fmt.Appendf(slices.Clip(head), "\n\n%s%s(cherry picked from commit %s)\n", body, sep, from)
+}
+
+var trailerLine = regexp.MustCompile(`^([A-Za-z0-9-]+: |\(cherry picked from commit )`)
 
 // narrow tells whether the token of c names paths.
 func narrow(c *access.Caller) bool {
@@ -362,9 +657,14 @@ func (x *combiner) checkResults(ctx context.Context, tip *store.Readable) error 
 	var paths [][]byte
 	for _, n := range x.plan.New {
 		roots := []*format.Node{onto}
-		for _, id := range n.From {
+		from := n.From
+		if x.how == Revert {
+			// Old entries are what a revert writes: they are no excuse.
+			from = nil
+		}
+		for _, id := range from {
 			if trees[id] == nil {
-				from, err := x.s.Resolve(ctx, x.repo, id.String())
+				from, err := x.s.Resolve(ctx, x.from, id.String())
 				if err != nil {
 					return err
 				}

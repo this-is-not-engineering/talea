@@ -40,9 +40,12 @@ Source control server. repo is owner/name. rev is a branch, a tag or a changeset
       },
       "how": {
         "type": "string",
-        "description": "rebase"
+        "description": "rebase, pick, squash, merge or revert"
       },
       "source": {
+        "type": "string"
+      },
+      "source_repo": {
         "type": "string"
       },
       "since": {
@@ -285,6 +288,10 @@ Source control server. repo is owner/name. rev is a branch, a tag or a changeset
         },
         "description": "one for each path, with one of edits, text, content_id, from, submodule_id, delete"
       },
+      "replaces": {
+        "type": "string",
+        "description": "draft that this is a new version of"
+      },
       "time": {
         "type": [
           "null",
@@ -506,6 +513,10 @@ Source control server. repo is owner/name. rev is a branch, a tag or a changeset
         },
         "description": "1 to 20"
       },
+      "lfs": {
+        "type": "boolean",
+        "description": "read the object behind an LFS pointer"
+      },
       "max_bytes": {
         "type": "integer",
         "description": "default 24576, up to 262144"
@@ -571,9 +582,13 @@ Source control server. repo is owner/name. rev is a branch, a tag or a changeset
         "type": "string",
         "description": "changeset id"
       },
+      "source_repo": {
+        "type": "string",
+        "description": "the fork that holds source"
+      },
       "how": {
         "type": "string",
-        "description": "rebase (default) or exact"
+        "description": "rebase (default), merge, squash or exact"
       },
       "message": {
         "type": "string"

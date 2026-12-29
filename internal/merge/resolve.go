@@ -177,9 +177,12 @@ func (x *combiner) resolve(ctx context.Context, st *step, tip *store.Readable, s
 			if c.data != nil {
 				_, e.Git = format.HashContent(c.data)
 				e.Size, x.contents[c.id] = uint64(len(c.data)), c.data
+				if c.object != nil {
+					x.objects[c.id] = c.object
+				}
 				if (c.in.Text != nil || c.in.Edits != nil) && !charged[c.id] {
 					charged[c.id] = true
-					x.plan.charge += max(int64(len(c.data)), minCharge)
+					x.plan.charge += max(c.sentBytes(), minCharge)
 				}
 			} else {
 				b, err := x.s.Blob(ctx, x.pool, c.id)
@@ -252,7 +255,7 @@ func applyHunks(k *conflicted, fixes []HunkFix) (data []byte, reason string) {
 // changes.
 func (x *combiner) resolveContents(ctx context.Context, st *step, tip *store.Readable, shape map[string]*conflicted,
 	in []Change, assembled map[string]hunksDone) (*call, error) {
-	k := &call{m: &Merger{store: x.s}, repo: x.repo, parent: tip, byPath: map[string]*change{}, pointer: map[format.ID]bool{}}
+	k := &call{m: &Merger{store: x.s}, repo: x.repo, parent: tip, byPath: map[string]*change{}, pointer: map[format.ID]*format.Pointer{}}
 	if err := k.sources(ctx, in); err != nil {
 		return nil, err
 	}
@@ -311,6 +314,9 @@ func (x *combiner) resolveContents(ctx context.Context, st *step, tip *store.Rea
 		}
 	}
 	if err := k.names(ctx); err != nil {
+		return nil, err
+	}
+	if err := k.pointers(ctx); err != nil {
 		return nil, err
 	}
 	return k, k.strict(ctx)

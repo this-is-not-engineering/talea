@@ -107,6 +107,16 @@ func noFollow() error {
 // followRepo finds the repository and asks for the rights. lock: the caller
 // changes the mode or the row, so no move and no other such call runs beside it.
 func (s *Store) followRepo(ctx context.Context, tx *sql.Tx, c *access.Caller, name string, lock bool, rights ...string) (repoRow, error) {
+	r, err := s.repoFor(ctx, tx, c, name, lock, rights...)
+	if err == nil && (r.Mode == "deleted" || r.Mode == "purging") {
+		err = noRepo()
+	}
+	return r, err
+}
+
+// repoFor finds a repository in any mode, checks the rights and locks the row
+// if lock is set.
+func (s *Store) repoFor(ctx context.Context, tx *sql.Tx, c *access.Caller, name string, lock bool, rights ...string) (repoRow, error) {
 	var none repoRow
 	if c == nil || c.Anonymous {
 		return none, fmt.Errorf("%w: sign in first", access.ErrDenied)

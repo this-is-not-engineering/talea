@@ -44,14 +44,15 @@ func OpenAPI() []byte {
 		"parameters": []obj{in("owner"), in("name")}, "requestBody": bytes,
 		"responses": answers(content(schemaOf[store.Import]())),
 	}}
+	lfs := obj{"name": "lfs", "in": "query", "schema": obj{"type": "boolean"}, "description": "Git LFS objects in place of their pointers."}
 	paths["/v1/repos/{owner}/{name}/raw/{rev}/{path}"] = obj{"get": obj{
 		"operationId": "raw", "summary": "The bytes of a file. A slash in rev is %2F; path may have slashes.",
-		"parameters": []obj{in("owner"), in("name"), in("rev"), in("path")},
+		"parameters": []obj{in("owner"), in("name"), in("rev"), in("path"), lfs},
 		"responses":  answers(obj{"content": bytes["content"]}),
 	}}
 	paths["/v1/repos/{owner}/{name}/archive/{rev}.tar"] = obj{"get": obj{
 		"operationId": "archive", "summary": "A tar of all files of a revision. A slash in rev is %2F.",
-		"parameters": []obj{in("owner"), in("name"), in("rev")},
+		"parameters": []obj{in("owner"), in("name"), in("rev"), lfs},
 		"responses":  answers(obj{"content": obj{"application/x-tar": obj{"schema": obj{"type": "string", "format": "binary"}}}}),
 	}}
 	str := obj{"type": "string"}

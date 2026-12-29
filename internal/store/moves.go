@@ -49,6 +49,7 @@ type Landing struct {
 	How         string
 	MergedFiles int
 	Pairs       []Pair
+	Lost        []format.ID // sources in Pairs whose work did not land
 	// Planned is, for a dry run, what the changesets change that are not stored.
 	Planned map[format.ID][]format.Change
 }
@@ -373,6 +374,13 @@ func (x *mover) run() error {
 				return err
 			}
 			continue
+		}
+		// The LFS objects of what lands from a fork with its own ids: after the
+		// path rules, before the ref makes it readable here.
+		if mv.Land != nil && mv.Land.SourceRepo != nil && next != nil {
+			if err := giveObjects(x.ctx, x.tx, x.m.Caller, x.pool, x.m.Repo, *mv.Land.SourceRepo, next.changeset); err != nil {
+				return err
+			}
 		}
 		if err := x.apply(mv, cur, next, &x.out[i]); err != nil { // steps 6 to 11
 			return err
@@ -779,6 +787,11 @@ func (x *mover) apply(mv *Move, cur, next *refTarget, out *Moved) error {
 	}
 
 	// Step 8. What is on a branch now is no draft; what left one is, for 14 days.
+	if next != nil && strings.HasPrefix(mv.Ref, "refs/heads/") {
+		if err := x.closeGained(mv.Ref, cur, next); err != nil {
+			return err
+		}
+	}
 	for _, r := range raised {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM drafts WHERE repo_id=$1 AND changeset_id IN
 			(SELECT changeset_id FROM changesets WHERE pool_id=$2 AND chain_id=$3 AND depth>$4 AND depth<=$5)`,
@@ -855,6 +868,9 @@ func (x *mover) landed(mv *Move, tip format.ID, moveNo int64) error {
 		other = *mv.Land.SourceRepo
 	}
 	for _, pair := range mv.Land.Pairs {
+		if slices.Contains(mv.Land.Lost, pair.From) {
+			continue
+		}
 		seen := map[format.ID]bool{pair.From: true}
 		for todo := []format.ID{pair.From}; len(todo) > 0; {
 			source := todo[len(todo)-1]
@@ -877,6 +893,10 @@ func (x *mover) landed(mv *Move, tip format.ID, moveNo int64) error {
 					repo[:], mv.Ref, source[:], pair.To[:], moveNo); err != nil {
 					return err
 				}
+			}
+			// An earlier version that was squashed away is not on the branch.
+			if err := x.closeChange(mv.Ref, source, pair.To); err != nil {
+				return err
 			}
 			if err := each(ctx, tx, func(rows *sql.Rows) error {
 				var from []byte

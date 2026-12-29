@@ -36,6 +36,10 @@ func sshClient(args []string) int {
 	}
 	port := "22"
 	for len(args) > 1 && strings.HasPrefix(args[0], "-") {
+		if args[0] == "--" { // git-lfs ends its options so
+			args = args[1:]
+			continue
+		}
 		if args[0] == "-p" {
 			port = args[1]
 		}
@@ -243,6 +247,26 @@ func TestSSHEndToEnd(t *testing.T) {
 		// A key with a narrow scope.
 		reader, _ := f.key(f.admin, `{"in":["ana/shop"],"rights":["read"]}`)
 		f.must(reader, dir, "fetch", "origin")
+
+		// A draft is fetched by the name of its change, and listed nowhere.
+		var draft struct {
+			ID  string `json:"changeset_id"`
+			Git string `json:"git_id"`
+		}
+		var tip struct {
+			ID string `json:"changeset_id"`
+		}
+		must200(t, f.p.url, f.admin, "changeset_get", `{"repo":"ana/shop","rev":"main"}`, &tip)
+		must200(t, f.p.url, f.admin, "changeset_create",
+			fmt.Sprintf(`{"repo":"ana/shop","parent_id":%q,"message":"named","changes":[{"path":"named","text":"x"}]}`, tip.ID), &draft)
+		var change struct {
+			ID string `json:"change_id"`
+		}
+		must200(t, f.p.url, f.admin, "change_get", fmt.Sprintf(`{"repo":"ana/shop","changeset_id":%q}`, draft.ID), &change)
+		f.must(reader, dir, "fetch", "origin", "refs/changes/"+change.ID+"/1")
+		if got := f.head(dir, "FETCH_HEAD"); got != draft.Git {
+			t.Errorf("fetched %s, want %s", got, draft.Git)
+		}
 		f.fails("denied: you may read ana/shop, but not push to it", reader, dir, "push", "origin", "HEAD:no")
 		agent, _ := f.key(f.admin, `{"in":["ana/shop"],"rights":["read","write","land"],"refs":["refs/heads/agent/*"]}`)
 		f.must(agent, dir, "push", "origin", "HEAD:agent/a")
@@ -315,7 +339,7 @@ func (f *sshForge) refusals(key, main, secret string) {
 	for command, want := range map[string]int{
 		"id": 127, "git-upload-pack 'ana/shop.git'; id": 127, "git-upload-pack '../../etc/passwd'": 127,
 		"git-upload-archive 'ana/shop'": 127, "git-lfs-transfer ana/shop upload": 127,
-		"git-lfs-authenticate ana/shop upload": 127,
+		"git-lfs-authenticate ana/shop upload": 1, "git-lfs-authenticate ana/shop delete": 127,
 	} {
 		var exit *ssh.ExitError
 		if err := open().Run(command); !errors.As(err, &exit) || exit.ExitStatus() != want {

@@ -270,7 +270,7 @@ Every token expires, and none outlives its parent unless the parent has `credent
 
 **End.** `token_revoke` stops a token and all its children and keys at the next request, because the chain is read each time. `tal logout` only ends the token itself (`expires_at = now`): running agents and SSH keys go on. Disabling an account stops all its tokens, keys and agents.
 
-**First token.** `tal admin init` writes to the database directly, on the server's machine. It creates a person with `server_admin` and prints one token for 90 days, whose scope names `server_admin` and `credentials`. It works again later, for an operator who lost access.
+**First token.** `tal admin init` writes to the database directly, on the server's machine. It creates a person with `server_admin` and prints one token for 90 days, whose scope names `server_admin` and `credentials`. It works again later, for an operator who lost access. The list does not name `assume`, so neither this token nor one that is made from it can use `as`.
 
 ### Where each credential is accepted
 
@@ -644,7 +644,7 @@ input: caller, repo, ref, old, new
 
 So do not put path rules on personal branches: a rule on `refs/heads/*` protects every branch, and nobody can rebase one any more. `rule_set` returns the existing branches that a new rule protects, so the mistake shows.
 
-**Paths in a token** also apply when changesets are created, on any branch: in `changeset_create`, and in `pre-receive` for each changeset that the push brings. For a merge, a path counts there only if it differs from **every** parent. A stock merge of `main` therefore passes, and an extra edit inside the merge does not. `changeset_combine` checks each path in `resolve`, and each path of a result whose entry differs both from `onto` and from every changeset that it was made from. This weaker form is never used for a protected branch.
+**Paths in a token** also apply when changesets are created, on any branch: in `changeset_create`, and in `pre-receive` for each changeset that the push brings. For a merge, a path counts there only if it differs from **every** parent. A stock merge of `main` therefore passes, and an extra edit inside the merge does not. `changeset_combine` checks each path in `resolve`, and each path of a result whose entry differs both from `onto` and from every changeset that it was made from; for a `revert` it compares with `onto` only (`merging.md`). This weaker form is never used for a protected branch.
 
 ### The attack, tried on real git merges
 

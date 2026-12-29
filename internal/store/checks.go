@@ -189,7 +189,8 @@ type CheckSetOutput struct {
 	State       string    `json:"state"`
 }
 
-func (in CheckSetInput) valid() error {
+// Valid checks what the call can be refused for without a look at a repository.
+func (in CheckSetInput) Valid() error {
 	invalid := func(field, message string) error {
 		return noMove(format.ErrInvalid, map[string]any{"field": field}, "%s", message)
 	}
@@ -221,7 +222,7 @@ func (s *Store) fullID(ctx context.Context, repo *Repo, id string) (format.ID, e
 
 // CheckSet is the operation check_set: it asks for a check or reports one.
 func (s *Store) CheckSet(ctx context.Context, c *access.Caller, in CheckSetInput) (out CheckSetOutput, err error) {
-	if err := in.valid(); err != nil {
+	if err := in.Valid(); err != nil {
 		return out, err
 	}
 	if c == nil || c.Anonymous {
@@ -343,42 +344,24 @@ func noRevisionIf(missing bool) error {
 // objects that it and the new ones below it name (checks.md, "Changesets of a
 // fork").
 func showFork(ctx context.Context, tx *sql.Tx, c *access.Caller, pool, repo, from format.RowID, id format.ID) error {
-	var objects int
-	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM (SELECT 1 FROM lfs_objects WHERE repo_id=$1 LIMIT 1) o`,
-		from[:]).Scan(&objects); err != nil {
+	return bringFork(ctx, tx, c, pool, repo, from, id, true)
+}
+
+// BringFork copies the LFS objects that a changeset of a fork and the new ones
+// below it name. draft also makes it a draft of repo, so that it can be a parent
+// or a value of a ref there. The caller has checked the right to read in from.
+func (s *Store) BringFork(ctx context.Context, c *access.Caller, pool, repo, from format.RowID, id format.ID, draft bool) error {
+	return s.update(ctx, func(tx *sql.Tx) error { return bringFork(ctx, tx, c, pool, repo, from, id, draft) })
+}
+
+func bringFork(ctx context.Context, tx *sql.Tx, c *access.Caller, pool, repo, from format.RowID, id format.ID, draft bool) error {
+	if err := giveObjects(ctx, tx, c, pool, repo, from, id); err != nil {
 		return err
 	}
-	t := now()
-	for todo, seen := []format.ID{id}, map[format.ID]bool{id: true}; objects > 0 && len(todo) > 0; {
-		at := todo[len(todo)-1]
-		todo = todo[:len(todo)-1]
-		known, err := readable(ctx, tx, pool, repo, at)
-		if err != nil {
-			return err
-		}
-		if known {
-			continue
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO lfs_objects (repo_id, oid, pool_id, principal_id, created_at)
-			SELECT $1, o.oid, o.pool_id, $2, $3 FROM changeset_files f
-			CROSS JOIN lfs_pointers p CROSS JOIN lfs_objects o
-			WHERE f.pool_id=$4 AND f.changeset_id=$5 AND p.pool_id=f.pool_id AND p.content_id=f.content_id
-			  AND o.repo_id=$6 AND o.oid=p.oid
-			ON CONFLICT (repo_id, oid) DO NOTHING`, repo[:], c.Principal[:], t, pool[:], at[:], from[:]); err != nil {
-			return err
-		}
-		if err := each(ctx, tx, func(rows *sql.Rows) error {
-			var b []byte
-			err := rows.Scan(&b)
-			if err == nil && !seen[format.ID(b)] {
-				seen[format.ID(b)] = true
-				todo = append(todo, format.ID(b))
-			}
-			return err
-		}, `SELECT parent_id FROM changeset_parents WHERE pool_id=$1 AND changeset_id=$2`, pool[:], at[:]); err != nil {
-			return err
-		}
+	if !draft {
+		return nil
 	}
+	t := now()
 	_, err := tx.ExecContext(ctx, `INSERT INTO drafts (repo_id, changeset_id, pool_id, principal_id, created_at, expires_at)
 		VALUES ($1,$2,$3,$4,$5,$6)
 		ON CONFLICT (repo_id, changeset_id) DO UPDATE SET expires_at = excluded.expires_at WHERE drafts.expires_at < excluded.expires_at`,

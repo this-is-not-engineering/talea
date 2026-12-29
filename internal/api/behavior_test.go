@@ -32,8 +32,14 @@ var inputs = map[string]string{
 	"changeset_get":      `{"repo":"$R","rev":"main"}`,
 	"changeset_create":   `{"repo":"$R","parent_id":null,"message":"m","changes":[{"path":"a","text":"a"}]}`,
 	"draft_list":         `{"repo":"$R"}`,
+	"draft_keep":         `{"repo":"$R","changeset_id":"0000000000000000000000000000000000000000000000000000000000000000","days":1}`,
 	"repo_create":        `{"repo":"$R"}`,
 	"repo_get":           `{"repo":"$R"}`,
+	"repo_fork":          `{"repo":"$R","to":"ana/forked"}`,
+	"repo_rename":        `{"repo":"$R","to":"ana/moved"}`,
+	"repo_set":           `{"repo":"$R","archived":true}`,
+	"repo_delete":        `{"repo":"$R"}`,
+	"repo_restore":       `{"repo":"$R"}`,
 	"import_start":       `{"repo":"$R","url":"https://example.com/a.git"}`,
 	"import_get":         `{"repo":"$R"}`,
 	"import_stop":        `{"repo":"$R"}`,
@@ -50,6 +56,7 @@ var inputs = map[string]string{
 	"token_revoke":       `{"token_id":"00000000000000000000000000000001","only_this":false}`,
 	"principal_create":   `{"kind":"person","name":"eve","display":"Eve"}`,
 	"principal_set":      `{"name":"ana","display":"x"}`,
+	"member_set":         `{"group":"acme","principal":"ana"}`,
 	"grant_set":          `{"principal":"ana","in":"$R","right":"read"}`,
 	"grant_list":         `{"in":"$R"}`,
 	"limit_set":          `{"principal":"ana","name":"calls_per_minute","value":1}`,
@@ -65,10 +72,13 @@ var inputs = map[string]string{
 	"ref_set":            `{"repo":"$R","ref":"topic","expect":null,"to":"main"}`,
 	"ancestry":           `{"repo":"$R","a":"main","b":"main"}`,
 	"ref_log":            `{"repo":"$R"}`,
+	"change_get":         `{"repo":"$R","change_id":"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"}`,
+	"change_list":        `{"repo":"$R"}`,
 	"rule_set":           `{"repo":"$R","ref":"refs/heads/main","protect":true}`,
 	"rule_list":          `{"repo":"$R"}`,
 	"events":             `{"repo":"$R"}`,
 	"ssh_key_add":        `{"public_key":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB","label":"l","seconds":60}`,
+	"lfs_missing":        `{"repo":"$R"}`,
 	"ssh_key_list":       `{}`,
 	"ssh_key_revoke":     `{"key_id":"00000000000000000000000000000001"}`,
 }
@@ -220,6 +230,9 @@ func TestCredentials(t *testing.T) {
 			want := 401
 			if o.reads && o.name != "whoami" {
 				want = 200
+			}
+			if o.name == "change_get" {
+				want = 404 // no input can name a change: its id is random
 			}
 			if a := e.v1("", o.name, input(t, o, "ana/app")); a.status != want {
 				t.Errorf("%s without a credential: %d %s", o.name, a.status, a.body)
@@ -410,7 +423,7 @@ func TestUpload(t *testing.T) {
 			size   int64
 			status string
 		}{
-			{e.ana, store.MaxContent + 1, "HTTP/1.1 413"},
+			{e.ana, store.MaxObject + 1, "HTTP/1.1 413"},
 			{"", 10, "HTTP/1.1 401"},
 			{"tal_" + strings.Repeat("a", 58), 10, "HTTP/1.1 401"},
 			{e.agent("reader", on("ana/app", "read")), 10, "HTTP/1.1 403"},

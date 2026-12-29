@@ -374,6 +374,267 @@
         "summary": "Show which changeset last changed each line of a file."
       }
     },
+    "/v1/change_get": {
+      "post": {
+        "operationId": "change_get",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "repo": {
+                    "type": "string"
+                  },
+                  "change_id": {
+                    "type": "string"
+                  },
+                  "changeset_id": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "repo"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "change_id": {
+                      "type": "string"
+                    },
+                    "label": {
+                      "type": "string"
+                    },
+                    "target": {
+                      "type": "string"
+                    },
+                    "landed_id": {
+                      "type": [
+                        "null",
+                        "string"
+                      ]
+                    },
+                    "on": {
+                      "type": [
+                        "null",
+                        "array"
+                      ],
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "change_id": {
+                            "type": "string"
+                          },
+                          "version": {
+                            "type": "integer"
+                          },
+                          "latest": {
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "change_id",
+                          "version",
+                          "latest"
+                        ],
+                        "additionalProperties": false
+                      }
+                    },
+                    "versions": {
+                      "type": [
+                        "null",
+                        "array"
+                      ],
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "version": {
+                            "type": "integer"
+                          },
+                          "changeset_id": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "version",
+                          "changeset_id"
+                        ],
+                        "additionalProperties": false
+                      }
+                    }
+                  },
+                  "required": [
+                    "change_id"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error object. 401 without a valid credential."
+          }
+        }
+      }
+    },
+    "/v1/change_list": {
+      "post": {
+        "operationId": "change_list",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "repo": {
+                    "type": "string"
+                  },
+                  "state": {
+                    "type": "string",
+                    "description": "open (default) or landed"
+                  },
+                  "cursor": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "repo"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "changes": {
+                      "type": [
+                        "null",
+                        "array"
+                      ],
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "change_id": {
+                            "type": "string"
+                          },
+                          "label": {
+                            "type": "string"
+                          },
+                          "target": {
+                            "type": "string"
+                          },
+                          "landed_id": {
+                            "type": [
+                              "null",
+                              "string"
+                            ]
+                          },
+                          "on": {
+                            "type": [
+                              "null",
+                              "array"
+                            ],
+                            "items": {
+                              "type": "object",
+                              "properties": {
+                                "change_id": {
+                                  "type": "string"
+                                },
+                                "version": {
+                                  "type": "integer"
+                                },
+                                "latest": {
+                                  "type": "integer"
+                                }
+                              },
+                              "required": [
+                                "change_id",
+                                "version",
+                                "latest"
+                              ],
+                              "additionalProperties": false
+                            }
+                          },
+                          "versions": {
+                            "type": [
+                              "null",
+                              "array"
+                            ],
+                            "items": {
+                              "type": "object",
+                              "properties": {
+                                "version": {
+                                  "type": "integer"
+                                },
+                                "changeset_id": {
+                                  "type": "string"
+                                }
+                              },
+                              "required": [
+                                "version",
+                                "changeset_id"
+                              ],
+                              "additionalProperties": false
+                            }
+                          }
+                        },
+                        "required": [
+                          "change_id"
+                        ],
+                        "additionalProperties": false
+                      }
+                    },
+                    "cursor": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "changes"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error object. 401 without a valid credential."
+          }
+        }
+      }
+    },
     "/v1/changeset_combine": {
       "post": {
         "operationId": "changeset_combine",
@@ -388,9 +649,12 @@
                   },
                   "how": {
                     "type": "string",
-                    "description": "rebase"
+                    "description": "rebase, pick, squash, merge or revert"
                   },
                   "source": {
+                    "type": "string"
+                  },
+                  "source_repo": {
                     "type": "string"
                   },
                   "since": {
@@ -578,6 +842,9 @@
                           }
                         }
                       }
+                    },
+                    "note": {
+                      "type": "string"
                     }
                   },
                   "required": [
@@ -714,6 +981,10 @@
                     },
                     "description": "one for each path, with one of edits, text, content_id, from, submodule_id, delete"
                   },
+                  "replaces": {
+                    "type": "string",
+                    "description": "draft that this is a new version of"
+                  },
                   "time": {
                     "type": [
                       "null",
@@ -757,6 +1028,15 @@
                       "type": "integer"
                     },
                     "normalized_paths": {
+                      "type": [
+                        "null",
+                        "array"
+                      ],
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "lfs_paths": {
                       "type": [
                         "null",
                         "array"
@@ -1404,6 +1684,29 @@
                                   "integer"
                                 ],
                                 "minimum": 0
+                              },
+                              "lfs": {
+                                "type": [
+                                  "null",
+                                  "object"
+                                ],
+                                "properties": {
+                                  "oid": {
+                                    "type": "string"
+                                  },
+                                  "size": {
+                                    "type": "integer"
+                                  },
+                                  "available": {
+                                    "type": "boolean"
+                                  }
+                                },
+                                "required": [
+                                  "oid",
+                                  "size",
+                                  "available"
+                                ],
+                                "additionalProperties": false
                               }
                             },
                             "required": [
@@ -1432,6 +1735,29 @@
                                   "integer"
                                 ],
                                 "minimum": 0
+                              },
+                              "lfs": {
+                                "type": [
+                                  "null",
+                                  "object"
+                                ],
+                                "properties": {
+                                  "oid": {
+                                    "type": "string"
+                                  },
+                                  "size": {
+                                    "type": "integer"
+                                  },
+                                  "available": {
+                                    "type": "boolean"
+                                  }
+                                },
+                                "required": [
+                                  "oid",
+                                  "size",
+                                  "available"
+                                ],
+                                "additionalProperties": false
                               }
                             },
                             "required": [
@@ -1629,6 +1955,29 @@
                               "null",
                               "string"
                             ]
+                          },
+                          "lfs": {
+                            "type": [
+                              "null",
+                              "object"
+                            ],
+                            "properties": {
+                              "oid": {
+                                "type": "string"
+                              },
+                              "size": {
+                                "type": "integer"
+                              },
+                              "available": {
+                                "type": "boolean"
+                              }
+                            },
+                            "required": [
+                              "oid",
+                              "size",
+                              "available"
+                            ],
+                            "additionalProperties": false
                           }
                         },
                         "required": [
@@ -1664,6 +2013,69 @@
           }
         },
         "summary": "List a directory, or find files by a glob pattern."
+      }
+    },
+    "/v1/draft_keep": {
+      "post": {
+        "operationId": "draft_keep",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "repo": {
+                    "type": "string"
+                  },
+                  "changeset_id": {
+                    "type": "string"
+                  },
+                  "days": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "repo",
+                  "changeset_id",
+                  "days"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "expires_at": {
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "expires_at"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error object. 401 without a valid credential."
+          }
+        }
       }
     },
     "/v1/draft_list": {
@@ -2128,6 +2540,10 @@
                     },
                     "description": "1 to 20"
                   },
+                  "lfs": {
+                    "type": "boolean",
+                    "description": "read the object behind an LFS pointer"
+                  },
                   "max_bytes": {
                     "type": "integer",
                     "description": "default 24576, up to 262144"
@@ -2208,6 +2624,29 @@
                               "null",
                               "string"
                             ]
+                          },
+                          "lfs": {
+                            "type": [
+                              "null",
+                              "object"
+                            ],
+                            "properties": {
+                              "oid": {
+                                "type": "string"
+                              },
+                              "size": {
+                                "type": "integer"
+                              },
+                              "available": {
+                                "type": "boolean"
+                              }
+                            },
+                            "required": [
+                              "oid",
+                              "size",
+                              "available"
+                            ],
+                            "additionalProperties": false
                           },
                           "error": {
                             "type": [
@@ -3244,9 +3683,13 @@
                     "type": "string",
                     "description": "changeset id"
                   },
+                  "source_repo": {
+                    "type": "string",
+                    "description": "the fork that holds source"
+                  },
                   "how": {
                     "type": "string",
-                    "description": "rebase (default) or exact"
+                    "description": "rebase (default), merge, squash or exact"
                   },
                   "message": {
                     "type": "string"
@@ -3371,6 +3814,94 @@
         "summary": "Put a changeset, and the unlanded ones below it, on a branch. Rebases if the branch has moved. Reports conflicts and missing checks."
       }
     },
+    "/v1/lfs_missing": {
+      "post": {
+        "operationId": "lfs_missing",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "repo": {
+                    "type": "string"
+                  },
+                  "cursor": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "repo"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "objects": {
+                      "type": [
+                        "null",
+                        "array"
+                      ],
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "oid": {
+                            "type": "string"
+                          },
+                          "size": {
+                            "type": "integer"
+                          },
+                          "path": {
+                            "type": "string"
+                          },
+                          "changeset_id": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "oid",
+                          "size",
+                          "path",
+                          "changeset_id"
+                        ],
+                        "additionalProperties": false
+                      }
+                    },
+                    "cursor": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "objects"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error object. 401 without a valid credential."
+          }
+        }
+      }
+    },
     "/v1/limit_set": {
       "post": {
         "operationId": "limit_set",
@@ -3426,6 +3957,130 @@
                   "required": [
                     "principal",
                     "name"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error object. 401 without a valid credential."
+          }
+        }
+      }
+    },
+    "/v1/member_set": {
+      "post": {
+        "operationId": "member_set",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "group": {
+                    "type": "string"
+                  },
+                  "principal": {
+                    "type": "string"
+                  },
+                  "remove": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "group",
+                  "principal"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "group": {
+                      "type": "string"
+                    },
+                    "principal": {
+                      "type": "string"
+                    },
+                    "left": {
+                      "type": [
+                        "null",
+                        "array"
+                      ],
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "account": {
+                            "type": "string"
+                          },
+                          "parent": {
+                            "type": [
+                              "null",
+                              "string"
+                            ]
+                          },
+                          "scope": true,
+                          "label": {
+                            "type": "string"
+                          },
+                          "created_by": {
+                            "type": "string"
+                          },
+                          "created_at": {
+                            "type": "integer"
+                          },
+                          "expires_at": {
+                            "type": "integer"
+                          },
+                          "revoked_at": {
+                            "type": [
+                              "null",
+                              "integer"
+                            ]
+                          },
+                          "last_used_at": {
+                            "type": [
+                              "null",
+                              "integer"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "account",
+                          "scope",
+                          "label",
+                          "created_by",
+                          "created_at",
+                          "expires_at"
+                        ],
+                        "additionalProperties": false
+                      }
+                    }
+                  },
+                  "required": [
+                    "group",
+                    "principal"
                   ],
                   "additionalProperties": false
                 }
@@ -4162,6 +4817,204 @@
                         "integer"
                       ]
                     },
+                    "purge_at": {
+                      "type": "integer",
+                      "description": "microseconds since 1970; if deleted"
+                    },
+                    "renamed_from": {
+                      "type": "string",
+                      "description": "the old name, which works no more"
+                    },
+                    "splitting": {
+                      "type": "boolean",
+                      "description": "the pool is being split; a repository that becomes public is public after it"
+                    },
+                    "follow": {
+                      "type": [
+                        "null",
+                        "object"
+                      ],
+                      "properties": {
+                        "direction": {
+                          "type": "string"
+                        },
+                        "state": {
+                          "type": "string"
+                        },
+                        "last_ok_at": {
+                          "type": [
+                            "null",
+                            "integer"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "direction",
+                        "state",
+                        "last_ok_at"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": [
+                    "repo_id",
+                    "repo",
+                    "visibility",
+                    "default_branch",
+                    "mode",
+                    "created_at",
+                    "event_no"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error object. 401 without a valid credential."
+          }
+        }
+      }
+    },
+    "/v1/repo_delete": {
+      "post": {
+        "operationId": "repo_delete",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "repo": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "repo"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "purge_at": {
+                      "type": "integer",
+                      "description": "microseconds since 1970"
+                    }
+                  },
+                  "required": [
+                    "purge_at"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error object. 401 without a valid credential."
+          }
+        }
+      }
+    },
+    "/v1/repo_fork": {
+      "post": {
+        "operationId": "repo_fork",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "repo": {
+                    "type": "string"
+                  },
+                  "to": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "repo",
+                  "to"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "repo_id": {
+                      "type": "string"
+                    },
+                    "repo": {
+                      "type": "string"
+                    },
+                    "visibility": {
+                      "type": "string"
+                    },
+                    "default_branch": {
+                      "type": "string"
+                    },
+                    "mode": {
+                      "type": "string"
+                    },
+                    "created_at": {
+                      "type": "integer"
+                    },
+                    "event_no": {
+                      "type": "integer"
+                    },
+                    "forked_from": {
+                      "type": "string"
+                    },
+                    "stored_bytes": {
+                      "type": [
+                        "null",
+                        "integer"
+                      ]
+                    },
+                    "purge_at": {
+                      "type": "integer",
+                      "description": "microseconds since 1970; if deleted"
+                    },
+                    "renamed_from": {
+                      "type": "string",
+                      "description": "the old name, which works no more"
+                    },
+                    "splitting": {
+                      "type": "boolean",
+                      "description": "the pool is being split; a repository that becomes public is public after it"
+                    },
                     "follow": {
                       "type": [
                         "null",
@@ -4275,6 +5128,18 @@
                         "null",
                         "integer"
                       ]
+                    },
+                    "purge_at": {
+                      "type": "integer",
+                      "description": "microseconds since 1970; if deleted"
+                    },
+                    "renamed_from": {
+                      "type": "string",
+                      "description": "the old name, which works no more"
+                    },
+                    "splitting": {
+                      "type": "boolean",
+                      "description": "the pool is being split; a repository that becomes public is public after it"
                     },
                     "follow": {
                       "type": [
@@ -4404,6 +5269,18 @@
                               "integer"
                             ]
                           },
+                          "purge_at": {
+                            "type": "integer",
+                            "description": "microseconds since 1970; if deleted"
+                          },
+                          "renamed_from": {
+                            "type": "string",
+                            "description": "the old name, which works no more"
+                          },
+                          "splitting": {
+                            "type": "boolean",
+                            "description": "the pool is being split; a repository that becomes public is public after it"
+                          },
                           "follow": {
                             "type": [
                               "null",
@@ -4470,6 +5347,416 @@
         "summary": "List the repositories you can read."
       }
     },
+    "/v1/repo_rename": {
+      "post": {
+        "operationId": "repo_rename",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "repo": {
+                    "type": "string"
+                  },
+                  "to": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "repo",
+                  "to"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "repo_id": {
+                      "type": "string"
+                    },
+                    "repo": {
+                      "type": "string"
+                    },
+                    "visibility": {
+                      "type": "string"
+                    },
+                    "default_branch": {
+                      "type": "string"
+                    },
+                    "mode": {
+                      "type": "string"
+                    },
+                    "created_at": {
+                      "type": "integer"
+                    },
+                    "event_no": {
+                      "type": "integer"
+                    },
+                    "forked_from": {
+                      "type": "string"
+                    },
+                    "stored_bytes": {
+                      "type": [
+                        "null",
+                        "integer"
+                      ]
+                    },
+                    "purge_at": {
+                      "type": "integer",
+                      "description": "microseconds since 1970; if deleted"
+                    },
+                    "renamed_from": {
+                      "type": "string",
+                      "description": "the old name, which works no more"
+                    },
+                    "splitting": {
+                      "type": "boolean",
+                      "description": "the pool is being split; a repository that becomes public is public after it"
+                    },
+                    "follow": {
+                      "type": [
+                        "null",
+                        "object"
+                      ],
+                      "properties": {
+                        "direction": {
+                          "type": "string"
+                        },
+                        "state": {
+                          "type": "string"
+                        },
+                        "last_ok_at": {
+                          "type": [
+                            "null",
+                            "integer"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "direction",
+                        "state",
+                        "last_ok_at"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": [
+                    "repo_id",
+                    "repo",
+                    "visibility",
+                    "default_branch",
+                    "mode",
+                    "created_at",
+                    "event_no"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error object. 401 without a valid credential."
+          }
+        }
+      }
+    },
+    "/v1/repo_restore": {
+      "post": {
+        "operationId": "repo_restore",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "repo": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "repo"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "repo_id": {
+                      "type": "string"
+                    },
+                    "repo": {
+                      "type": "string"
+                    },
+                    "visibility": {
+                      "type": "string"
+                    },
+                    "default_branch": {
+                      "type": "string"
+                    },
+                    "mode": {
+                      "type": "string"
+                    },
+                    "created_at": {
+                      "type": "integer"
+                    },
+                    "event_no": {
+                      "type": "integer"
+                    },
+                    "forked_from": {
+                      "type": "string"
+                    },
+                    "stored_bytes": {
+                      "type": [
+                        "null",
+                        "integer"
+                      ]
+                    },
+                    "purge_at": {
+                      "type": "integer",
+                      "description": "microseconds since 1970; if deleted"
+                    },
+                    "renamed_from": {
+                      "type": "string",
+                      "description": "the old name, which works no more"
+                    },
+                    "splitting": {
+                      "type": "boolean",
+                      "description": "the pool is being split; a repository that becomes public is public after it"
+                    },
+                    "follow": {
+                      "type": [
+                        "null",
+                        "object"
+                      ],
+                      "properties": {
+                        "direction": {
+                          "type": "string"
+                        },
+                        "state": {
+                          "type": "string"
+                        },
+                        "last_ok_at": {
+                          "type": [
+                            "null",
+                            "integer"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "direction",
+                        "state",
+                        "last_ok_at"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": [
+                    "repo_id",
+                    "repo",
+                    "visibility",
+                    "default_branch",
+                    "mode",
+                    "created_at",
+                    "event_no"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error object. 401 without a valid credential."
+          }
+        }
+      }
+    },
+    "/v1/repo_set": {
+      "post": {
+        "operationId": "repo_set",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "repo": {
+                    "type": "string"
+                  },
+                  "visibility": {
+                    "type": [
+                      "null",
+                      "string"
+                    ]
+                  },
+                  "confirm_forks": {
+                    "type": [
+                      "null",
+                      "array"
+                    ],
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "default_branch": {
+                    "type": [
+                      "null",
+                      "string"
+                    ]
+                  },
+                  "archived": {
+                    "type": [
+                      "null",
+                      "boolean"
+                    ]
+                  },
+                  "forked_from": true
+                },
+                "required": [
+                  "repo"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "repo_id": {
+                      "type": "string"
+                    },
+                    "repo": {
+                      "type": "string"
+                    },
+                    "visibility": {
+                      "type": "string"
+                    },
+                    "default_branch": {
+                      "type": "string"
+                    },
+                    "mode": {
+                      "type": "string"
+                    },
+                    "created_at": {
+                      "type": "integer"
+                    },
+                    "event_no": {
+                      "type": "integer"
+                    },
+                    "forked_from": {
+                      "type": "string"
+                    },
+                    "stored_bytes": {
+                      "type": [
+                        "null",
+                        "integer"
+                      ]
+                    },
+                    "purge_at": {
+                      "type": "integer",
+                      "description": "microseconds since 1970; if deleted"
+                    },
+                    "renamed_from": {
+                      "type": "string",
+                      "description": "the old name, which works no more"
+                    },
+                    "splitting": {
+                      "type": "boolean",
+                      "description": "the pool is being split; a repository that becomes public is public after it"
+                    },
+                    "follow": {
+                      "type": [
+                        "null",
+                        "object"
+                      ],
+                      "properties": {
+                        "direction": {
+                          "type": "string"
+                        },
+                        "state": {
+                          "type": "string"
+                        },
+                        "last_ok_at": {
+                          "type": [
+                            "null",
+                            "integer"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "direction",
+                        "state",
+                        "last_ok_at"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": [
+                    "repo_id",
+                    "repo",
+                    "visibility",
+                    "default_branch",
+                    "mode",
+                    "created_at",
+                    "event_no"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error object. 401 without a valid credential."
+          }
+        }
+      }
+    },
     "/v1/repos/{owner}/{name}/archive/{rev}.tar": {
       "get": {
         "operationId": "archive",
@@ -4496,6 +5783,14 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "Git LFS objects in place of their pointers.",
+            "in": "query",
+            "name": "lfs",
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -4720,6 +6015,14 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "Git LFS objects in place of their pointers.",
+            "in": "query",
+            "name": "lfs",
+            "schema": {
+              "type": "boolean"
             }
           }
         ],

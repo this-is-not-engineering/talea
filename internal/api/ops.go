@@ -174,6 +174,10 @@ func operations() []*operation {
 			return a.merge.Create(ctx, c, in)
 		}).tool("Make a changeset (commit) from edits, without a checkout. All changes apply to parent_id at once. " +
 			"The result is a draft until land puts it on a branch."),
+		op("draft_keep", func(in store.DraftKeepInput) (string, []string) { return in.Repo, nil },
+			func(ctx context.Context, a *api, c *access.Caller, in store.DraftKeepInput) (store.DraftKeepOutput, error) {
+				return a.Store.DraftKeep(ctx, c, in)
+			}),
 		op("draft_list", func(in read.DraftList) (string, []string) { return in.Repo, nil },
 			func(ctx context.Context, a *api, c *access.Caller, in read.DraftList) (read.DraftListOutput, error) {
 				return a.read.DraftList(ctx, c, in)
@@ -187,6 +191,26 @@ func operations() []*operation {
 			func(ctx context.Context, a *api, c *access.Caller, in store.RepoGetInput) (store.Repository, error) {
 				return a.Store.RepoGet(ctx, c, in)
 			}).read(),
+		op("repo_fork", func(in store.RepoForkInput) (string, []string) { return in.Repo, nil },
+			func(ctx context.Context, a *api, c *access.Caller, in store.RepoForkInput) (store.Repository, error) {
+				return a.Store.RepoFork(ctx, c, a.Server, in)
+			}),
+		op("repo_rename", func(in store.RepoRenameInput) (string, []string) { return in.Repo, nil },
+			func(ctx context.Context, a *api, c *access.Caller, in store.RepoRenameInput) (store.Repository, error) {
+				return a.Store.RepoRename(ctx, c, in)
+			}),
+		op("repo_set", func(in store.RepoSetInput) (string, []string) { return in.Repo, nil },
+			func(ctx context.Context, a *api, c *access.Caller, in store.RepoSetInput) (store.Repository, error) {
+				return a.Store.RepoSet(ctx, c, in)
+			}),
+		op("repo_delete", func(in store.RepoGetInput) (string, []string) { return in.Repo, nil },
+			func(ctx context.Context, a *api, c *access.Caller, in store.RepoGetInput) (store.RepoDeleteOutput, error) {
+				return a.Store.RepoDelete(ctx, c, in)
+			}),
+		op("repo_restore", func(in store.RepoGetInput) (string, []string) { return in.Repo, nil },
+			func(ctx context.Context, a *api, c *access.Caller, in store.RepoGetInput) (store.Repository, error) {
+				return a.Store.RepoRestore(ctx, c, in)
+			}),
 
 		op("whoami", func(in access.WhoamiInput) (string, []string) { return in.Repo, nil }, reading(whoami)),
 		op("token_create", nil, writing(tokenCreate)),
@@ -194,6 +218,7 @@ func operations() []*operation {
 		op("token_revoke", nil, writing(tokenRevoke)),
 		op("principal_create", nil, writing(access.PrincipalCreate)),
 		op("principal_set", nil, setPrincipal),
+		op("member_set", nil, writing(memberSet)),
 		op("grant_set", nil, grantSet),
 		op("grant_list", nil, reading(grantList)),
 		op("limit_set", nil, writing(func(ctx context.Context, tx *sql.Tx, c *access.Caller, in access.LimitSetInput) (access.LimitSetInput, error) {
@@ -331,6 +356,17 @@ type stopped struct {
 func tokenRevoke(ctx context.Context, tx *sql.Tx, c *access.Caller, in access.TokenRevokeInput) (stopped, error) {
 	n, err := access.TokenRevoke(ctx, tx, c, in)
 	return stopped{n}, err
+}
+
+type memberRow struct {
+	Group     string      `json:"group"`
+	Principal string      `json:"principal"`
+	Left      []tokenInfo `json:"left,omitempty"`
+}
+
+func memberSet(ctx context.Context, tx *sql.Tx, c *access.Caller, in access.MemberSetInput) (memberRow, error) {
+	out, err := access.MemberSet(ctx, tx, c, in)
+	return memberRow{out.Group, out.Principal, tokens(out.Left)}, err
 }
 
 type principalSet struct {

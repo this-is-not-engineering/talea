@@ -26,7 +26,7 @@ func (c *Copies) info(ctx context.Context, repo format.RowID) (out *store.Repo, 
 			return err
 		}
 		defer tx.Rollback()
-		out, err = store.FindRepo(ctx, tx, repo.String())
+		out, err = store.FindCopied(ctx, tx, repo)
 		return err
 	})
 	return out, err
@@ -111,16 +111,21 @@ func reached(ctx context.Context, dir string, ids []format.GitID) (out map[forma
 	return out, others, nil
 }
 
-// refValues are the objects that the refs of the copy name.
+// refValues are the objects that the refs of the copy name. A draft under
+// refs/changes is none: a base, which forks share, takes only what is here.
 func refValues(ctx context.Context, dir string) (map[format.GitID]bool, error) {
 	var out bytes.Buffer
-	if err := Run(ctx, Command{GitDir: dir, Args: []string{"for-each-ref", "--format=%(objectname)"}, Stdout: &out}); err != nil {
+	if err := Run(ctx, Command{GitDir: dir, Args: []string{"for-each-ref", "--format=%(objectname) %(refname)"}, Stdout: &out}); err != nil {
 		return nil, err
 	}
 	refs := map[format.GitID]bool{}
 	for line := range strings.Lines(out.String()) {
+		object, name, _ := strings.Cut(line, " ")
+		if strings.HasPrefix(name, "refs/changes/") {
+			continue
+		}
 		var id format.GitID
-		if err := id.UnmarshalText([]byte(strings.TrimSuffix(line, "\n"))); err != nil {
+		if err := id.UnmarshalText([]byte(object)); err != nil {
 			return nil, unavailable(err)
 		}
 		refs[id] = true

@@ -1,0 +1,18 @@
+POST /v1/repo_rename
+{
+  "repo": "ana/old",
+  "to": "ana/new"
+}
+
+200
+Content-Type: application/json
+{
+  "repo_id": "<row1>",
+  "repo": "ana/new",
+  "visibility": "private",
+  "default_branch": "refs/heads/main",
+  "mode": "normal",
+  "created_at": <micros>,
+  "event_no": 2,
+  "renamed_from": "ana/old"
+}

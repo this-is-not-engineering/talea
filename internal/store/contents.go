@@ -14,13 +14,15 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/this-is-not-engineering/talea/internal/access"
 	"github.com/this-is-not-engineering/talea/internal/db"
 	"github.com/this-is-not-engineering/talea/internal/fault"
 	"github.com/this-is-not-engineering/talea/internal/format"
 )
 
 const (
-	// MaxContent is the limit of an upload until step 5 brings LFS objects.
+	// MaxContent is the limit of an ordinary content in a changeset. Above it
+	// only an LFS object may be (MaxObject).
 	MaxContent = 100 << 20
 
 	compressUpTo = 8 << 20
@@ -247,7 +249,7 @@ func removeFiles(paths []string) {
 // Upload keeps size bytes of r for 24 hours, for this repository and this
 // principal only. The caller has checked the right to write.
 func (s *Store) Upload(ctx context.Context, repo, principal format.RowID, r io.Reader, size int64) (*Upload, error) {
-	c, err := s.WriteContent(ctx, repo, r, size, MaxContent)
+	c, err := s.WriteContent(ctx, repo, r, size, MaxObject)
 	if err != nil {
 		return nil, err
 	}
@@ -256,6 +258,9 @@ func (s *Store) Upload(ctx context.Context, repo, principal format.RowID, r io.R
 		out = &Upload{ID: c.ID, Git: c.Git, Size: c.Size, ExpiresAt: now() + uploadLife.Microseconds()}
 		return s.db.Tx(ctx, func(tx *sql.Tx) error {
 			if err := s.db.LockPool(ctx, tx, c.pool); err != nil {
+				return err
+			}
+			if err := keptOut(ctx, tx, c.pool, repo, c.ID); err != nil {
 				return err
 			}
 			used, err := s.insertContent(ctx, tx, c.pool, c)
@@ -272,6 +277,9 @@ func (s *Store) Upload(ctx context.Context, repo, principal format.RowID, r io.R
 		})
 	})
 	if err != nil {
+		if errors.Is(err, access.ErrDenied) {
+			removeFiles([]string{s.contentPath(c)})
+		}
 		return nil, err
 	}
 	return out, nil

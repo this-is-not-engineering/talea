@@ -109,7 +109,7 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger, listening func(net.
 	run, fail := context.WithCancelCause(context.WithoutCancel(ctx))
 	defer fail(nil)
 	copies := gitcopy.New(run, gitcopy.Config{DB: d, Store: st, Limiter: limiter, DataDir: cfg.DataDir, Server: s.id,
-		Lock: lock, Log: log})
+		Lock: lock, Log: log, PublicURL: strings.TrimSuffix(cfg.PublicURL, "/")})
 	defer copies.Close()
 	credentials, err := readKey(cfg.DataDir, credentialKey)
 	if err != nil {
@@ -120,6 +120,7 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger, listening func(net.
 		return err
 	}
 	landing := merge.New(d, st, limiter, key)
+	landing.PublicURL = strings.TrimSuffix(cfg.PublicURL, "/")
 	landing.AtHome(s.id, copies)
 	copies.LandWith(landPushed(landing))
 	if err := copies.Hooks(); err != nil {
@@ -158,7 +159,8 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger, listening func(net.
 	go func() {
 		defer close(jobsDone)
 		defer loseChecks(jobs, st, s.leased, log)()
-		runJobs(jobs, st, imports.Run, copies.Repack, s.leased, log)
+		runJobs(jobs, st, imports.Run, map[string]work{"repack": copies.Repack, "purge_repo": copies.Purge,
+			"base": copies.Base, "git_copy": copies.ForkCopy, "unborrow": copies.Unborrow}, s.leased, log)
 	}()
 	// After the homes are taken: the copies of this server that lack a move.
 	keptDone := make(chan struct{})

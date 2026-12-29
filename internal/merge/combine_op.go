@@ -19,14 +19,15 @@ import (
 
 // Combine is the input of changeset_combine.
 type Combine struct {
-	Repo    string    `json:"repo"`
-	How     string    `json:"how" jsonschema:"rebase"`
-	Source  string    `json:"source"`
-	Since   string    `json:"since,omitempty" jsonschema:"take only what is above this changeset"`
-	Onto    string    `json:"onto" jsonschema:"branch or changeset id"`
-	Message string    `json:"message,omitempty"`
-	Resolve []Resolve `json:"resolve,omitempty" jsonschema:"answers to the conflicts of an earlier call"`
-	Cursor  string    `json:"cursor,omitempty"`
+	Repo       string    `json:"repo"`
+	How        string    `json:"how" jsonschema:"rebase, pick, squash, merge or revert"`
+	Source     string    `json:"source"`
+	SourceRepo string    `json:"source_repo,omitempty"`
+	Since      string    `json:"since,omitempty" jsonschema:"take only what is above this changeset"`
+	Onto       string    `json:"onto" jsonschema:"branch or changeset id"`
+	Message    string    `json:"message,omitempty"`
+	Resolve    []Resolve `json:"resolve,omitempty" jsonschema:"answers to the conflicts of an earlier call"`
+	Cursor     string    `json:"cursor,omitempty"`
 }
 
 // CombineOutput is the answer of changeset_combine.
@@ -34,6 +35,7 @@ type CombineOutput struct {
 	Head        format.ID    `json:"head"`
 	Mapping     []store.Pair `json:"mapping"`
 	MergedFiles []MergedFile `json:"merged_files"`
+	Note        string       `json:"note,omitempty"`
 
 	cleanup func()
 }
@@ -62,6 +64,9 @@ func (o CombineOutput) Text() string {
 			paths = append(paths, string(f.Path))
 		}
 		fmt.Fprintf(&b, "== contents merged by the server: %s\n", shown(paths))
+	}
+	if o.Note != "" {
+		fmt.Fprintf(&b, "== %s\n", o.Note)
 	}
 	b.WriteString("== what is new is stored as drafts; no branch moved\n")
 	return b.String()
@@ -102,24 +107,38 @@ func (m *Merger) Combine(ctx context.Context, c *access.Caller, in Combine) (out
 	}); err != nil {
 		return out, err
 	}
+	how := How(in.How)
 	switch {
-	case How(in.How) != Rebase:
-		return out, badField("how", "how", "how is rebase")
-	case in.Message != "":
-		return out, badField("message", "message", "a rebase keeps the message of each changeset")
+	case how != Rebase && how != Pick && how != Squash && how != Merge && how != Revert:
+		return out, badField("how", "how", "how is rebase, pick, squash, merge or revert")
+	case in.Message != "" && (how == Rebase || how == Pick):
+		return out, badField("message", "message", "rebase and pick keep the message of each changeset")
+	case in.Message == "" && how == Squash:
+		return out, badField("message", "required", "a squash needs a message")
+	case in.Message != "" && format.CheckMessage(in.Message) != nil:
+		return out, badField("message", "message", "a message is at most 64 KiB of UTF-8 without NUL")
+	case in.Since != "" && (how == Squash || how == Merge):
+		return out, badField("since", "since", "squash and merge take all that is above the merge base")
 	case in.Source == "":
 		return out, badField("source", "required", "source is required")
 	case in.Onto == "":
 		return out, badField("onto", "required", "onto is required")
 	}
-	o.Time = clock().Unix()
-	source, err := m.store.ResolveParent(ctx, repo, in.Source)
+	o.Time, o.Message = clock().Unix(), in.Message
+	from := repo
+	if in.SourceRepo != "" {
+		if from, err = m.forkOf(ctx, c, repo, in.SourceRepo); err != nil {
+			return out, err
+		}
+		o.From = from
+	}
+	source, err := m.store.ResolveParent(ctx, from, in.Source)
 	if err != nil {
 		return out, revisionError(err, "source", "")
 	}
 	var since format.ID
 	if in.Since != "" {
-		at, err := m.store.ResolveParent(ctx, repo, in.Since)
+		at, err := m.store.ResolveParent(ctx, from, in.Since)
 		if err != nil {
 			return out, revisionError(err, "since", "")
 		}
@@ -131,7 +150,7 @@ func (m *Merger) Combine(ctx context.Context, c *access.Caller, in Combine) (out
 	}
 	o.Into = into
 
-	plan, conflict, err := combine(ctx, m.store, repo.Access.ID, repo.Pool, Rebase, source.ID(), since, onto, o)
+	plan, conflict, err := m.combine(ctx, repo.Access.ID, repo.Pool, how, source.ID(), since, onto, o)
 	if err != nil {
 		return out, err
 	}
@@ -148,7 +167,18 @@ func (m *Merger) Combine(ctx context.Context, c *access.Caller, in Combine) (out
 	if err := m.spend(ctx, c, plan.charge); err != nil {
 		return out, err
 	}
-	cleanup, err := m.storePlan(ctx, c, repo, Rebase, onto, plan, c.Via, func(tx *sql.Tx) error {
+	if from != repo {
+		if err := m.takenPointers(ctx, repo, from, plan.Head(onto), plan.New); err != nil {
+			return out, err
+		}
+	}
+	if from != repo && len(plan.New) > 0 {
+		// A merge has source as a parent, so source must be of repo too.
+		if err := m.store.BringFork(ctx, c, repo.Pool, repo.Access.ID, from.Access.ID, source.ID(), how == Merge); err != nil {
+			return out, err
+		}
+	}
+	cleanup, err := m.storePlan(ctx, c, repo, how, onto, plan, c.Via, func(tx *sql.Tx) error {
 		_, err := writable(ctx, tx, c, repo.Access.ID.String())
 		return err
 	})
@@ -159,10 +189,29 @@ func (m *Merger) Combine(ctx context.Context, c *access.Caller, in Combine) (out
 		cleanup()
 		return out, conflictError(conflict, plan.Mapping, next, c.Via, skip)
 	}
-	out.Head, out.cleanup = plan.Head(onto), cleanup
+	out.Head, out.cleanup, out.Note = plan.Head(onto), cleanup, plan.Note
 	out.Mapping = append([]store.Pair{}, plan.Mapping...)
 	out.MergedFiles = append([]MergedFile{}, plan.Merged...)
 	return out, nil
+}
+
+// forkOf opens the repository that source_repo names, for reading. It must
+// share the pool of repo: a fork of it, or what it is a fork of.
+func (m *Merger) forkOf(ctx context.Context, c *access.Caller, repo *store.Repo, name string) (*store.Repo, error) {
+	from, err := m.store.OpenRepo(ctx, c, name, "read")
+	if errors.Is(err, access.ErrNotFound) {
+		return nil, refuse(access.ErrNotFound, map[string]any{"field": "source_repo"}, "there is no repository %s", name)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if from.Pool != repo.Pool {
+		return nil, badField("source_repo", "source_repo", "source_repo is a fork of the repository, or its source")
+	}
+	if from.Access.ID == repo.Access.ID {
+		return repo, nil
+	}
+	return from, nil
 }
 
 // nextAfter is the call that starts exactly at the conflict: on the head of what
@@ -225,10 +274,19 @@ func (m *Merger) storePlan(ctx context.Context, c *access.Caller, repo *store.Re
 				contents, written[id] = append(contents, content), true
 			}
 		}
+		var objects []store.Object
+		for _, o := range n.objects {
+			stored, _, err := m.stored(ctx, repo.Access.ID, o)
+			if err != nil {
+				return nil, err
+			}
+			objects = append(objects, stored)
+		}
 		s, err := m.store.StoreChangeset(ctx, store.NewChangeset{
 			Repo: repo.Access.ID, Caller: c, Via: via, Parents: n.Body.Parents, Tail: n.Body.Tail, Changes: n.Body.Changes,
-			Contents: contents, Check: check,
-			Rewrite: &store.Rewrite{From: n.From, How: string(how), Onto: onto, Merged: merged[n.ID], Resolved: n.Resolved},
+			Contents: contents, Objects: objects, Check: check,
+			Rewrite: &store.Rewrite{From: n.From, How: string(how), Onto: onto, Merged: merged[n.ID], Resolved: n.Resolved,
+				Lost: p.Lost},
 		})
 		if err != nil {
 			return nil, storeError(err)

@@ -170,11 +170,23 @@ func (c *Copies) takeObjects(ctx context.Context, run *pushRun, name string, kep
 	if err := c.checkAuthors(ctx, run, stage, brought, fresh); err != nil {
 		return err
 	}
+	if err := c.pushPointers(ctx, repo, stage, fresh); err != nil {
+		var no *Refused
+		if errors.As(err, &no) {
+			// It names paths: the caller must be allowed to see all of them,
+			// with a scope or without.
+			if hidden := c.checkNamed(ctx, run, stage, brought, fresh); hidden != nil {
+				return hidden
+			}
+		}
+		return err
+	}
 	ids, report, err := Convert(ctx, c.Store, repo, stage, sent, tips, ConvertOptions{Workers: 1, Batch: pushBatch})
 	if err != nil {
 		return err
 	}
 	var made, last []format.ID
+	var reviews []store.Review
 	for _, id := range fresh {
 		if n, ok := ids[id]; ok {
 			made = append(made, n)
@@ -192,8 +204,11 @@ func (c *Copies) takeObjects(ctx context.Context, run *pushRun, name string, kep
 		}
 		k.id, k.head = ids[k.new], ids[head]
 		last = append(last, k.head)
+		if branch, ok := strings.CutPrefix(k.Ref, "refs/for/"); ok {
+			reviews = append(reviews, store.Review{Head: k.head, Branch: "refs/heads/" + branch})
+		}
 	}
-	if err := c.Store.Pushed(ctx, repo, run.caller, made, last); err != nil {
+	if err := c.Store.Pushed(ctx, repo, run.caller, made, last, reviews); err != nil {
 		return err
 	}
 

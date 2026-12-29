@@ -144,6 +144,30 @@ func Restamp(tail []byte, committer Ident) ([]byte, error) {
 	return bytes.Join(append(slices.Insert(hs, 1, line), rest), nil), nil
 }
 
+// DropHeader removes the headers of this name.
+func DropHeader(tail []byte, name string) []byte {
+	hs, rest := headers(tail)
+	hs = slices.DeleteFunc(hs, func(h []byte) bool { return bytes.HasPrefix(h, []byte(name+" ")) })
+	return bytes.Join(append(hs, rest), nil)
+}
+
+// SquashTail is the unsigned tail of a squash: the author line of the source and
+// no other header of it.
+func SquashTail(source []byte, committer Ident, message string) ([]byte, error) {
+	line, err := committer.line("committer")
+	if err != nil {
+		return nil, err
+	}
+	if err := CheckMessage(message); err != nil {
+		return nil, err
+	}
+	hs, _ := headers(source)
+	if len(hs) == 0 || !bytes.HasPrefix(hs[0], []byte("author ")) {
+		return nil, invalid("the tail has no author line")
+	}
+	return withMessage(append(slices.Clip(hs[0]), line...), message), nil
+}
+
 // AppendHeader adds a header as the last one. Lines of value after the first
 // become continuation lines, as for gpgsig.
 func AppendHeader(tail []byte, name string, value []byte) []byte {

@@ -19,12 +19,23 @@ import (
 // git shows behind the ref.
 func landPushed(m *merge.Merger) gitcopy.LandFunc {
 	return func(ctx context.Context, c *access.Caller, repo, ref string, source format.ID) (gitcopy.Landed, error) {
-		out, err := m.Land(ctx, c, merge.Land{Repo: repo, Ref: ref, Source: source.String()})
+		in := merge.Land{Repo: repo, Ref: ref, Source: source.String()}
+		out, err := m.Land(ctx, c, in)
+		// What a rebase cannot replay, and cannot leave as it is, is merged
+		// (git-side.md, "refs/for/<branch>").
+		var no *merge.Error
+		if errors.As(err, &no) && no.Details["reason"] == "chain_has_merge" {
+			in.How = string(merge.Merge)
+			out, err = m.Land(ctx, c, in)
+		}
 		if err != nil {
 			return gitcopy.Landed{}, landRefusal(err, strings.TrimPrefix(ref, "refs/heads/"))
 		}
 		out.Cleanup()
-		return gitcopy.Landed{Head: out.NewGitID, CopyBehind: out.CopyBehind}, nil
+		// A push that landed before answers as it did then. If the head is not
+		// the pushed commit but contains it, that was a merge.
+		merged := in.How == string(merge.Merge) || out.Keeps()
+		return gitcopy.Landed{Head: out.NewGitID, Merged: merged, CopyBehind: out.CopyBehind}, nil
 	}
 }
 
@@ -35,8 +46,6 @@ func landRefusal(err error, branch string) error {
 	}
 	line := no.Message
 	switch {
-	case no.Details["reason"] == "chain_has_merge":
-		line = "a merge cannot land here yet; run git pull --rebase"
 	case no.Details["conflicts"] != nil:
 		if list, ok := no.Details["conflicts"].([]merge.PathConflict); ok && len(list) > 0 {
 			line = fmt.Sprintf("conflict: %s changed on %s too; run git pull --rebase", list[0].Path, branch)

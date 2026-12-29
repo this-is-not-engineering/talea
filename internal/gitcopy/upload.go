@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/netip"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -51,6 +52,12 @@ var uploadSettings = []string{
 	"upload-pack",
 }
 
+// uploadArgs is upload-pack with its settings and, after them, those of shown.
+func uploadArgs(shown []string, mode ...string) []string {
+	n := len(uploadSettings) - 1 // the name of the command comes last
+	return slices.Concat(uploadSettings[:n], shown, uploadSettings[n:], mode)
+}
+
 // Register adds the routes of the git protocol to mux. access.Host and
 // access.AnonymousRead are set before the first request, and r.RemoteAddr is
 // the address of the caller.
@@ -58,6 +65,7 @@ func (c *Copies) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /{owner}/{name}/info/refs", measured("git_refs", c.infoRefs))
 	mux.HandleFunc("POST /{owner}/{name}/git-upload-pack", measured("git_upload_pack", c.uploadPack))
 	mux.HandleFunc("POST /{owner}/{name}/git-receive-pack", measured("git_receive_pack", c.receivePack))
+	c.registerLFS(mux)
 }
 
 // measured counts the time and the bytes of one git request; log counts its
@@ -423,7 +431,14 @@ func (c *Copies) uploadPack(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	err = c.serve(w, r, nil, protocol, body, "--stateless-rpc", dir)
+	var shown []string
+	if command == "ls-refs" {
+		if shown, err = c.showChanges(ctx, repo, dir, body); err != nil {
+			refuse(busyRefusal(err))
+			return
+		}
+	}
+	err = c.serve(w, r, nil, protocol, body, "--stateless-rpc", dir, shown...)
 	switch {
 	case errors.Is(err, errAnswered):
 		c.log(ctx, "git_upload_pack", caller, r, &refusal{text: "cut", cause: err})
@@ -635,11 +650,12 @@ func (c *Copies) check(ctx context.Context, caller *access.Caller, r *http.Reque
 var errAnswered = errors.New("git failed within its answer")
 
 // serve runs upload-pack and sends what it writes, after first.
-func (c *Copies) serve(w http.ResponseWriter, r *http.Request, first []byte, protocol string, input []byte, mode, dir string) error {
+func (c *Copies) serve(w http.ResponseWriter, r *http.Request, first []byte, protocol string, input []byte, mode, dir string,
+	shown ...string) error {
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 	out := &reply{w: w, rc: http.NewResponseController(w), first: first, cancel: cancel}
-	command := Command{Args: append(uploadSettings[:len(uploadSettings):len(uploadSettings)], mode, dir),
+	command := Command{Args: uploadArgs(shown, mode, dir),
 		Protocol: protocol, Stdout: out, Timeout: runLimit}
 	if input != nil {
 		command.Stdin = bytes.NewReader(input)

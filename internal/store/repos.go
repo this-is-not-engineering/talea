@@ -108,5 +108,8 @@ func (s *Store) ForkRepo(ctx context.Context, tx *sql.Tx, c *access.Caller, sour
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO reached (repo_id, chain_id, depth) SELECT $1, chain_id, depth FROM reached WHERE repo_id=$2`,
 		fork[:], source[:])
-	return fork, err
+	if err != nil {
+		return fork, err
+	}
+	return fork, forkObjects(ctx, tx, c, fork, source)
 }

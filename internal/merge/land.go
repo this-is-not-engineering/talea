@@ -1,6 +1,7 @@
 package merge
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"database/sql"
@@ -60,7 +61,8 @@ type Land struct {
 	Repo       string `json:"repo"`
 	Ref        string `json:"ref"`
 	Source     string `json:"source" jsonschema:"changeset id"`
-	How        string `json:"how,omitempty" jsonschema:"rebase (default) or exact"`
+	SourceRepo string `json:"source_repo,omitempty" jsonschema:"the fork that holds source"`
+	How        string `json:"how,omitempty" jsonschema:"rebase (default), merge, squash or exact"`
 	Message    string `json:"message,omitempty"`
 	DryRun     bool   `json:"dry_run,omitempty"`
 	RequestKey string `json:"request_key,omitempty"`
@@ -88,8 +90,12 @@ type LandOutput struct {
 	CopyBehind  bool         `json:"copy_behind,omitempty"`
 
 	dryRun   bool
+	keeps    bool // of an already: New contains source, so no id of it changed
 	cleanups []func()
 }
+
+// Keeps tells whether source landed before as it is, or merged.
+func (o LandOutput) Keeps() bool { return o.keeps }
 
 // Cleanup deletes the files that no row needs. Call it after the answer is sent.
 func (o LandOutput) Cleanup() {
@@ -143,6 +149,7 @@ type lander struct {
 	in     Land // Ref is the full name
 	how    How
 	repo   *store.Repo
+	from   *store.Repo // where source is read; repo, unless source_repo names another
 	source *store.Readable
 	o      Options
 	left   time.Duration // of combineTime, for all plans together
@@ -164,14 +171,19 @@ func (m *Merger) Land(ctx context.Context, c *access.Caller, in Land) (out LandO
 		return out, badField("ref", "ref", "ref is the name of a branch")
 	case in.Source == "":
 		return out, badField("source", "required", "source is required")
-	case how != Rebase && how != Exact:
-		return out, badField("how", "how", "how is rebase or exact; for pick and revert, make a draft with changeset_combine")
-	case in.Message != "":
+	case how != Rebase && how != Merge && how != Squash && how != Exact:
+		return out, badField("how", "how", "how is rebase, merge, squash or exact; for pick and revert, make a draft with changeset_combine")
+	case in.Message != "" && (how == Rebase || how == Exact):
 		return out, badField("message", "message", "rebase and exact keep the message of each changeset")
+	case in.Message == "" && how == Squash:
+		return out, badField("message", "required", "a squash needs a message")
+	case in.Message != "" && format.CheckMessage(in.Message) != nil:
+		return out, badField("message", "message", "a message is at most 64 KiB of UTF-8 without NUL")
 	case len(in.RequestKey) > maxKey || !utf8.ValidString(in.RequestKey) || strings.ContainsRune(in.RequestKey, 0):
 		return out, badField("request_key", "request_key", "request_key is at most 255 bytes of text")
 	}
-	l := &lander{m: m, c: c, in: in, how: how, left: combineTime, o: Options{Caller: c, Key: m.key, Into: in.Ref}}
+	l := &lander{m: m, c: c, in: in, how: how, left: combineTime,
+		o: Options{Caller: c, Key: m.key, Into: in.Ref, Message: in.Message}}
 	if err := m.view(ctx, func(tx *sql.Tx) (err error) {
 		if l.repo, err = landable(ctx, tx, c, in.Repo, in.Ref); err != nil {
 			return err
@@ -181,7 +193,13 @@ func (m *Merger) Land(ctx context.Context, c *access.Caller, in Land) (out LandO
 	}); err != nil {
 		return out, err
 	}
-	if l.source, err = m.store.ResolveParent(ctx, l.repo, in.Source); err != nil {
+	l.from = l.repo
+	if in.SourceRepo != "" {
+		if l.from, err = m.forkOf(ctx, c, l.repo, in.SourceRepo); err != nil {
+			return out, err
+		}
+	}
+	if l.source, err = m.store.ResolveParent(ctx, l.from, in.Source); err != nil {
 		return out, revisionError(err, "source", "")
 	}
 	defer func() {
@@ -308,10 +326,23 @@ func (l *lander) attempt(ctx context.Context) error {
 		return err
 	}
 
+	var fork *format.RowID
+	if l.from != repo {
+		l.o.From, fork = l.from, &l.from.Access.ID
+		// The LFS objects go first: every changeset stored or landed below needs them.
+		if !l.in.DryRun {
+			if err := l.m.store.BringFork(ctx, l.c, repo.Pool, repo.Access.ID, *fork, l.source.ID(), false); err != nil {
+				return err
+			}
+		}
+	}
+
 	var onto format.ID // zero: the branch is created
 	var plan *Plan
 	exists := false // the new changesets of the plan are stored already
 	switch {
+	case tip == nil && (l.how == Merge || l.how == Squash):
+		return badField("how", "how", "the first land of a repository is rebase or exact")
 	case tip == nil:
 		if ref != repo.DefaultBranch {
 			return refuse(access.ErrNotFound, map[string]any{"field": "ref"},
@@ -330,10 +361,23 @@ func (l *lander) attempt(ctx context.Context) error {
 	}
 
 	head := plan.Head(onto)
+	if fork != nil {
+		if err := l.m.takenPointers(ctx, repo, l.from, head, plan.New); err != nil {
+			return err
+		}
+		// A merge has source as a parent, so source must be a draft of repo:
+		// only now, or a land from repo itself could take it unchecked.
+		if l.how == Merge && !l.in.DryRun {
+			if err := l.m.store.BringFork(ctx, l.c, repo.Pool, repo.Access.ID, *fork, l.source.ID(), true); err != nil {
+				return err
+			}
+		}
+	}
 	move := store.MoveCall{Repo: repo.Access.ID, Caller: l.c, Epoch: epoch, Via: "land",
 		RequestKey: l.in.RequestKey, Atomic: true,
 		Moves: []store.Move{{Ref: ref, Old: tip, New: &head, Land: &store.Landing{
-			Source: l.source.ID(), How: string(l.how), MergedFiles: len(plan.Merged), Pairs: plan.Mapping}}}}
+			Source: l.source.ID(), SourceRepo: fork, How: string(l.how), MergedFiles: len(plan.Merged), Pairs: plan.Mapping,
+			Lost: plan.Lost}}}}
 	for _, n := range plan.New {
 		move.JustStored = append(move.JustStored, n.ID)
 	}
@@ -368,7 +412,7 @@ func (l *lander) attempt(ctx context.Context) error {
 		}
 	} else {
 		if len(plan.New) > 0 {
-			cleanup, err := l.m.storePlan(ctx, l.c, repo, Rebase, onto, plan, "land", func(tx *sql.Tx) error {
+			cleanup, err := l.m.storePlan(ctx, l.c, repo, l.how, onto, plan, "land", func(tx *sql.Tx) error {
 				_, err := landable(ctx, tx, l.c, repo.Access.ID.String(), ref)
 				return err
 			})
@@ -405,7 +449,7 @@ func (l *lander) attempt(ctx context.Context) error {
 			// A call with the same key may have moved first, on another server.
 			e, err := l.m.store.Requested(ctx, repo.Access.ID, l.c, l.in.RequestKey, ref)
 			if err == nil && e != nil && e.New != nil && *e.New != head {
-				return l.answer(ctx, e.Old, *e.New, e.MoveNo, e.EventNo)
+				return l.keyed(ctx, e)
 			}
 		}
 		if moved[0].MoveNo == 0 { // every change is on the branch already
@@ -442,9 +486,26 @@ func (l *lander) attempt(ctx context.Context) error {
 // time gives the same ids again.
 func (l *lander) plan(ctx context.Context, onto format.ID) (plan *Plan, exists bool, err error) {
 	repo := l.repo
-	candidates, err := l.m.store.LandCandidates(ctx, repo.Access.ID, l.c, l.source.ID(), onto, string(Rebase))
+	candidates, err := l.m.store.LandCandidates(ctx, repo.Access.ID, l.c, l.source.ID(), onto, string(l.how))
 	if err != nil {
 		return nil, false, err
+	}
+	// With a message, only a candidate that has it counts.
+	if l.in.Message != "" {
+		var with []format.ID
+		for _, id := range candidates {
+			h, err := l.header(ctx, id)
+			if errors.Is(err, access.ErrNotFound) {
+				continue
+			}
+			if err != nil {
+				return nil, false, err
+			}
+			if _, text, _ := bytes.Cut(h.Tail, []byte("\n\n")); strings.TrimRight(string(text), "\n") == strings.TrimRight(l.in.Message, "\n") {
+				with = append(with, id)
+			}
+		}
+		candidates = with
 	}
 	o := l.o
 	o.Time = clock().Unix()
@@ -463,7 +524,7 @@ func (l *lander) plan(ctx context.Context, onto format.ID) (plan *Plan, exists b
 	start := time.Now()
 	limited, cancel := context.WithTimeout(ctx, l.left)
 	defer cancel()
-	plan, conflict, err := combine(limited, l.m.store, repo.Access.ID, repo.Pool, Rebase, l.source.ID(), format.ID{}, onto, o)
+	plan, conflict, err := l.m.combine(limited, repo.Access.ID, repo.Pool, l.how, l.source.ID(), format.ID{}, onto, o)
 	l.left -= time.Since(start)
 	if err != nil {
 		if errors.Is(limited.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
@@ -481,10 +542,16 @@ func (l *lander) plan(ctx context.Context, onto format.ID) (plan *Plan, exists b
 // conflict stores what is done below the conflict, unless this is a dry run,
 // and gives the answer with the call that goes on.
 func (l *lander) conflict(ctx context.Context, plan *Plan, conflict *Conflict, onto format.ID) error {
-	next := Combine{Repo: l.in.Repo, How: string(Rebase), Source: l.in.Source, Onto: onto.String()}
+	next := Combine{Repo: l.in.Repo, How: string(l.how), Source: l.in.Source, SourceRepo: l.in.SourceRepo,
+		Onto: onto.String(), Message: l.in.Message}
 	var done []store.Pair
 	if !l.in.DryRun {
-		cleanup, err := l.m.storePlan(ctx, l.c, l.repo, Rebase, onto, plan, "land", func(tx *sql.Tx) error {
+		if l.from != l.repo {
+			if err := l.m.takenPointers(ctx, l.repo, l.from, plan.Head(onto), plan.New); err != nil {
+				return err
+			}
+		}
+		cleanup, err := l.m.storePlan(ctx, l.c, l.repo, l.how, onto, plan, "land", func(tx *sql.Tx) error {
 			_, err := landable(ctx, tx, l.c, l.repo.Access.ID.String(), l.in.Ref)
 			return err
 		})
@@ -562,10 +629,7 @@ func (l *lander) earlier(ctx context.Context, tip *format.ID) (done bool, err er
 			return false, moveRefusal(err, format.ID{})
 		}
 		if e != nil {
-			if e.New == nil { // ref_set deleted the ref with this key
-				return false, badField("request_key", "request_key", "another call used this request_key: send a new one")
-			}
-			return true, l.answer(ctx, e.Old, *e.New, e.MoveNo, e.EventNo)
+			return true, l.keyed(ctx, e)
 		}
 	}
 	if tip == nil {
@@ -602,7 +666,48 @@ func (l *lander) earlier(ctx context.Context, tip *format.ID) (done bool, err er
 	if err != nil || !has {
 		return false, err
 	}
+	// Contained is not landed if a merge brought it in and resolved it.
+	merged, err := l.m.store.ResolvedMerge(ctx, l.repo.Pool, *tip, l.source.ID())
+	if err != nil {
+		return false, err
+	}
+	if merged != (format.ID{}) {
+		return false, refuse(format.ErrInvalid, map[string]any{"reason": "resolved_in_merge", "changeset_id": merged},
+			"a merge with a resolution brought source in, and land cannot restore what it left out: "+
+				"make a draft with changeset_combine, how pick")
+	}
 	return true, l.answer(ctx, nil, l.source.ID(), 0, 0)
+}
+
+// keyed answers with the move that request_key made before, if it was a land of
+// source: a key belongs to one source.
+func (l *lander) keyed(ctx context.Context, e *store.Earlier) error {
+	other := badField("request_key", "request_key", "another call used this request_key: send a new one")
+	if e.New == nil { // ref_set deleted the ref with this key
+		return other
+	}
+	to, moveNo, err := l.landedRow(ctx, l.source.ID())
+	if err != nil {
+		return err
+	}
+	if to == (format.ID{}) || moveNo != e.MoveNo {
+		has, err := l.m.store.Contains(ctx, l.repo.Pool, *e.New, l.source.ID())
+		if err != nil {
+			return err
+		}
+		if !has {
+			return other
+		}
+		// A resolved merge contains source, but its move was not the land of it.
+		merged, err := l.m.store.ResolvedMerge(ctx, l.repo.Pool, *e.New, l.source.ID())
+		if err != nil {
+			return err
+		}
+		if merged != (format.ID{}) {
+			return other
+		}
+	}
+	return l.answer(ctx, e.Old, *e.New, e.MoveNo, e.EventNo)
 }
 
 // answer is the result of a move of the past. Its mapping are the changesets of
@@ -611,6 +716,10 @@ func (l *lander) earlier(ctx context.Context, tip *format.ID) (done bool, err er
 func (l *lander) answer(ctx context.Context, old *format.ID, new format.ID, moveNo, eventNo int64) error {
 	l.out.Old, l.out.MoveNo, l.out.EventNo, l.out.Already = old, moveNo, eventNo, true
 	if err := l.newIs(ctx, new); err != nil {
+		return err
+	}
+	var err error
+	if l.out.keeps, err = l.m.store.Contains(ctx, l.repo.Pool, new, l.source.ID()); err != nil {
 		return err
 	}
 	l.out.Mapping = []LandedPair{}
@@ -655,6 +764,9 @@ func (l *lander) newIs(ctx context.Context, id format.ID) error {
 
 func (l *lander) header(ctx context.Context, id format.ID) (*store.Header, error) {
 	at, err := l.m.store.Resolve(ctx, l.repo, id.String())
+	if errors.Is(err, access.ErrNotFound) && l.from != l.repo {
+		at, err = l.m.store.Resolve(ctx, l.from, id.String())
+	}
 	if err != nil {
 		return nil, err
 	}

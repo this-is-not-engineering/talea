@@ -18,11 +18,12 @@ type RawFile struct {
 	ContentID   format.ID // for the ETag
 	Size        int64
 	Link        bool // the bytes are the target of a symbolic link
+	LFS         bool // the bytes are an LFS object, of up to 5 GiB
 }
 
 // Raw opens a file. path has the bytes of the URL, percent encoding undone. A
 // blocked content gives an error before there is an id to compare an ETag with.
-func (r *Reader) Raw(ctx context.Context, c *access.Caller, repo, rev string, path []byte) (_ *RawFile, err error) {
+func (r *Reader) Raw(ctx context.Context, c *access.Caller, repo, rev string, path []byte, lfs bool) (_ *RawFile, err error) {
 	ctx, done := timed(ctx, &err)
 	defer done()
 	_, at, err := r.open(ctx, c, repo, rev)
@@ -41,11 +42,24 @@ func (r *Reader) Raw(ctx context.Context, c *access.Caller, repo, rev string, pa
 	case e.Mode >= format.ModeDir:
 		return nil, fmt.Errorf("%w: %s is a directory", format.ErrInvalid, PathOut(path))
 	}
-	content, size, err := r.store.OpenContent(ctx, at.Repo(), at.Pool(), e.ID)
+	id, object := e.ID, false
+	if lfs && e.Mode != format.ModeLink {
+		p, err := r.pointer(ctx, at, e)
+		if err != nil {
+			return nil, err
+		}
+		if p != nil {
+			if !p.Available {
+				return nil, fmt.Errorf("%w: %s", access.ErrNotFound, noObject)
+			}
+			id, object = p.OID, true
+		}
+	}
+	content, size, err := r.store.OpenContent(ctx, at.Repo(), at.Pool(), id)
 	if err != nil {
 		return nil, err
 	}
-	return &RawFile{ReadSeekCloser: content, ChangesetID: at.ID(), ContentID: e.ID, Size: size, Link: e.Mode == format.ModeLink}, nil
+	return &RawFile{ReadSeekCloser: content, ChangesetID: at.ID(), ContentID: id, Size: size, Link: e.Mode == format.ModeLink, LFS: object}, nil
 }
 
 // IsText reads the file to tell whether it is text in UTF-8, and goes back to

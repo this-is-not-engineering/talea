@@ -33,6 +33,7 @@ type step struct {
 	result               map[string]*format.Entry // against branch; nil: deleted
 	conflicts            map[string]*conflicted
 	merged               map[string]bool // paths whose content the server merged
+	bad                  map[string]bool // paths, with what is below, without a usable base
 }
 
 // conflicted is a path that both sides changed, and what is known of it.
@@ -61,7 +62,11 @@ func (st *step) set(p string, branch, e *format.Entry) {
 func (x *combiner) merge(ctx context.Context, st *step) error {
 	var texts []*conflicted
 	var paths []string
-	for _, f := range st.files {
+	files, err := x.withBad(ctx, st)
+	if err != nil {
+		return err
+	}
+	for _, f := range files {
 		p := string(f.Path)
 		var base, branch, change *format.Entry
 		var err error
@@ -75,6 +80,14 @@ func (x *combiner) merge(ctx context.Context, st *step) error {
 			return err
 		}
 		k := &conflicted{base: base, branch: branch, change: change}
+		// Without a base only two equal sides are clean.
+		if under(st.bad, p) {
+			if !same(branch, change) {
+				k.base, k.kind = nil, "bases"
+				st.conflicts[p] = k
+			}
+			continue
+		}
 		switch {
 		case same(branch, base):
 			st.set(p, branch, change)
@@ -529,10 +542,7 @@ func (x *combiner) movedTo(ctx context.Context, base, side *format.Node, prefix 
 func (x *combiner) conflict(ctx context.Context, st *step, l link, onto format.ID) (*Conflict, error) {
 	_, message, _ := bytes.Cut(l.h.Tail, []byte("\n\n"))
 	subject, _, _ := strings.Cut(strings.ToValidUTF8(string(message), "\uFFFD"), "\n")
-	c := &Conflict{How: Rebase, At: l.at.ID(), AtSubject: clip(subject, 200), Onto: onto}
-	if len(l.h.Parents) > 0 {
-		c.since = l.h.Parents[0].ID
-	}
+	c := &Conflict{How: x.how, At: l.at.ID(), AtSubject: clip(subject, 200), Onto: onto}
 	for _, p := range slices.Sorted(maps.Keys(st.conflicts)) {
 		k := st.conflicts[p]
 		out := PathConflict{Path: read.PathOut([]byte(p)), Kind: k.kind, DeletedOn: k.deletedOn, OtherPath: k.other, Lossy: k.lossy}

@@ -2,6 +2,7 @@ package access
 
 import (
 	"database/sql"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -257,5 +258,61 @@ func TestInitAgain(t *testing.T) {
 		e.refused("a dotted name", format.ErrInvalid, func(tx *sql.Tx) error { _, err := Init(ctx, tx, "a.b", ""); return err })
 		e.account("group", "acme")
 		e.refused("a group", format.ErrInvalid, func(tx *sql.Tx) error { _, err := Init(ctx, tx, "acme", ""); return err })
+	})
+}
+
+func TestMembers(t *testing.T) {
+	eachDB(t, func(e *env) {
+		w := newWorld(e)
+		set := func(c *Caller, group, name string, remove bool) (MemberSetOutput, error) {
+			var out MemberSetOutput
+			err := e.do(func(tx *sql.Tx) (err error) {
+				out, err = MemberSet(ctx, tx, c, MemberSetInput{group, name, remove})
+				return err
+			})
+			return out, err
+		}
+		refused := func(what string, kind error, c *Caller, group, name string, remove bool) {
+			e.t.Helper()
+			if _, err := set(c, group, name, remove); !errors.Is(err, kind) {
+				e.t.Errorf("%s: got %v, want %v", what, err, kind)
+			}
+		}
+		e.account("person", "zed")
+		e.account("group", "acme.core")
+		refused("by a stranger", ErrDenied, w.bob, "acme.core", "zed", false)
+		refused("a group as member", format.ErrInvalid, e.root, "acme.core", "acme", false)
+		refused("a person as group", format.ErrInvalid, e.root, "zed", "bob", false)
+		refused("an unknown account", ErrNotFound, e.root, "acme.core", "nobody", false)
+		refused("not a member", ErrNotFound, e.root, "acme.core", "zed", true)
+		for range 2 { // twice is once
+			if _, err := set(e.root, "acme.core", "zed", false); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// What zed made for a service of acme goes on without zed.
+		e.account("service", "acme.ci")
+		e.account("service", "beta")
+		e.grant("zed", "acme/*", "repo_admin", "")
+		e.grant("zed", "*", "server_admin", "")
+		zed := e.caller(e.login("zed"))
+		for _, name := range []string{"acme.ci", "beta"} {
+			e.create(zed, TokenCreateInput{For: name, Scope: []ScopeItem{{In: []string{"*"}, Rights: []string{"read"}}}})
+		}
+		out, err := set(e.root, "acme.core", "zed", true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(out.Left) != 1 || out.Left[0].Account != "acme.ci" {
+			t.Errorf("left: %+v", out.Left)
+		}
+		e.account("person", "pat")
+		e.grant("pat", "*", "principal_admin", "")
+		pat := e.caller(e.login("pat"))
+		if _, err := set(pat, "acme.core", "zed", false); err != nil {
+			t.Fatal(err)
+		}
+		e.grant("acme", "*", "principal_admin", "")
+		refused("a group with a grant on the server", ErrDenied, pat, "acme", "zed", false)
 	})
 }

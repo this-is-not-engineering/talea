@@ -239,6 +239,12 @@ type expiredRow struct {
 	principal  []byte // set for an upload
 }
 
+// A repository whose pool is being split is left alone (storage.md).
+// The deletes ask again: the job can appear between the list and the delete.
+func notSplit(table string) string {
+	return ` AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.kind='split_pool' AND j.repo_id=` + table + `.repo_id)`
+}
+
 // Expire deletes the drafts and uploads that have ended, at most 100 of each,
 // and what only they named. It also deletes old tokens and keys. full tells that
 // more may wait.
@@ -257,7 +263,7 @@ func (s *Store) Expire(ctx context.Context) (full bool, err error) {
 			rows = append(rows, expiredRow{repo: format.RowID(repo), pool: format.RowID(pool), id: format.ID(id)})
 		}
 		return err
-	}, `SELECT repo_id, changeset_id, pool_id FROM drafts WHERE expires_at<=$1 ORDER BY expires_at LIMIT $2`, t, expireBatch)
+	}, `SELECT repo_id, changeset_id, pool_id FROM drafts d WHERE expires_at<=$1`+notSplit("d")+` ORDER BY expires_at LIMIT $2`, t, expireBatch)
 	if err != nil {
 		return false, err
 	}
@@ -269,7 +275,7 @@ func (s *Store) Expire(ctx context.Context) (full bool, err error) {
 			rows = append(rows, expiredRow{repo: format.RowID(repo), pool: format.RowID(pool), id: format.ID(id), principal: principal})
 		}
 		return err
-	}, `SELECT repo_id, content_id, principal_id, pool_id FROM uploads WHERE expires_at<=$1 ORDER BY expires_at LIMIT $2`, t, expireBatch)
+	}, `SELECT repo_id, content_id, principal_id, pool_id FROM uploads d WHERE expires_at<=$1`+notSplit("d")+` ORDER BY expires_at LIMIT $2`, t, expireBatch)
 	if err != nil {
 		return false, err
 	}
@@ -296,7 +302,7 @@ func (s *Store) Expire(ctx context.Context) (full bool, err error) {
 		_, err := tx.ExecContext(ctx, `DELETE FROM ssh_keys WHERE expires_at<$1`, old)
 		return err
 	}))
-	failed = append(failed, s.emptyOutput(ctx))
+	failed = append(failed, s.emptyOutput(ctx), s.expireObjects(ctx, t))
 	return drafts == expireBatch || uploads == expireBatch, errors.Join(failed...)
 }
 
@@ -307,14 +313,16 @@ func (s *Store) expireRow(ctx context.Context, tx *sql.Tx, row expiredRow, t int
 		return err
 	}
 	if row.principal != nil {
-		n, err := affected(ctx, tx, `DELETE FROM uploads WHERE repo_id=$1 AND content_id=$2 AND principal_id=$3 AND expires_at<=$4`,
-			row.repo[:], row.id[:], row.principal, t)
+		// With the pool: after a split the row is in another one, and waits for the next run.
+		n, err := affected(ctx, tx, `DELETE FROM uploads WHERE repo_id=$1 AND content_id=$2 AND principal_id=$3 AND expires_at<=$4 AND pool_id=$5`+notSplit("uploads"),
+			row.repo[:], row.id[:], row.principal, t, row.pool[:])
 		if err != nil || n == 0 {
 			return err
 		}
 		return s.collect(ctx, tx, row.pool, nil, []format.ID{row.id})
 	}
-	n, err := affected(ctx, tx, `DELETE FROM drafts WHERE repo_id=$1 AND changeset_id=$2 AND expires_at<=$3`, row.repo[:], row.id[:], t)
+	n, err := affected(ctx, tx, `DELETE FROM drafts WHERE repo_id=$1 AND changeset_id=$2 AND expires_at<=$3 AND pool_id=$4`+notSplit("drafts"),
+		row.repo[:], row.id[:], t, row.pool[:])
 	if err != nil || n == 0 {
 		return err
 	}
