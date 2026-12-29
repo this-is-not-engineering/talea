@@ -19,7 +19,7 @@ import (
 
 // asking is what a refused move asks for, in a transaction of its own.
 type asking struct {
-	ref             string
+	ref, via        string
 	head, source    format.ID     // the new value, and the source of a land
 	from            *format.RowID // the fork that the source of a land is in
 	names, onSource []string
@@ -151,7 +151,7 @@ func (x *mover) gate(mv *Move, head format.ID) error {
 	if err != nil {
 		return err
 	}
-	a := &asking{ref: mv.Ref, head: head, onSource: []string{}}
+	a := &asking{ref: mv.Ref, via: x.m.Via, head: head, onSource: []string{}}
 	var onSource map[string]bool
 	same := false
 	if mv.Land != nil {
@@ -313,6 +313,18 @@ func (s *Store) askMissing(ctx context.Context, m *MoveCall, refused *MoveError)
 		s.Wake(m.Repo)
 	}
 	return nil
+}
+
+// NextStep is what the caller of land or ref_set does after checks_missing.
+// "": another refusal.
+func (e *MoveError) NextStep() string {
+	switch {
+	case e.ask == nil:
+		return ""
+	case e.ask.via == "land":
+		return "wait for them with check_list, then call land again with the same source"
+	}
+	return "wait for them with check_list, then call " + e.ask.via + " again"
 }
 
 // logLines is how many lines of a failed log a push shows.
