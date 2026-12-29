@@ -122,6 +122,24 @@ func (im *Importer) Bundle(ctx context.Context, c *access.Caller, name string, r
 	return out, err
 }
 
+// isBundle says whether a file begins as a bundle does. git takes other files
+// for other things: one with "gitdir:" names a repository on this disk, and a
+// fetch from it would read what the caller may not.
+func isBundle(path string) (bool, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	var head [len("# v2 git bundle\n")]byte
+	n, err := io.ReadFull(f, head[:])
+	if err == io.EOF || err == io.ErrUnexpectedEOF {
+		err = nil
+	}
+	s := string(head[:n])
+	return s == "# v2 git bundle\n" || s == "# v3 git bundle\n", err
+}
+
 // problem is why a run failed, as the report says it.
 type problem struct {
 	Reason string `json:"reason"`
@@ -229,6 +247,7 @@ type importRun struct {
 	bundle  bool
 	cred    *store.ImportCredential
 	budgets []access.Budget
+	listed  []sourceRef // of the source before the fetch, without those skipped by name
 	report  importReport
 }
 
@@ -257,6 +276,14 @@ func (im *Importer) Run(ctx context.Context, j *store.Job) (time.Duration, error
 	case ctx.Err() != nil: // the server stops, or the job has another worker
 		return 0, ctx.Err()
 	case errors.Is(err, store.ErrImportStopped):
+		// A lost job gives this too: then the files belong to who has it now.
+		now, rerr := im.Store.ImportRun(ctx, j.Repo)
+		if rerr != nil {
+			return 0, rerr
+		}
+		if now != nil && now.StartedAt == row.StartedAt && (now.State == "waiting" || now.State == "running") {
+			return 0, err
+		}
 		im.cleanup(ctx, j.Repo, row)
 		return store.Once, nil
 	case errors.Is(err, store.ErrImportMode) && !strings.HasSuffix(err.Error(), ": removing"):
@@ -431,6 +458,12 @@ func (x *importRun) run(ctx context.Context) (err error) {
 			return unavailable(err)
 		}
 		x.report.Source.Bytes = info.Size()
+		// Before git sees the file.
+		if ok, err := isBundle(x.url); err != nil {
+			return unavailable(err)
+		} else if !ok {
+			return failure("not_git", "the uploaded file is no git bundle")
+		}
 	} else if x.cred, err = x.row.Credential(x.key); err != nil {
 		return failure("credential", "the credential cannot be opened: start the import again")
 	}
@@ -447,6 +480,7 @@ func (x *importRun) run(ctx context.Context) (err error) {
 			listed = append(listed, r)
 		}
 	}
+	x.listed = listed
 	found, err := x.reached(ctx, repo, listed)
 	if err != nil {
 		return err
@@ -543,7 +577,12 @@ func (x *importRun) list(ctx context.Context) ([]sourceRef, error) {
 			refs = append(refs, sourceRef{name, id})
 		default:
 			parts := strings.SplitN(name, "/", 3)
-			x.report.OtherRefs[strings.Join(parts[:min(2, len(parts))], "/")]++
+			kind := strings.Join(parts[:min(2, len(parts))], "/")
+			// The source chooses the names: the report stays bounded.
+			if _, ok := x.report.OtherRefs[kind]; !ok && (len(x.report.OtherRefs) >= maxListed || len(kind) > 250) {
+				kind = "other"
+			}
+			x.report.OtherRefs[kind]++
 		}
 	}
 	if len(refs) == 0 {
@@ -766,22 +805,26 @@ func (x *importRun) fetch(ctx context.Context) ([]stagedRef, error) {
 	if err != nil {
 		return nil, err
 	}
-	// git can end with 0 and bring nothing: a shallow source does that.
-	missing := func() (bool, error) {
-		listed, err := x.list(ctx)
-		if err != nil {
-			return false, err
-		}
-		have := map[string]bool{}
-		for _, r := range refs {
-			have[r.name] = true
-		}
-		return slices.ContainsFunc(listed, func(r sourceRef) bool { return format.CheckRefName(r.name) == nil && !have[r.name] }), nil
+	// git can end with 0 and bring nothing: a shallow source does that. A ref
+	// that the source got or lost meanwhile is no sign of it.
+	have := map[string]bool{}
+	for _, r := range refs {
+		have[r.name] = true
 	}
-	if gone, err := missing(); err != nil {
-		return nil, err
-	} else if gone {
-		return nil, failure("shallow", "the source sends no history for some of its refs, as a shallow repository does")
+	gone := map[string]bool{}
+	for _, r := range x.listed {
+		if !have[r.name] {
+			gone[r.name] = true
+		}
+	}
+	if len(gone) > 0 {
+		again, err := x.list(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if slices.ContainsFunc(again, func(r sourceRef) bool { return gone[r.name] }) {
+			return nil, failure("shallow", "the source sends no history for some of its refs, as a shallow repository does")
+		}
 	}
 	// git does not load an object that it can borrow. What is borrowed and not
 	// readable here has to come from the source, so that the origin rule can see it.
@@ -808,7 +851,28 @@ func (x *importRun) fetch(ctx context.Context) ([]stagedRef, error) {
 	return x.staged(ctx)
 }
 
-var packHeader = regexp.MustCompile(`--pack_header=\d+,(\d+)`)
+var packHeader = regexp.MustCompile(`^--pack_header=\d+,(\d+)$`)
+
+// sentCount reads from the trace of git fetch how many objects the sender put
+// into the pack: an argument of its index-pack. The trace holds the address and
+// text of the source too, so nothing else counts. nil: there is none.
+func sentCount(trace []byte) []byte {
+	for line := range bytes.Lines(trace) {
+		var e struct {
+			Event string
+			Argv  []string
+		}
+		if json.Unmarshal(line, &e) != nil || e.Event != "child_start" || !slices.Contains(e.Argv, "index-pack") {
+			continue
+		}
+		for _, arg := range e.Argv {
+			if m := packHeader.FindStringSubmatch(arg); m != nil {
+				return []byte(m[1])
+			}
+		}
+	}
+	return nil
+}
 
 // transfer is one git fetch into staging. Beside each new pack it keeps the
 // number of objects that the sender put into it.
@@ -845,9 +909,7 @@ func (x *importRun) transfer(ctx context.Context, more ...string) error {
 			} else {
 				var b []byte
 				b, err = os.ReadFile(trace)
-				if m := packHeader.FindSubmatch(b); m != nil {
-					sent = m[1]
-				}
+				sent = sentCount(b)
 			}
 			if err != nil || sent == nil {
 				return failure("not_git", "the source did not say how many objects it sends")
