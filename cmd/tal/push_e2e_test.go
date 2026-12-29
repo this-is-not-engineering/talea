@@ -401,6 +401,12 @@ func TestPushForBranchEndToEnd(t *testing.T) {
 				t.Errorf("%v lists a draft:\n%s", ask, out)
 			}
 		}
+		// A mirror of the clone asks to delete nothing.
+		mirror := filepath.Join(t.TempDir(), "mirror.git")
+		taltest.Git(t, t.TempDir(), "clone", "--quiet", "--bare", f.url(f.admin, "ana/shop"), mirror)
+		if out := f.push(mirror, "--mirror"); !strings.Contains(out, "Everything up-to-date") {
+			t.Errorf("push --mirror:\n%s", out)
+		}
 		verify(t, f.in.config)
 	})
 }

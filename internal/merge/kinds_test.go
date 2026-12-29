@@ -1,7 +1,9 @@
 package merge
 
 import (
+	"database/sql"
 	"errors"
+	"fmt"
 	"maps"
 	"math/rand/v2"
 	"os"
@@ -11,6 +13,7 @@ import (
 
 	"github.com/this-is-not-engineering/talea/internal/access"
 	"github.com/this-is-not-engineering/talea/internal/format"
+	"github.com/this-is-not-engineering/talea/internal/store"
 )
 
 func (e *env) how(how How, source, onto format.ID, message string) (CombineOutput, error) {
@@ -297,4 +300,102 @@ func (g *gitDir) merged(args ...string) (tree string, clean bool) {
 		return "", false
 	}
 	return tree, err == nil
+}
+
+// access.md, "The attack, tried on real git merges": a merge is judged by what
+// it changes on the branch, not by what its parents hold.
+func TestLandMergePathRules(t *testing.T) {
+	each(t, func(t *testing.T, e *env) {
+		e.copies()
+		base := e.put(root, files{"docs/a": "1\n", "src/x": "old\n"})
+		e.land(landIn(base))
+		// src was changed on main after the branches began.
+		e.land(landIn(e.put(base, files{"docs/a": "1\n", "src/x": "new\n"})))
+
+		bob := e.account("person", "bob", nil)
+		e.grant("bob", "write")
+		e.tx(func(tx *sql.Tx) error {
+			if _, err := access.GrantSet(ctx, e.d, tx, e.ana, access.GrantSetInput{Principal: "bob", In: "ana/shop", Right: "land", Pattern: "refs/heads/*"}); err != nil {
+				return err
+			}
+			_, err := tx.ExecContext(ctx, `INSERT INTO path_rules (repo_id, pattern, path, principal_id, created_by, created_at)
+				SELECT repo_id, 'refs/heads/*', $1, $2, $2, 0 FROM repos`, []byte("src"), e.ana.Principal[:])
+			return err
+		})
+		merge := func(source format.ID, code error) {
+			t.Helper()
+			call := landIn(source)
+			call.How = "merge"
+			if code != nil {
+				e.notLanded(bob, call, code) // the merge is stored as a draft
+				return
+			}
+			_, err := e.tryLand(bob, call)
+			e.must(err)
+		}
+
+		// The branch never touched src, so the old src/x in it changes nothing.
+		merge(e.put(base, files{"docs/a": "1\n", "docs/b": "b\n", "src/x": "old\n"}), nil)
+		// A branch that brings a change in src is refused.
+		merge(e.put(base, files{"docs/a": "1\n", "docs/c": "c\n", "src/x": "old\n", "src/y": "y\n"}), access.ErrDenied)
+	})
+}
+
+// merging.md, "A merge queue, as a product", and test 14: 16 requests stack
+// up, the bad one is skipped, one exact land brings the other 15, and each of
+// them answers. A branch forced back takes the same land again.
+func TestQueueAndLandAgain(t *testing.T) {
+	each(t, func(t *testing.T, e *env) {
+		e.copies()
+		base := e.put(root, files{"f": "1\n"})
+		e.land(landIn(base))
+		var requests []format.ID
+		for i := range 16 {
+			name := fmt.Sprintf("r%d", i)
+			if i == 7 {
+				name = "r3" // the same file as request 3, with other content
+			}
+			requests = append(requests, e.put(base, files{"f": "1\n", name: fmt.Sprintf("%d\n", i)}))
+		}
+		pile, bad := base, 0
+		for _, request := range requests {
+			out, err := e.how(Rebase, request, pile, "")
+			var no *Error
+			switch {
+			case errors.As(err, &no) && no.Code == access.ErrConflict:
+				bad++
+			case err != nil:
+				t.Fatal(err)
+			default:
+				pile = out.Head
+			}
+		}
+		exact := landIn(pile)
+		exact.How = "exact"
+		if out := e.land(exact); bad != 1 || out.New != pile {
+			t.Fatalf("%d bad, %+v", bad, out)
+		}
+		for i, request := range requests {
+			if i == 7 {
+				continue
+			}
+			if out := e.land(landIn(request)); !out.Already {
+				t.Errorf("request %d: %+v", i, out)
+			}
+		}
+
+		old, to := pile.String(), base.String()
+		_, err := e.s.RuleSet(ctx, e.ana, store.RuleSetInput{Repo: "ana/shop", Remove: true,
+			BranchRule: store.BranchRule{Ref: "refs/heads/main", Protect: true}})
+		e.must(err)
+		_, err = e.m.SetRef(ctx, e.ana, RefSet{Repo: "ana/shop", Ref: "main", Expect: &old, To: &to, Force: true})
+		e.must(err)
+		again := e.land(landIn(requests[0]))
+		if again.Already || e.tip("main") != again.New {
+			t.Fatalf("after a force: %+v", again)
+		}
+		if third := e.land(landIn(requests[0])); !third.Already || third.New != again.New {
+			t.Errorf("third: %+v", third)
+		}
+	})
 }
