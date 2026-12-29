@@ -1,0 +1,3 @@
+go test fuzz v1
+[]byte("git~1/x")
+byte('\x01')

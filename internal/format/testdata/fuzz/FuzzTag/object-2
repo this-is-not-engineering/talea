@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("object e76604f9e8f1450bb3fae5cee195e5ece1f90c48\ntype commit\ntag v0\n\nold\n")

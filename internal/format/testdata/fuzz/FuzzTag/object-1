@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("object 3f491f93ba38dbc716fe609ab350a50078218f3e\ntype tag\ntag v1s\ntagger T <t@example.com> 1700000000 +0000\n\nsigned\n-----BEGIN PGP SIGNATURE-----\n\niQEz\n=abcd\n-----END PGP SIGNATURE-----\n")

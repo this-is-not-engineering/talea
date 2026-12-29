@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("tree 17aec209a1e3a7a4c9f0b5c4f97fbf1b39a72765\nparent 47f294ade1b22e327f453c23d5b00a3aac481025\nauthor A U Thor <author@example.com> 1700000000 +0100\ncommitter C O Mitter <committer@example.com> 1700000000 +0100\n\nold modes\n")
