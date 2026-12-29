@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/this-is-not-engineering/talea/internal/access"
 	"github.com/this-is-not-engineering/talea/internal/format"
 	"github.com/this-is-not-engineering/talea/internal/taltest"
 )
@@ -88,6 +89,13 @@ func TestTwoForksWhoCanReadWhat(t *testing.T) {
 		noFaults(t, s)
 
 		nobody := format.RowID{9}
+		err := s.inTx(func(tx *sql.Tx) error {
+			_, err := s.ForkRepo(ctx, tx, ana, nobody, RepoRow{Owner: "ana", Name: "x"})
+			return err
+		})
+		if !errors.Is(err, access.ErrNotFound) {
+			t.Errorf("fork of no repository: %v", err)
+		}
 		canRead(t, s, nobody, []bool{false}, c[0])
 		canRead(t, s, source, []bool{false}, format.ID{9})
 	})

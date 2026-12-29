@@ -69,19 +69,21 @@ func one[T any](t testing.TB, s *Store, stmt string, args ...any) (v T) {
 func newRepo(t testing.TB, s *Store, name string) (repo, pool format.RowID) {
 	t.Helper()
 	must(t, s.inTx(func(tx *sql.Tx) (err error) {
-		if pool, err = insertPool(ctx, tx); err != nil {
+		if pool, err = InsertPool(ctx, tx); err != nil {
 			return err
 		}
-		repo, err = insertRepo(ctx, tx, repoRow{pool: pool, owner: "ana", name: name, visibility: "private", defaultBranch: "refs/heads/main"})
+		repo, err = InsertRepo(ctx, tx, RepoRow{Pool: pool, Owner: "ana", Name: name, Visibility: "private", DefaultBranch: "refs/heads/main"})
 		return err
 	}))
 	return repo, pool
 }
 
-func forkOf(t testing.TB, s *Store, source format.RowID, name string) format.RowID {
+func forkOf(t testing.TB, s *Store, source format.RowID, name string) (fork format.RowID) {
 	t.Helper()
-	fork, err := s.forkRepo(ctx, ana, source, "ana", name, format.RowID{})
-	must(t, err)
+	must(t, s.inTx(func(tx *sql.Tx) (err error) {
+		fork, err = s.ForkRepo(ctx, tx, ana, source, RepoRow{Owner: "ana", Name: name})
+		return err
+	}))
 	return fork
 }
 
