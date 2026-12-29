@@ -1,0 +1,16 @@
+POST /v1/repo_restore
+{
+  "repo": "ana/new"
+}
+
+200
+Content-Type: application/json
+{
+  "repo_id": "<row1>",
+  "repo": "ana/new",
+  "visibility": "private",
+  "default_branch": "refs/heads/trunk",
+  "mode": "archived",
+  "created_at": <micros>,
+  "event_no": 6
+}

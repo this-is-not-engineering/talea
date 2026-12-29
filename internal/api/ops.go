@@ -187,6 +187,22 @@ func operations() []*operation {
 			func(ctx context.Context, a *api, c *access.Caller, in store.RepoGetInput) (store.Repository, error) {
 				return a.Store.RepoGet(ctx, c, in)
 			}).read(),
+		op("repo_rename", func(in store.RepoRenameInput) (string, []string) { return in.Repo, nil },
+			func(ctx context.Context, a *api, c *access.Caller, in store.RepoRenameInput) (store.Repository, error) {
+				return a.Store.RepoRename(ctx, c, in)
+			}),
+		op("repo_set", func(in store.RepoSetInput) (string, []string) { return in.Repo, nil },
+			func(ctx context.Context, a *api, c *access.Caller, in store.RepoSetInput) (store.Repository, error) {
+				return a.Store.RepoSet(ctx, c, in)
+			}),
+		op("repo_delete", func(in store.RepoGetInput) (string, []string) { return in.Repo, nil },
+			func(ctx context.Context, a *api, c *access.Caller, in store.RepoGetInput) (store.RepoDeleteOutput, error) {
+				return a.Store.RepoDelete(ctx, c, in)
+			}),
+		op("repo_restore", func(in store.RepoGetInput) (string, []string) { return in.Repo, nil },
+			func(ctx context.Context, a *api, c *access.Caller, in store.RepoGetInput) (store.Repository, error) {
+				return a.Store.RepoRestore(ctx, c, in)
+			}),
 
 		op("whoami", func(in access.WhoamiInput) (string, []string) { return in.Repo, nil }, reading(whoami)),
 		op("token_create", nil, writing(tokenCreate)),

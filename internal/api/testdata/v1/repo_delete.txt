@@ -1,0 +1,10 @@
+POST /v1/repo_delete
+{
+  "repo": "ana/new"
+}
+
+200
+Content-Type: application/json
+{
+  "purge_at": <micros>
+}
