@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"errors"
 	"slices"
@@ -243,6 +244,199 @@ func TestSplitRemovalAndWriters(t *testing.T) {
 		must(t, err)
 		if len(faults) > 0 {
 			t.Error(faults)
+		}
+	})
+}
+
+// began splits ana/app of newForks up to the point after its batches.
+func began(t *testing.T, s *Store, f forks) *splitter {
+	t.Helper()
+	_, err := visibility(t, s, "ana/app", "private", f.copy.String())
+	must(t, err)
+	p := &splitter{s: s, j: take(t, s, "split_pool"), repo: f.app}
+	must(t, p.unpack())
+	_, _, err = p.begin(ctx)
+	must(t, err)
+	must(t, p.tx(ctx, func(tx *sql.Tx) error {
+		_, err := p.copy(ctx, tx, 500)
+		return err
+	}))
+	return p
+}
+
+// switched ends the split of began and runs its jobs.
+func switched(t *testing.T, s *Store, p *splitter) {
+	t.Helper()
+	removal, err := p.end(ctx)
+	must(t, err)
+	if removal || poolID(t, s, p.repo) != p.to {
+		t.Fatal("no switch", removal)
+	}
+	exec(t, s, `DELETE FROM jobs WHERE kind='split_pool'`)
+	runJobs(t, s, "collect")
+	unlinkAll(t, s)
+	soundButTags(t, s)
+	faults, err := s.CheckRows(ctx)
+	must(t, err)
+	if len(faults) > 0 {
+		t.Error(faults)
+	}
+}
+
+func inPool(t *testing.T, s *Store, table, column string, pool format.RowID, id []byte) int {
+	t.Helper()
+	return one[int](t, s, `SELECT count(*) FROM `+table+` WHERE pool_id=$1 AND `+column+`=$2`, pool[:], id)
+}
+
+func TestSplitTagDuringSplit(t *testing.T) {
+	eachStore(t, func(t *testing.T, s *Store) {
+		f := newForks(t, s)
+		p := began(t, s, f)
+		tag, forks := format.ID{8}, format.ID{7}
+		for _, id := range []format.ID{tag, forks} {
+			exec(t, s, `INSERT INTO tags (pool_id, tag_id, git_id, changeset_id, tail, created_at) VALUES ($1,$2,$3,$4,$5,0)`,
+				p.from[:], id[:], id[:20], f.tagged[:], []byte("tag v2\n"))
+		}
+		for repo, id := range map[format.RowID]format.ID{f.app: tag, f.copy: forks} {
+			call := callOf(repo, to("refs/tags/v2", format.ID{}, id))
+			call.JustStored = []format.ID{id}
+			moveAll(t, s, call)
+		}
+		switched(t, s, p)
+		if inPool(t, s, "tags", "tag_id", p.to, tag[:]) != 1 {
+			t.Error("the tag stayed behind")
+		}
+		// On a shared changeset, but only the fork names it.
+		if inPool(t, s, "tags", "tag_id", p.to, forks[:]) != 0 {
+			t.Error("a tag of the fork went along")
+		}
+	})
+}
+
+func TestSplitGitTrees(t *testing.T) {
+	eachStore(t, func(t *testing.T, s *Store) {
+		f := newForks(t, s)
+		old := poolID(t, s, f.app)
+		kept := func(git format.GitID, data []byte) {
+			exec(t, s, `INSERT INTO git_trees (pool_id, git_id, data) VALUES ($1,$2,$3)`, old[:], git[:], data)
+		}
+		received, hollow, other := format.GitID{1}, format.GitID{2}, format.GitID{3}
+		// The root of the first changeset as if it had been received, with a
+		// directory that no entry of the node names.
+		exec(t, s, `UPDATE trees SET git_id=$2 WHERE tree_id=(SELECT tree_id FROM changesets WHERE changeset_id=$1)`,
+			f.first[:], received[:])
+		clear(s.trees)
+		kept(received, append([]byte("40000 hollow\x00"), hollow[:]...))
+		kept(hollow, []byte{})
+		kept(other, []byte("of the fork"))
+
+		p := began(t, s, f)
+		removal, err := p.end(ctx)
+		must(t, err)
+		if removal {
+			t.Fatal("no switch")
+		}
+		for git, want := range map[format.GitID]int{received: 1, hollow: 1, other: 0} {
+			if n := inPool(t, s, "git_trees", "git_id", p.to, git[:]); n != want {
+				t.Errorf("%x in the new pool: %d, want %d", git[0], n, want)
+			}
+		}
+	})
+}
+
+// A draft and an LFS object that end during a split: expire leaves them alone,
+// and what went anyway does not stay in the new pool.
+func TestSplitExpiry(t *testing.T) {
+	eachStore(t, func(t *testing.T, s *Store) {
+		f := newForks(t, s)
+		const data = "a large file"
+		oid := format.ID(sha256.Sum256([]byte(data)))
+		_, err := s.PutObject(ctx, f.app, ana.Principal, oid, strings.NewReader(data), int64(len(data)))
+		must(t, err)
+		exec(t, s, `UPDATE lfs_objects SET created_at=1`)
+		p := began(t, s, f)
+		exec(t, s, `UPDATE drafts SET expires_at=1 WHERE changeset_id=$1`, f.draft[:])
+		row := expiredRow{repo: f.app, pool: p.from, id: f.draft}
+		// As if the list was read before the job appeared.
+		must(t, s.update(ctx, func(tx *sql.Tx) error { return s.expireRow(ctx, tx, row, now()) }))
+		s.objectsSwept.Store(0)
+		must(t, s.expireObjects(ctx, now()))
+		if one[int](t, s, `SELECT (SELECT count(*) FROM drafts WHERE changeset_id=$1) + (SELECT count(*) FROM lfs_objects)`, f.draft[:]) != 2 {
+			t.Fatal("expire took a row of a repository that is being split")
+		}
+		// They go all the same, as when the job appears during the delete.
+		must(t, s.update(ctx, func(tx *sql.Tx) error {
+			for _, stmt := range []string{`DELETE FROM drafts WHERE changeset_id=$1`, `DELETE FROM lfs_objects WHERE oid<>$1`} {
+				if _, err := tx.ExecContext(ctx, stmt, f.draft[:]); err != nil {
+					return err
+				}
+			}
+			return s.collect(ctx, tx, p.from, []format.ID{f.draft}, []format.ID{oid})
+		}))
+		switched(t, s, p)
+		if inPool(t, s, "changesets", "changeset_id", p.to, f.draft[:]) != 0 || inPool(t, s, "contents", "content_id", p.to, oid[:]) != 0 {
+			t.Error("the new pool keeps what expired")
+		}
+	})
+}
+
+// A delete that waited for the switch does not take a draft of the new pool.
+func TestSplitExpiryAfterSwitch(t *testing.T) {
+	eachStore(t, func(t *testing.T, s *Store) {
+		f := newForks(t, s)
+		p := began(t, s, f)
+		exec(t, s, `UPDATE drafts SET expires_at=1 WHERE changeset_id=$1`, f.draft[:])
+		_, err := p.end(ctx)
+		must(t, err)
+		exec(t, s, `DELETE FROM jobs WHERE kind='split_pool'`)
+		row := expiredRow{repo: f.app, pool: p.from, id: f.draft}
+		must(t, s.update(ctx, func(tx *sql.Tx) error { return s.expireRow(ctx, tx, row, now()) }))
+		if one[int](t, s, `SELECT count(*) FROM drafts WHERE changeset_id=$1`, f.draft[:]) != 1 {
+			t.Error("the draft went, and its changeset stays in the new pool")
+		}
+	})
+}
+
+// The first try of begin loses a race. Only PostgreSQL can be made to: the
+// count of the tries must not go back with the transaction.
+func TestSplitBeginAgain(t *testing.T) {
+	eachStore(t, func(t *testing.T, s *Store) {
+		if !s.db.Postgres() {
+			return
+		}
+		f := newForks(t, s)
+		_, err := visibility(t, s, "ana/app", "private", f.copy.String())
+		must(t, err)
+		exec(t, s, `CREATE SEQUENCE tries`)
+		exec(t, s, `CREATE FUNCTION race() RETURNS trigger AS $$ BEGIN
+			IF nextval('tries') = 1 THEN RAISE SQLSTATE '40001'; END IF; RETURN NEW; END $$ LANGUAGE plpgsql`)
+		exec(t, s, `CREATE TRIGGER race BEFORE UPDATE OF payload ON jobs FOR EACH ROW EXECUTE FUNCTION race()`)
+		p := &splitter{s: s, j: take(t, s, "split_pool"), repo: f.app}
+		must(t, p.unpack())
+		_, _, err = p.begin(ctx)
+		must(t, err)
+		if one[int](t, s, `SELECT count(*) FROM pools WHERE pool_id=$1`, p.to[:]) != 1 {
+			t.Fatal("no new pool after the second try")
+		}
+	})
+}
+
+func TestSplitFork(t *testing.T) {
+	eachStore(t, func(t *testing.T, s *Store) {
+		f := newForks(t, s)
+		_, err := visibility(t, s, "ana/app", "private", f.copy.String())
+		must(t, err)
+		fork := func() error {
+			_, err := s.RepoFork(ctx, ana, format.RowID{}, RepoForkInput{Repo: "ana/app", To: "ana/late"})
+			return err
+		}
+		if err := fork(); !errors.Is(err, db.ErrUnavailable) {
+			t.Fatal("a fork while the pool is split:", err)
+		}
+		runJobs(t, s, "split_pool")
+		must(t, fork())
+		if late := format.RowID(one[[]byte](t, s, `SELECT repo_id FROM repos WHERE name='late'`)); poolID(t, s, late) != poolID(t, s, f.app) {
+			t.Error("the fork is in another pool than its source")
 		}
 	})
 }
