@@ -1,9 +1,11 @@
 package store
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/this-is-not-engineering/talea/internal/access"
@@ -238,4 +240,24 @@ func TestRemovalHold(t *testing.T) {
 			}
 		}
 	})
+}
+
+// A mask and what stands beside it do not make the text again, and masking a
+// JSON text touches its strings only.
+func TestMasking(t *testing.T) {
+	ns := needles{{lit: []byte("secret")}}
+	if got := string(ns.replace([]byte("a secsecretret b"))); got != "a  b" {
+		t.Errorf("an empty mask: %q", got)
+	}
+	grows := needles{{lit: []byte("zz***R"), mask: []byte("***REMOVED***")}}
+	if got := grows.replace([]byte(strings.Repeat("zz", 40) + "zz***R")); grows.in(got) {
+		t.Errorf("a mask that begins the text: %q", got)
+	}
+	m := &Mask{text: needles{{lit: []byte("123456"), mask: []byte("*")}, {lit: []byte("a<b \"c\""), mask: []byte("*")}}}
+	quoted, err := json.Marshal(map[string]any{"at": 1234567, "s": "x123456y", "q": `a<b "c"`, "123456": `\`})
+	must(t, err)
+	want := `{"*":"\\","at":1234567,"q":"*","s":"x*y"}`
+	if got := string(m.JSON(quoted)); got != want {
+		t.Errorf("%s, want %s", got, want)
+	}
 }

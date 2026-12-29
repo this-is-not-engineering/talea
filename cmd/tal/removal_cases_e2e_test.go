@@ -97,7 +97,7 @@ func TestRemovalBlocksEndToEnd(t *testing.T) {
 		f.startRemoval(whole.ID)
 		f.removal(whole.ID, "done", "")
 		// The second block holds the repository still.
-		if status, answer := f.operate(f.admin, "file_read", `{"repo":"ana/shop","files":[{"path":"two.env"}]}`); !strings.Contains(answer, `"blocked"`) {
+		if status, answer := f.operate(f.admin, "file_read", `{"repo":"ana/shop","files":[{"path":"two.env"}]}`); status != 200 || !strings.Contains(answer, `"omitted":"blocked"`) {
 			t.Errorf("the second block after the first removal: %d %s", status, answer)
 		}
 		var other struct {
@@ -146,6 +146,58 @@ func TestRemovalBlocksEndToEnd(t *testing.T) {
 		if status, answer := f.operate(bob, "git_id_lookup", lookup); status != 429 {
 			t.Errorf("git_id_lookup over the limit: %d %s", status, answer)
 		}
+		f.stopped()
+	})
+}
+
+// A removed text in a path stands in no error and no archive.
+func TestRemovalPathsEndToEnd(t *testing.T) {
+	databases(t, func(t *testing.T, f *forge) {
+		secret := secretText()
+		name := "keys/" + secret + ".txt"
+		f.commit(f.work, "one", name, "1\n", "stays.txt", "stays\n")
+		f.push(f.work, "origin", "HEAD:main")
+		var tip struct {
+			ID string `json:"changeset_id"`
+		}
+		must200(t, f.p.url, f.admin, "changeset_get", `{"repo":"ana/shop","rev":"main"}`, &tip)
+		draft := func(text string) string {
+			var made struct {
+				ID string `json:"changeset_id"`
+			}
+			must200(t, f.p.url, f.admin, "changeset_create", fmt.Sprintf(
+				`{"repo":"ana/shop","parent_id":%q,"message":"m","changes":[{"path":%q,"text":%q}]}`, tip.ID, name+".new", text), &made)
+			return made.ID
+		}
+		one, other := draft("2\n"), draft("3\n")
+		must200(t, f.p.url, f.admin, "land", fmt.Sprintf(`{"repo":"ana/shop","ref":"main","source":%q}`, one), nil)
+		archive := func() (int, []byte) {
+			req, err := http.NewRequest("GET", f.p.url+"/v1/repos/ana/shop/archive/main.tar", nil)
+			must(t, err)
+			req.Header.Set("Authorization", "Bearer "+f.admin)
+			res, err := http.DefaultClient.Do(req)
+			must(t, err)
+			defer res.Body.Close()
+			body, err := io.ReadAll(res.Body)
+			must(t, err)
+			return res.StatusCode, body
+		}
+		id := f.block(secret)
+		conflict := fmt.Sprintf(`{"repo":"ana/shop","ref":"main","source":%q}`, other)
+		for _, when := range []string{"at once", "after the scan"} {
+			if status, body := archive(); status != 503 || bytes.Contains(body, []byte(secret)) {
+				t.Errorf("an archive %s: %d, %d bytes", when, status, len(body))
+			}
+			if status, answer := f.operate(f.admin, "land", conflict); status == 200 || strings.Contains(answer, secret) {
+				t.Errorf("land %s: %d %s", when, status, answer)
+			}
+			f.removal(id, "blocked", "ready")
+		}
+		// A removal of a path name hides the whole repository until the switch.
+		if status, answer := f.operate(f.admin, "file_read", `{"repo":"ana/shop","files":[{"path":"stays.txt"}]}`); status != 503 {
+			t.Errorf("file_read of another file: %d %s", status, answer)
+		}
+		must200(t, f.p.url, f.admin, "removal_cancel", fmt.Sprintf(`{"removal_id":%q}`, id), nil)
 		f.stopped()
 	})
 }

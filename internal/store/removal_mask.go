@@ -13,7 +13,7 @@ import (
 
 // Mask is what the open removals of a repository change in an answer about it.
 type Mask struct {
-	text, encoded needles
+	text needles
 	// Hidden is set when a removal hides the whole repository from its readers.
 	Hidden error
 }
@@ -21,8 +21,37 @@ type Mask struct {
 // Text masks a text as it is.
 func (m *Mask) Text(b []byte) []byte { return m.text.replace(b) }
 
-// JSON masks a JSON text: the literals are looked for as it writes them.
-func (m *Mask) JSON(b []byte) []byte { return m.encoded.replace(b) }
+// JSON masks the strings of a JSON text, as they read when decoded. Numbers and
+// the form of the text stay.
+func (m *Mask) JSON(b []byte) []byte {
+	var out []byte
+	done := 0
+	for i := 0; i < len(b); i++ {
+		if b[i] != '"' {
+			continue
+		}
+		end := i + 1
+		for ; end < len(b) && b[end] != '"'; end++ {
+			if b[end] == '\\' {
+				end++
+			}
+		}
+		if end >= len(b) {
+			break
+		}
+		var s string
+		if json.Unmarshal(b[i:end+1], &s) == nil && m.text.in([]byte(s)) {
+			masked, _ := json.Marshal(string(m.text.replace([]byte(s))))
+			out = append(append(out, b[done:i]...), masked...)
+			done = end + 1
+		}
+		i = end
+	}
+	if done == 0 {
+		return b
+	}
+	return append(out, b[done:]...)
+}
 
 // MaskOf gives nil when no removal is open for the repository, or the caller
 // cannot see it.
@@ -47,21 +76,14 @@ func (s *Store) MaskOf(ctx context.Context, c *access.Caller, repo string) (*Mas
 	if err != nil {
 		return nil, err
 	}
-	escaped := func(b []byte) []byte {
-		out, _ := json.Marshal(string(b))
-		return out[1 : len(out)-1]
-	}
 	for _, n := range ns {
-		if n.lit == nil {
-			continue
+		if n.lit != nil {
+			m.text = append(m.text, n)
 		}
-		m.text = append(m.text, n)
-		m.encoded = append(m.encoded, needle{lit: escaped(n.lit), mask: escaped(n.mask)})
 	}
 	if len(m.text) == 0 && m.Hidden == nil {
 		return nil, nil
 	}
 	m.text.sort()
-	m.encoded.sort()
 	return m, nil
 }

@@ -165,7 +165,25 @@ func apply(b []byte, edits []edit) []byte {
 	return append(out, b[at:]...)
 }
 
-func (ns needles) replace(b []byte) []byte { return apply(b, ns.edits(b)) }
+// replace gives b without any of the needles. A mask and what stands beside it
+// can make one again, so it goes on until none is there; after some passes the
+// places are cut out, which always ends.
+func (ns needles) replace(b []byte) []byte {
+	for pass := 0; ; pass++ {
+		edits := ns.edits(b)
+		if len(edits) == 0 {
+			return b
+		}
+		if pass >= maskPasses {
+			for i := range edits {
+				edits[i].New = nil
+			}
+		}
+		b = apply(b, edits)
+	}
+}
+
+const maskPasses = 8
 
 // searchChunk is how much of a long content is in memory at a time.
 const searchChunk = 1 << 20

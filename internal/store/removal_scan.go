@@ -252,6 +252,17 @@ func (s *Store) search(ctx context.Context, j *job, since int64) error {
 			return err
 		}
 	}
+	// Names stand in too many answers to hide one of them (removal.md, "Step 3:
+	// the block").
+	if len(names) > 0 && !j.whole {
+		if err := s.update(ctx, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, `UPDATE removals SET whole_repo=1 WHERE removal_id=$1`, j.id[:])
+			return err
+		}); err != nil {
+			return err
+		}
+		j.whole = true
+	}
 	for _, id := range whole {
 		if err := add("content", id); err != nil {
 			return err

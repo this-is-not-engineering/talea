@@ -80,6 +80,21 @@ func (s *Store) Retired(ctx context.Context, pool format.RowID, git format.GitID
 	return retired(ctx, s.db.Read, pool, git)
 }
 
+// RemovedNames refuses a tree that has a text of an open removal in a path: what
+// sends the whole tree would send the name, also before the scan has seen it.
+func (s *Store) RemovedNames(ctx context.Context, r *Readable) error {
+	ns, _, err := s.openNeedles(ctx, r.Repo(), r.Pool())
+	if err != nil || len(ns) == 0 {
+		return err
+	}
+	return s.Walk(ctx, r, nil, nil, func([]byte) bool { return true }, func(path []byte, _ format.Entry) error {
+		if ns.in(path) {
+			return ErrBlocked
+		}
+		return nil
+	})
+}
+
 // HasOpenRemoval says whether a removal blocks something in the repository.
 func (s *Store) HasOpenRemoval(ctx context.Context, repo, pool format.RowID) (bool, error) {
 	var n int

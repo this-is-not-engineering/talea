@@ -504,6 +504,7 @@ func (a *api) invoke(ctx context.Context, st *request, o *operation, input func(
 		}
 		st.log(l)
 	}()
+	var mask *store.Mask
 	err := func() error {
 		release, err := a.begin(ctx, st, true)
 		if err != nil {
@@ -526,7 +527,6 @@ func (a *api) invoke(ctx context.Context, st *request, o *operation, input func(
 			}
 		}
 		// A removal hides or masks what an operation reads of the repository.
-		var mask *store.Mask
 		if repo != "" && !unmasked(o.name) {
 			if mask, err = a.Store.MaskOf(ctx, st.caller, repo); err != nil {
 				return err
@@ -548,7 +548,11 @@ func (a *api) invoke(ctx context.Context, st *request, o *operation, input func(
 		return err
 	}()
 	if err != nil {
-		return nil, a.toError(st, err)
+		failure := a.toError(st, err)
+		if mask != nil {
+			failure = maskedError(failure, mask)
+		}
+		return nil, failure
 	}
 	if c, ok := out.(interface{ Cleanup() }); ok {
 		st.later(c.Cleanup)

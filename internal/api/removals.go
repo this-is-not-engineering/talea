@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"net/http"
 
 	"github.com/this-is-not-engineering/talea/internal/access"
@@ -34,6 +35,23 @@ func (m masked) MarshalJSON() ([]byte, error) {
 
 func (m masked) Text() string {
 	return string(m.mask.Text([]byte(m.out.(interface{ Text() string }).Text())))
+}
+
+// maskedError is e with the texts of open removals masked: a conflict names
+// paths. A repository that is hidden as a whole names none.
+func maskedError(e *apiError, mask *store.Mask) *apiError {
+	out := *e
+	out.Message, out.Details = string(mask.Text([]byte(e.Message))), nil
+	details := e.Details
+	if mask.Hidden != nil {
+		details = maps.Clone(details)
+		delete(details, "conflicts")
+		delete(details, "paths")
+	}
+	if b, err := json.Marshal(details); err == nil {
+		json.Unmarshal(mask.JSON(b), &out.Details)
+	}
+	return &out
 }
 
 func removalCalls() []*operation {

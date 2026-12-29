@@ -239,15 +239,20 @@ func TestRemovalEndToEnd(t *testing.T) {
 		}
 
 		id := f.block(secret)
-		// Git is closed, and the tools show a gap.
+		// Git is closed, and the tools show nothing of it.
 		if out, err := f.git(t.TempDir(), "clone", f.url(f.admin, "ana/shop"), "x"); err == nil {
 			t.Errorf("a clone while blocked:\n%s", out)
 		}
 		var read any
 		status, answer, err := post(f.p.url, f.admin, "file_read", `{"repo":"ana/shop","rev":"v1","files":[{"path":"config.env"},{"path":"a.txt"}]}`, &read)
 		must(t, err)
-		if strings.Contains(answer, secret) || !strings.Contains(answer, `"omitted":"blocked"`) {
+		// A gap, or, once the scan has found the text in a path, no answer.
+		if strings.Contains(answer, secret) || status == 200 && !strings.Contains(answer, `"omitted":"blocked"`) {
 			t.Errorf("file_read while blocked: %d %s", status, answer)
+		}
+		f.removal(id, "blocked", "ready")
+		if status, answer, err = post(f.p.url, f.admin, "file_read", `{"repo":"ana/shop","rev":"v1","files":[{"path":"a.txt"}]}`, &read); err != nil || status != 503 {
+			t.Errorf("file_read after the scan found a name: %d %s %v", status, answer, err)
 		}
 		for _, op := range []string{"history", "changeset_get"} {
 			status, answer, err := post(f.p.url, f.admin, op, `{"repo":"ana/shop","rev":"v1"}`, &read)
