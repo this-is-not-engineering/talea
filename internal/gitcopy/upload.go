@@ -438,7 +438,12 @@ func (c *Copies) uploadPack(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	err = c.serve(w, r, nil, protocol, body, "--stateless-rpc", dir, shown...)
+	// A removal that begins now ends the answer.
+	serving, done := c.Store.Serving(r.Context(), repo.Access.ID)
+	defer done()
+	out, stop := store.Cuttable(serving, w)
+	defer stop()
+	err = c.serve(out, r.WithContext(serving), nil, protocol, body, "--stateless-rpc", dir, shown...)
 	switch {
 	case errors.Is(err, errAnswered):
 		c.log(ctx, "git_upload_pack", caller, r, &refusal{text: "cut", cause: err})

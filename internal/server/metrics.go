@@ -94,6 +94,16 @@ func (s *instance) measure(ctx context.Context) error {
 	db.EventHeldRepos.Set(float64(held))
 	db.EventOldestHeld.Set(age)
 
+	if err := s.db.Read.QueryRowContext(ctx, `SELECT min(created_at) FROM removals WHERE state IN ('blocked','running')`).
+		Scan(&oldest); err != nil {
+		return err
+	}
+	age = 0
+	if oldest.Valid {
+		age = now.Sub(time.UnixMicro(oldest.Int64)).Seconds()
+	}
+	db.RemovalOldest.Set(age)
+
 	rows, err := s.db.Read.QueryContext(ctx,
 		`SELECT kind, min(run_after) FROM jobs WHERE run_after < $1 AND lease_until < $1 GROUP BY kind`, now.UnixMicro())
 	if err != nil {

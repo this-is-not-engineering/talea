@@ -6,8 +6,10 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"log/slog"
 	"maps"
+	"net/http"
 	"slices"
 	"strconv"
 	"strings"
@@ -77,6 +79,37 @@ func (s *Store) StopRemoving(ctx context.Context) error {
 	}
 	return err
 }
+
+// Blocked says whether a removal ended what ctx of Serving was sending.
+func Blocked(ctx context.Context) bool { return errors.Is(context.Cause(ctx), ErrBlocked) }
+
+// Cuttable is w, which takes no more once a removal blocks the repository of
+// ctx: also not from a client that reads slowly. stop is called before the
+// handler returns.
+func Cuttable(ctx context.Context, w http.ResponseWriter) (out http.ResponseWriter, stop func()) {
+	rc := http.NewResponseController(w)
+	unset := context.AfterFunc(ctx, func() {
+		if Blocked(ctx) {
+			rc.SetWriteDeadline(time.Now())
+		}
+	})
+	return &cuttable{w, ctx}, func() { unset() }
+}
+
+type cuttable struct {
+	http.ResponseWriter
+	ctx context.Context
+}
+
+func (c *cuttable) Write(p []byte) (int, error) {
+	if Blocked(c.ctx) {
+		return 0, ErrBlocked
+	}
+	return c.ResponseWriter.Write(p)
+}
+
+// Unwrap is for http.ResponseController.
+func (c *cuttable) Unwrap() http.ResponseWriter { return c.ResponseWriter }
 
 // WatchRemovals runs StopRemoving until ctx ends.
 func (s *Store) WatchRemovals(ctx context.Context) {

@@ -242,7 +242,7 @@ func (s *lfsSource) download(ctx context.Context, o store.MissingObject, link lf
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	// Before the body, which is counted: a follow asks again every minute.
-	if removed, err := x.Store.ObjectRemoved(ctx, x.j.Repo, s.pool, o.OID); err != nil || removed {
+	if _, removed, err := x.Store.ObjectRemoved(ctx, x.j.Repo, s.pool, o.OID); err != nil || removed {
 		return false, err
 	}
 	// A repeated import tries all of them; a follow waits after a bad body.

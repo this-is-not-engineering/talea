@@ -58,6 +58,7 @@ var (
 	MoveSeconds       = histogram("tal_move_seconds", "phase")
 	Changesets        = counter("tal_changesets_total", "event")
 	EventOldestHeld   = gauge("tal_event_oldest_held_seconds")
+	RemovalOldest     = gauge("tal_removal_oldest_seconds")
 	EventHeldRepos    = gauge("tal_event_held_repos")
 	WaitingCalls      = gauge("tal_waiting_calls", "op")
 	GitProcesses      = gauge("tal_git_processes", "service")

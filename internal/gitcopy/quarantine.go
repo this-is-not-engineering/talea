@@ -163,6 +163,9 @@ func (c *Copies) takeObjects(ctx context.Context, run *pushRun, name string, kep
 	if err != nil {
 		return err
 	}
+	if err := c.oldHistory(ctx, stage, run.repo.Pool, kept, heads); err != nil {
+		return err
+	}
 	fresh, err := c.newCommits(ctx, stage, repo, heads)
 	if err != nil {
 		return err
@@ -627,4 +630,53 @@ func (c *Copies) checkPaths(ctx context.Context, run *pushRun, stage string, id 
 	}
 	slices.Sort(dirs)
 	return refused("Your token may not change %s. It allows: %s.", denied, strings.Join(slices.Compact(dirs), ", "))
+}
+
+// oldHistory refuses a push of commits from before a removal, and says how to
+// keep the own work (removal.md, "What clients see"). It names the newest old
+// commit: with the oldest one, the advice would replay all the old history.
+func (c *Copies) oldHistory(ctx context.Context, stage string, pool format.RowID, kept []pushedKept,
+	heads map[format.GitID]format.GitID) error {
+	if had, err := c.Store.HasRetired(ctx, pool); err != nil || !had {
+		return err
+	}
+	for _, k := range kept {
+		tip, ok := heads[k.new]
+		if !ok || k.fault != "" {
+			continue
+		}
+		var out bytes.Buffer
+		if err := Run(ctx, Command{GitDir: stage, Args: []string{"rev-list", "--topo-order", "--ignore-missing", tip.String(), "--not", "--all"},
+			Env: []string{"GIT_NO_REPLACE_OBJECTS=1"}, Stdout: &out}); err != nil {
+			return err
+		}
+		for line := range strings.Lines(out.String()) {
+			var id format.GitID
+			if err := id.UnmarshalText([]byte(strings.TrimSuffix(line, "\n"))); err != nil {
+				return unavailable(err)
+			}
+			var old *store.RemovedError
+			err := c.Store.Retired(ctx, pool, id)
+			if !errors.As(err, &old) {
+				if err != nil {
+					return err
+				}
+				continue
+			}
+			no := refused("Commit %s was replaced when data was removed from this repository.", id.String()[:12])
+			end := "Do not merge the old history. Removal " + old.Removal.String()
+			switch {
+			case old.New == (format.GitID{}):
+				no.More = []string{end}
+			case id == tip:
+				no.More = []string{"Its new id is " + old.New.String()[:12] + ". Take the new history:", "  git fetch origin",
+					clean("  git reset --hard origin/" + strings.TrimPrefix(k.Ref, "refs/heads/")), end}
+			default:
+				no.More = []string{"Its new id is " + old.New.String()[:12] + ". Keep your own work like this:", "  git fetch origin",
+					"  git rebase --onto " + old.New.String() + " " + id.String() + " <your branch>", end}
+			}
+			return no
+		}
+	}
+	return nil
 }

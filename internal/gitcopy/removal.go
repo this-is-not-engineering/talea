@@ -195,7 +195,7 @@ func (c *Copies) removalNewBase(ctx context.Context, id, pool format.RowID) (*st
 		to, ok := view.Map(tip)
 		changes = changes || to != tip || !ok
 		if ok {
-			refs["refs/heads/tip"+strconv.Itoa(i)] = to
+			refs["refs/tags/tip"+strconv.Itoa(i)] = to // a tip may be an annotated tag
 		}
 	}
 	oldDir := filepath.Join(c.baseDir(old.ID), "r.git")
@@ -456,6 +456,42 @@ func (c *Copies) checkCopy(ctx context.Context, id format.RowID, view *store.Rem
 		}
 	}
 	return nil
+}
+
+// NoRetired is the rule no_retired of tal verify: no copy or base of a pool on
+// this disk has an id that a removal replaced.
+func NoRetired(ctx context.Context, s *store.Store, dataDir string, report func(store.Fault)) (faults int, err error) {
+	pools, err := s.RetiredPools(ctx)
+	if err != nil {
+		return 0, err
+	}
+	for _, p := range pools {
+		var dirs []string
+		for _, repo := range p.Repos {
+			found, err := filepath.Glob(filepath.Join(dataDir, "git", repo.String(), "*", "r.git"))
+			if err != nil {
+				return faults, err
+			}
+			dirs = append(dirs, found...)
+		}
+		if p.Base != nil {
+			dir := filepath.Join(dataDir, "git", "base", p.Base.String(), "r.git")
+			if _, err := os.Stat(dir); err == nil {
+				dirs = append(dirs, dir)
+			}
+		}
+		for _, dir := range dirs {
+			have, err := present(ctx, dir, p.IDs)
+			if err != nil {
+				return faults, err
+			}
+			for git := range have {
+				faults++
+				report(store.Fault{Rule: "no_retired", Object: [2]string{p.Pool.String(), git.String()}})
+			}
+		}
+	}
+	return faults, nil
 }
 
 // removalOpen puts each new copy in the place of the old one.

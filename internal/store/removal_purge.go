@@ -36,7 +36,7 @@ const (
 	ofRepos = `repo_id IN (SELECT repo_id FROM removal_repos WHERE removal_id=$1)`
 	orNone  = `(repo_id IS NULL OR ` + ofRepos + `)`
 	ofPool  = `pool_id=(SELECT pool_id FROM removals WHERE removal_id=$1)`
-	ofAll   = `$1=$1` // the columns of accounts, which have no repository
+	ofAll   = `EXISTS (SELECT 1 FROM removals WHERE removal_id=$1)` // accounts have no repository
 )
 
 // The two tables of removal.md, "Text columns". A test reads the schema and
