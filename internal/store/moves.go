@@ -49,6 +49,7 @@ type Landing struct {
 	How         string
 	MergedFiles int
 	Pairs       []Pair
+	Lost        []format.ID // sources in Pairs whose work did not land
 	// Planned is, for a dry run, what the changesets change that are not stored.
 	Planned map[format.ID][]format.Change
 }
@@ -786,21 +787,12 @@ func (x *mover) apply(mv *Move, cur, next *refTarget, out *Moved) error {
 	}
 
 	// Step 8. What is on a branch now is no draft; what left one is, for 14 days.
-	for _, r := range raised {
-		// A change whose version a land has put on a branch is closed, also one
-		// of the chain under a merge.
-		if mv.Land != nil {
-			if _, err := tx.ExecContext(ctx, `UPDATE changes SET landed_id=(SELECT v.changeset_id FROM change_versions v
-				JOIN changesets s ON s.pool_id=v.pool_id AND s.changeset_id=v.changeset_id
-				WHERE v.repo_id=changes.repo_id AND v.change_id=changes.change_id AND s.chain_id=$3 AND s.depth>$4 AND s.depth<=$5
-				ORDER BY v.version DESC LIMIT 1)
-				WHERE repo_id=$1 AND landed_id IS NULL AND change_id IN (SELECT v.change_id FROM changesets s
-				JOIN change_versions v ON v.pool_id=s.pool_id AND v.changeset_id=s.changeset_id AND v.repo_id=$1
-				WHERE s.pool_id=$2 AND s.chain_id=$3 AND s.depth>$4 AND s.depth<=$5)`,
-				repo, x.pool[:], r.chain, r.low, r.high); err != nil {
-				return err
-			}
+	if next != nil && strings.HasPrefix(mv.Ref, "refs/heads/") {
+		if err := x.closeGained(mv.Ref, cur, next, raised); err != nil {
+			return err
 		}
+	}
+	for _, r := range raised {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM drafts WHERE repo_id=$1 AND changeset_id IN
 			(SELECT changeset_id FROM changesets WHERE pool_id=$2 AND chain_id=$3 AND depth>$4 AND depth<=$5)`,
 			repo, x.pool[:], r.chain, r.low, r.high); err != nil {
@@ -876,6 +868,9 @@ func (x *mover) landed(mv *Move, tip format.ID, moveNo int64) error {
 		other = *mv.Land.SourceRepo
 	}
 	for _, pair := range mv.Land.Pairs {
+		if slices.Contains(mv.Land.Lost, pair.From) {
+			continue
+		}
 		seen := map[format.ID]bool{pair.From: true}
 		for todo := []format.ID{pair.From}; len(todo) > 0; {
 			source := todo[len(todo)-1]
@@ -900,7 +895,7 @@ func (x *mover) landed(mv *Move, tip format.ID, moveNo int64) error {
 				}
 			}
 			// An earlier version that was squashed away is not on the branch.
-			if err := closeChange(ctx, tx, repo, x.pool, source, pair.To); err != nil {
+			if err := x.closeChange(mv.Ref, source, pair.To); err != nil {
 				return err
 			}
 			if err := each(ctx, tx, func(rows *sql.Rows) error {

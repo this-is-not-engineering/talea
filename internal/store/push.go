@@ -70,12 +70,12 @@ func (s *Store) Pushed(ctx context.Context, repo format.RowID, c *access.Caller,
 				if err := s.db.LockPool(ctx, tx, pool); err != nil {
 					return err
 				}
-				fresh, taken := map[format.ID]bool{}, map[[16]byte]bool{}
-				for _, id := range added {
-					fresh[id] = true
+				if err := s.fixJoins(ctx, tx); err != nil {
+					return err
 				}
+				taken := map[[16]byte]bool{}
 				for _, r := range reviews {
-					if err := nameReview(ctx, tx, repo, pool, r, fresh, taken); err != nil {
+					if err := nameReview(ctx, tx, repo, pool, r, taken); err != nil {
 						return err
 					}
 				}

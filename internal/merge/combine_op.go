@@ -280,7 +280,8 @@ func (m *Merger) storePlan(ctx context.Context, c *access.Caller, repo *store.Re
 		s, err := m.store.StoreChangeset(ctx, store.NewChangeset{
 			Repo: repo.Access.ID, Caller: c, Via: via, Parents: n.Body.Parents, Tail: n.Body.Tail, Changes: n.Body.Changes,
 			Contents: contents, Objects: objects, Check: check,
-			Rewrite: &store.Rewrite{From: n.From, How: string(how), Onto: onto, Merged: merged[n.ID], Resolved: n.Resolved},
+			Rewrite: &store.Rewrite{From: n.From, How: string(how), Onto: onto, Merged: merged[n.ID], Resolved: n.Resolved,
+				Lost: p.Lost},
 		})
 		if err != nil {
 			return nil, storeError(err)

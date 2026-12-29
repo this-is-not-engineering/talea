@@ -347,6 +347,11 @@ func TestPushForBranchEndToEnd(t *testing.T) {
 		if !strings.Contains(out, ", merged.") || strings.Contains(out, "error:") {
 			t.Errorf("a merged land:\n%s", out)
 		}
+		// The same push once more: nothing lands, and the ids did not change.
+		out = f.push(merger, "origin", "HEAD:refs/for/main")
+		if !strings.Contains(out, ", merged.") || strings.Contains(out, "rebased") {
+			t.Errorf("a merged land, again:\n%s", out)
+		}
 		taltest.Git(t, merger, "fetch", "--quiet")
 		if f.head(merger, "origin/main^2") != pushed {
 			t.Errorf("the second parent is %s, pushed %s", f.head(merger, "origin/main^2"), pushed)
@@ -395,6 +400,13 @@ func TestPushForBranchEndToEnd(t *testing.T) {
 				t.Errorf("named/2 is %s", got)
 			}
 			f.head(other, "named/1")
+			// Any read token does, and no token does not.
+			reader := f.clone(f.agent("ana.fetcher", `{"in":["ana/shop"],"rights":["read"]}`), "ana/shop")
+			taltest.Git(t, reader, "fetch", "--quiet", "origin", "refs/changes/"+c.ID+"/1")
+			bare := strings.Replace(f.url(f.admin, "ana/shop"), "x:"+f.admin+"@", "", 1)
+			if out, err := f.git(reader, "fetch", bare, "refs/changes/"+c.ID+"/1"); err == nil || !strings.Contains(out, "terminal prompts disabled") {
+				t.Errorf("a fetch without a token: %v\n%s", err, out)
+			}
 		}
 		for _, ask := range [][]string{{"ls-remote", "origin"}, {"ls-remote", "origin", "refs/changes/*"}} {
 			if out := taltest.Git(t, other, ask...); strings.Contains(out, "refs/changes") {
@@ -406,6 +418,39 @@ func TestPushForBranchEndToEnd(t *testing.T) {
 		taltest.Git(t, t.TempDir(), "clone", "--quiet", "--bare", f.url(f.admin, "ana/shop"), mirror)
 		if out := f.push(mirror, "--mirror"); !strings.Contains(out, "Everything up-to-date") {
 			t.Errorf("push --mirror:\n%s", out)
+		}
+
+		// A change-id header names the change through an amend, not through a
+		// rebase of git, which drops it.
+		named := f.clone(f.admin, "ana/shop")
+		taltest.Git(t, named, "reset", "--quiet", "--hard", "HEAD~1")
+		f.commit(named, "header", "clash.txt", "header\n")
+		raw := taltest.Git(t, named, "cat-file", "commit", "HEAD")
+		file := filepath.Join(t.TempDir(), "commit")
+		must(t, os.WriteFile(file, []byte(strings.Replace(raw, "\n\n", "\nchange-id zzheader\n\n", 1)), 0o600))
+		taltest.Git(t, named, "reset", "--quiet", "--hard",
+			strings.TrimSpace(taltest.Git(t, named, "hash-object", "-t", "commit", "-w", file)))
+		versions := func() (header, all int) {
+			must200(t, f.p.url, f.admin, "change_list", `{"repo":"ana/shop"}`, &open)
+			for _, c := range open.Changes {
+				if c.Label == "zzheader" {
+					must200(t, f.p.url, f.admin, "change_get", fmt.Sprintf(`{"repo":"ana/shop","change_id":%q}`, c.ID), &got)
+					header = len(got.Versions)
+				}
+			}
+			return header, len(open.Changes)
+		}
+		f.refused(named, []string{"conflict"}, "origin", "HEAD:refs/for/main")
+		_, before := versions()
+		taltest.Git(t, named, "commit", "--quiet", "--amend", "-m", "header, amended")
+		f.refused(named, []string{"conflict"}, "origin", "HEAD:refs/for/main")
+		if header, all := versions(); header != 2 || all != before {
+			t.Errorf("after an amend: %d versions, %d changes, %d before", header, all, before)
+		}
+		taltest.Git(t, named, "rebase", "--quiet", "--force-rebase", "HEAD~1")
+		f.refused(named, []string{"conflict"}, "origin", "HEAD:refs/for/main")
+		if header, all := versions(); header != 2 || all != before+1 {
+			t.Errorf("after a rebase: %d versions, %d changes, %d before", header, all, before)
 		}
 		verify(t, f.in.config)
 	})
