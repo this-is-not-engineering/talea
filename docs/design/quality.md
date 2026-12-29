@@ -399,13 +399,13 @@ These read files and start git, so they are not one statement. A row that disapp
 | `tree_bytes` | Each node, rebuilt from its bases, gives `tree_id` and `git_id`. Each child in it exists. |
 | `changeset_bytes` | In order of `generation`: the changes, applied to the tree of the first parent, give `tree_id`. The native id, the git id, `generation`, `depth` and `committed_at` are computed again and equal. The chain is that of the first parent, or a new one. |
 | `tag_bytes` | The ids of `tags` and of `git_trees` are computed again and equal |
-| `copy_refs` | Read `event_no` and `event_shown`, all refs with their git ids, then `git for-each-ref`, then `event_no` again. If the two numbers were equal and the third is the same, both lists must be equal. If not, wait 50 ms and start again. After 20 tries report `busy`, which is not a fault. `HEAD` names `default_branch`. |
-| `copy_objects` | `git fsck --connectivity-only`. With `--rebuild`: a complete `git fsck --full --strict`. |
+| `copy_refs` | Read `event_no` and `event_shown`, all refs with their git ids, then `git for-each-ref`, then `event_no` again. If the two numbers were equal and the third is the same, both lists must be equal. If not, wait 50 ms and start again. After 20 tries report `busy`, which is not a fault. `HEAD` names `default_branch`. `refs/changes/` is left out, because those refs are made when a client asks for them. |
+| `copy_objects` | `git fsck --connectivity-only`. With `--rebuild`: a complete `git fsck --full --strict`, where the messages that an import accepts are no fault. |
 | `no_retired` | `git cat-file --batch-check` for every id in `retired_git_ids`: each is `missing`, in every copy and base |
 | `no_erased_text` | For each finished removal with `keep_out`: its prints find nothing in the contents, tails, tags, and text columns of the pool. The bytes of contents are read once for this rule and `content_bytes`. A literal without `keep_out` has a print only in the file for a restore, not in `removal_prints`; so only the rehearsal of `removal.md` looks for it. |
 | `files_without_row` | A count, not a fault, for files younger than 7 days. Older ones are a fault: the sweep does not work. |
 
-A server checks the copies of which it is the home, in the directory of the present epoch. A repository in mode `removing` skips `copy_refs`.
+A server checks the copies on its own disk, in the directory of the present epoch and with the present `removal_no`. Another copy is built anew before its next use. A repository in mode `removing` skips `copy_refs`. The answer of `tal verify` has the number of checked copies in `copies`, and the ids of the busy ones in `busy_copies`.
 
 **When they run.** A job `verify_rows` runs the row rules once a day. A fault goes to the log with rule and object, and raises the metric `tal_verify_faults{rule}`, for which the operator sets an alarm. It never repairs and never stops the server. The byte rules cost reading time and run by hand: `tal verify` after a restore, before and after an upgrade, and once a month on the restored backup (`servers.md`). That way they also test the backup.
 
@@ -821,7 +821,7 @@ All on 2026-12-27, with Go 1.27.5, git 2.43.0, PostgreSQL 16.16, `modernc.org/sq
 - The points of steps 3, 5 and 6, and the rules for removal, erasure and homes on real data: only their damages were tried.
 - The two races with the weekly repack. Only the damage without the maintenance lock was seen, in the probes of `merging.md`, `git-side.md` and `events.md`.
 - The rules after `erased_known`, and the present text of `event_of_move`, beside a working server.
-- `other_repo_sees_nothing` as code. `no_erased_text` and `no_retired` are in the code since 2026-12-29 (`removal.md`). `copy_refs` and `copy_objects` are not in `tal verify` yet.
+- `other_repo_sees_nothing` as code. `no_erased_text` and `no_retired` are in the code since 2026-12-29 (`removal.md`). `copy_refs` and `copy_objects` are there since the same day, tested on both databases on one machine, not beside heavy traffic.
 - In the probe `advance` and `release` were replaced by a complete computation, a changeset had one parent, and all files were in one directory.
 - All limits in the gates without `=` are proposals, and nothing of ours was measured against them.
 - Each rule was tried with one damage only. A rule with several conditions can still have one that never fires.

@@ -44,7 +44,7 @@ Found while the code was written, from 2026-12-29 on. Each line is a place where
 | `events.md` | A change of a grant writes no event. | Open |
 | `access.md`, "SSH keys" | A revoked or expired key cannot be registered again for 400 days. A git-lfs token can live one hour longer than its key. | Open |
 | `git-side.md` and `servers.md`, memory | The limit of memory for requests is for each account. Many accounts or addresses together have none. A pack of millions of objects is listed in memory before a limit counts it. | Open, medium |
-| `checks.md`, "States" | After two claims, only the last claimer may replace a reported `fail` with `pass`. The row keeps no earlier claimer, so a product that never claimed is refused too. It needs a column. | As the design says now. Open, low |
+| `checks.md`, "States" | A runner of its own that does not send `attempt` and `requested_at` can still replace the result of the runner after it. The row keeps no earlier claimer. | As the design says now. Open, low |
 | `checks.md`, test 10 | Not run with `tal runner` of the code: no Docker daemon. `job.sh` and the isolation were tried only with the prototype of 2026-12-27. | Open, before first use |
 | `servers.md`, "Repack and prune", with `events.md` | A push that renames a branch beside a full repack can leave the git copy without its objects. The rows keep them, so the copy can be built again. | Open, medium |
 | `servers.md`, "Repack and prune" | Nothing protected a running clone, push or import from a prune. | A full repack waits for the runs before it |
@@ -66,15 +66,23 @@ Found while the code was written, from 2026-12-29 on. Each line is a place where
 | `access.md`, "First token" | On a server without sign-in, the first operator has no token for the own account that can use `as`. | As the design says |
 | `access.md`, "People: `tal login`" | Without a keychain `tal login` refuses, also with `--device`, so a machine without a desktop session gets no sign-in. | As the design says now. To decide |
 | `access.md`, "Sign-in" | No operation lists identities, and removing one does not end the tokens issued with it. | Open |
-| `access.md`, "`token_exchange`" | A provider that fails is asked again by each request. Only the limits per address bound this. | Open, low |
-| `removal.md` with `quality.md`, "The rules" | `tal verify` has no `copy_refs` and no `copy_objects`. | Open, medium |
+| `access.md`, "`token_exchange`" | A provider that fails is asked again by each request. Only the limits per address bound this. An answer 200 with JSON that holds no keys is remembered for a minute. | Open, low |
+| `access.md`, "Sign-in" | An agent with `server_admin` and `credentials` cannot add an identity to its owner, but it can make a token for another administrator, and that one can. Read in the code, not run. | Open. To decide |
+| `access.md`, "Sign-in" | `identity_set` accepts a disabled person. | Open, low |
+| `removal.md`, "`switch`" | A new changeset that comes after the last round, with the literal in a path and with a content that the pool had before, is not found. The switch goes on and the path stays. Only for a literal without `keep_out`. Seen in a test on both databases. | A fault of the code. Open, medium |
+| `removal.md`, "`switch`" | The same for a new tag that comes after the last round with the literal in its own text. | A fault of the code. Open, medium |
+| `removal.md`, "`switch`" | A fork that the scan opened, that gets the text and drops that branch again before the switch, is not closed again. Its git copy may keep the old objects, which no ref reaches. Read in the code, not run. | Open |
+| `removal.md`, "Building one directory" | A damaged old directory should be built from the rows after the switch. The code does this only if `HEAD` is missing. Else the new copy borrows from the damaged one, the build fails, and the removal stops with `last_error`. Read in the code, not run. | A fault of the code. Open |
+| `removal.md`, "Step 4: the scan" | The plan has no warning about an empty content. | Open, low |
+| `removal.md`, "Snapshots, backups and restore", with bulk imports | The text of a tag that an import brings is searched inside the write transaction, not before it. | Open, low |
 | `removal.md`, "Operations" | `removal_list` checks the rights of each removal one by one. | Marked `shortcut:` in the code |
 | `removal.md`, "Snapshots, backups and restore" | A restore closes only the repositories that its file names. | As the design says now. A review found no leak |
 | `removal.md`, "Step 3: the block" | A merge during a block answers 503 without the id of the removal. | Open, low |
 | `removal.md`, "Step 4: the scan" | The name of an empty directory is not found. | As the design says now. Open, low |
 | `removal.md`, "Tests that prove it" | Tests 2 and 16 and parts of 4, 5, 8, 11, 12 and 14 are not written; see the end of that file. | Open, before first use |
 | `events.md`, "Phase B: one run" | `problem` is cut to 4 KiB, so after a removal `follow_get` cannot list every ref that needs `overwrite`. | As the design says now. Open, medium |
-| `events.md`, "Phase B: one run" | LFS objects are uploaded one at a time. A ref that is held back still uses up its `overwrite`. | As the design says now. Open, low |
+| `events.md`, "Phase B: one run" | LFS objects are uploaded one at a time. A ref that is held back still uses up its `overwrite`. For each such ref the history is read again. | As the design says now. Open, low |
+| `events.md`, "Phase B: one run" | After a removal the mirror cannot name a deleted branch whose name held the text. It stays on the forge until a person deletes it there. | As the design says now. Open, low |
 | `events.md`, "Living beside another forge" | Nothing ran against a real forge or LFS server, and `tal follow start` and `switch` did not run to their end against a forge. | Open, before first use |
 | `quality.md`, the workflow | With `-race`, `internal/store` took 630 s and `cmd/tal` 1,486 s on a shared machine, above Go's default limit of 10 minutes for a package. | The step has no `-timeout`; `CONTRIBUTING.md` says `-timeout 30m` |
 | `large-files.md`, "The pointer rule" | `land` and `changeset_combine` inside one repository do not check pointers. | As the design says. Open, low |
