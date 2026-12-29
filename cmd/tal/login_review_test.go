@@ -27,11 +27,11 @@ func TestSignInAgainAtTerminal(t *testing.T) {
 		t.Skip("a fake secret-tool and /dev/ptmx")
 	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		io.WriteString(w, `{"issuers":[{"url":"https://one.invalid","client_id":"tal"},{"url":"https://two.invalid","client_id":"tal"}]}`)
+		io.WriteString(w, `{"issuers":[{"url":"https://127.0.0.1:1/one","client_id":"tal"},{"url":"https://127.0.0.1:1/two","client_id":"tal"}]}`)
 	}))
 	defer server.Close()
 	bin := t.TempDir()
-	entry := base64.StdEncoding.EncodeToString([]byte(`{"token":"x","id":"i","account":"ana","issuer":"https://two.invalid"}`))
+	entry := base64.StdEncoding.EncodeToString([]byte(`{"token":"x","id":"i","account":"ana","issuer":"https://127.0.0.1:1/two"}`))
 	must(t, os.WriteFile(filepath.Join(bin, "secret-tool"), []byte("#!/bin/sh\necho "+entry+"\n"), 0o700))
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("TAL_SERVER", server.URL)
@@ -58,7 +58,7 @@ func TestSignInAgainAtTerminal(t *testing.T) {
 		t.Fatal("a terminal does not count")
 	}
 	err = c.signInAgain(context.Background())
-	if err == nil || !strings.Contains(err.Error(), "two.invalid") {
+	if err == nil || !strings.Contains(err.Error(), "/two/.well-known/") {
 		t.Error("not at the issuer of the sign-in:", err)
 	}
 }
