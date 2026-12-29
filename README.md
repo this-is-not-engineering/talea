@@ -2,7 +2,7 @@
 
 An open source-control server, written in Go, for teams where people and AI agents work in the same repositories. It is meant as a base that forge products can be built on, as GitHub and GitLab were built on git.
 
-**Status: under construction. Step 0 of the plan is built: the permanent format, both databases, the core of the store, and accounts with tokens. There is no server to run yet.**
+**Status: under construction. A server of one machine runs and does what step 1 of the plan builds: an agent can create and read changesets. There are no branches to land on and no git clone yet.** [Try it](#try-it).
 
 ## What it will be
 
@@ -25,6 +25,48 @@ Talea is not a forge: reviews, issues, CI and web pages are products to build on
 | [Research](docs/research/README.md) | Sources, comparisons and reviews behind the choices |
 
 Where the documents differ, the design wins.
+
+## Try it
+
+This needs Go 1.27, git 2.43 or newer and curl, on Linux. These commands ran as written, with SQLite, on port 8080:
+
+```sh
+# Build, configure, first start.
+d=$(mktemp -d)
+go build -o $d/tal ./cmd/tal
+PATH=$d:$PATH
+echo "{\"data_dir\":\"$d/data\",\"public_url\":\"http://127.0.0.1:8080\"}" > $d/tal.json
+export TAL_TOKEN=$(tal admin init --config $d/tal.json --name ana)
+export TAL_SERVER=http://127.0.0.1:8080
+tal serve --config $d/tal.json 2> $d/log &
+server=$!
+until curl -sf $TAL_SERVER/readyz; do sleep 0.2; done; echo
+
+# A repository and a first changeset.
+api() { curl -s -H "Authorization: Bearer $TAL_TOKEN" -d "$2" $TAL_SERVER/v1/$1; }
+api repo_create '{"repo":"ana/shop"}'
+echo hello > $d/readme
+tal changeset create ana/shop --parent none -m Start --put README.md=$d/readme | tee $d/out
+id=$(tail -n 1 $d/out)
+tal show ana/shop $id
+tal ls ana/shop --rev $id
+tal cat ana/shop README.md --rev $id
+
+# A token for an agent, which then uses the tools over MCP.
+api principal_create '{"kind":"agent","name":"ana.claude","display":"Claude"}'
+api token_create '{"for":"ana.claude","label":"run","seconds":3600,"scope":[{"in":["ana/shop"],"rights":["read","write"]}]}' > $d/agent
+agent=$(sed 's/.*"token":"\([^"]*\)".*/\1/' $d/agent)
+echo "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"file_read\",\"arguments\":{\"repo\":\"ana/shop\",\"rev\":\"$id\",\"files\":[{\"path\":\"README.md\"}]}}}" |
+  TAL_TOKEN=$agent tal mcp
+
+# Check, back up and stop.
+tal verify --config $d/tal.json
+tal backup --config $d/tal.json $d/backups
+kill $server
+wait $server
+```
+
+`tal help` lists all commands. The other operations, such as `repo_create` above, have no command yet and are called on `/v1`.
 
 ## Plan
 
