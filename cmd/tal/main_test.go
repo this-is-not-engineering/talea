@@ -17,6 +17,9 @@ func TestMain(m *testing.M) {
 		// Not main and os.Exit: the race detector sleeps a second before it ends.
 		syscall.Exit(gitcopy.RunHook(os.Args[0], os.Stdin, os.Stdout, os.Stderr))
 	}
+	if os.Getenv("TAL_TEST_AS") == "browser" { // of tal login
+		os.Exit(openPage(os.Args[1]))
+	}
 	if os.Getenv("TAL_TEST_AS") == "ssh" {
 		os.Exit(sshClient(os.Args[1:]))
 	}

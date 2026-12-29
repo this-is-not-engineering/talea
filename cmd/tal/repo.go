@@ -130,5 +130,8 @@ func memberSet(ctx context.Context, args []string) error {
 	for _, t := range out.Left {
 		fmt.Printf("still live: token %s of %s\n", t.ID, t.Account)
 	}
+	for _, t := range out.Trusts {
+		fmt.Printf("still live: trust of %s in %s %s\n", t.Service, t.Issuer, t.Claims)
+	}
 	return nil
 }

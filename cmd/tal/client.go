@@ -15,17 +15,50 @@ import (
 	"time"
 )
 
-// client talks to the server in TAL_SERVER with the token in TAL_TOKEN, and to
-// no other host.
+// client talks to the server in TAL_SERVER, and to no other host, with the token
+// in TAL_TOKEN or else the one that `tal login` keeps.
 type client struct {
 	base, token string
 	http        *http.Client
+	// signInAgain gets a new token for a person at a terminal; nil: none.
+	signInAgain func(context.Context) error
 }
+
+const noToken = "set TAL_SERVER to the URL of the server and TAL_TOKEN to a token, or run tal login"
 
 func newClient() (*client, error) {
 	server, token := os.Getenv("TAL_SERVER"), os.Getenv("TAL_TOKEN")
-	if server == "" || token == "" {
+	c, err := clientFor(server, token)
+	if err != nil || token != "" {
+		return c, err
+	}
+	k, err := signedIn(context.Background(), c.base)
+	if err != nil {
+		return nil, errors.New(noToken)
+	}
+	c.token = k.Token
+	if terminal(os.Stdin) && terminal(os.Stderr) {
+		c.signInAgain = func(ctx context.Context) error {
+			_, err := c.signIn(ctx, "", false)
+			return err
+		}
+	}
+	return c, nil
+}
+
+// envClient takes the token of the environment only: tal mcp serves a program,
+// which must not get what a person signed in with.
+func envClient() (*client, error) {
+	server, token := os.Getenv("TAL_SERVER"), os.Getenv("TAL_TOKEN")
+	if token == "" {
 		return nil, errors.New("set TAL_SERVER to the URL of the server and TAL_TOKEN to a token")
+	}
+	return clientFor(server, token)
+}
+
+func clientFor(server, token string) (*client, error) {
+	if server == "" {
+		return nil, errors.New(noToken)
 	}
 	u, err := url.Parse(server)
 	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || (u.Scheme != "http" && u.Scheme != "https") {
@@ -35,7 +68,7 @@ func newClient() (*client, error) {
 	if ip := net.ParseIP(u.Hostname()); u.Scheme == "http" && u.Hostname() != "localhost" && (ip == nil || !ip.IsLoopback()) {
 		return nil, errors.New("TAL_SERVER is an https URL; http is for this machine only")
 	}
-	return &client{strings.TrimRight(server, "/"), token, &http.Client{
+	return &client{base: strings.TrimRight(server, "/"), token: token, http: &http.Client{
 		// A redirect could take the token to another host.
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}}, nil
@@ -56,7 +89,9 @@ func (c *client) request(ctx context.Context, method, path string, body io.Reade
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Authorization", "Bearer "+c.token)
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
 	if set != nil {
 		set(req)
 	}
@@ -97,7 +132,24 @@ func answered(res *http.Response) ([]byte, error) {
 }
 
 // call is POST /v1/<op>. It returns the answer as it came, and decoded in out.
+// A token from a sign-in has credentials for 10 minutes: an operation that needs
+// them later signs in again and runs once more.
 func (c *client) call(ctx context.Context, op string, in, out any) ([]byte, error) {
+	body, err := c.once(ctx, op, in, out)
+	var refused *apiError
+	if signIn := c.signInAgain; signIn != nil && errors.As(err, &refused) && refused.Code == "denied" &&
+		strings.Contains(refused.Message, "credentials") {
+		c.signInAgain = nil
+		fmt.Fprintf(os.Stderr, "tal: %s. Sign in again.\n", refused.Message)
+		if err := signIn(ctx); err != nil {
+			return nil, err
+		}
+		return c.once(ctx, op, in, out)
+	}
+	return body, err
+}
+
+func (c *client) once(ctx context.Context, op string, in, out any) ([]byte, error) {
 	data, err := json.Marshal(in)
 	if err != nil {
 		return nil, err
