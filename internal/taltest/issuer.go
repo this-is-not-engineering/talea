@@ -38,11 +38,23 @@ type Issuer struct {
 	codes   map[string]url.Values // the authorization request of each code
 	devices map[string]int        // polls of each device code
 
-	// Person are the claims of who signs in at the two flows.
-	Person map[string]any
-	// Challenge, if set, replaces the PKCE challenge of the next requests, as if
-	// somebody else had started the flow.
-	Challenge string
+	person    map[string]any // the claims of who signs in at the two flows
+	challenge string         // see SetChallenge
+}
+
+// SetPerson says who signs in at the two flows from now on.
+func (i *Issuer) SetPerson(claims map[string]any) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	i.person = claims
+}
+
+// SetChallenge, if not empty, replaces the PKCE challenge of the next requests,
+// as if somebody else had started the flow.
+func (i *Issuer) SetChallenge(challenge string) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	i.challenge = challenge
 }
 
 // NewIssuer starts an issuer on a loopback address with its own certificate.
@@ -85,8 +97,8 @@ func NewIssuer(t testing.TB) *Issuer {
 		}
 		code := random()
 		i.mu.Lock()
-		if i.Challenge != "" {
-			q.Set("code_challenge", i.Challenge)
+		if i.challenge != "" {
+			q.Set("code_challenge", i.challenge)
 		}
 		i.codes[code] = q
 		i.mu.Unlock()
@@ -134,7 +146,7 @@ func NewIssuer(t testing.TB) *Issuer {
 			return
 		}
 		i.mu.Lock()
-		claims := maps.Clone(i.Person)
+		claims := maps.Clone(i.person)
 		i.mu.Unlock()
 		claims["aud"] = client
 		answer(w, 200, map[string]any{"access_token": random(), "token_type": "Bearer", "id_token": i.Token(claims)})

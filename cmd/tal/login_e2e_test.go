@@ -129,17 +129,17 @@ func TestLoginEndToEnd(t *testing.T) {
 	}
 	taltest.EachDB(t, func(t *testing.T, dsn string) {
 		s := signInServer(t, dsn)
-		s.idp.Person = map[string]any{"sub": "1", "preferred_username": "eve", "email": "eve@example.com", "email_verified": true}
+		s.idp.SetPerson(map[string]any{"sub": "1", "preferred_username": "eve", "email": "eve@example.com", "email_verified": true})
 
 		// The verifier of PKCE has to fit the challenge of the request.
-		s.idp.Challenge = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+		s.idp.SetChallenge("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
 		if _, errs, code := tal(t, s.env, "", "", "login"); code == 0 || !strings.Contains(errs, "invalid_grant") {
 			t.Fatal("a wrong verifier:", code, errs)
 		}
 		if s.entry() != "" {
 			t.Fatal("a failed sign-in left an entry")
 		}
-		s.idp.Challenge = ""
+		s.idp.SetChallenge("")
 
 		// With a browser, and without one.
 		for _, args := range [][]string{{"login"}, {"login", "--device"}} {
