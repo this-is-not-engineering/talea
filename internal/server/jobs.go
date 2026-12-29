@@ -26,13 +26,13 @@ const (
 
 // runJobs takes and runs jobs until stop ends, which ends the running ones too.
 // may says whether a job may start.
-func runJobs(stop context.Context, s *store.Store, imports, repack work, may func() bool, log *slog.Logger) {
+func runJobs(stop context.Context, s *store.Store, imports, repack, purge work, may func() bool, log *slog.Logger) {
 	var wait sync.WaitGroup
 	for i := range jobRunners + importRunners + repackRunners {
 		kinds, run := store.StoreJobs, work(s.Work)
 		switch {
 		case i >= jobRunners+importRunners:
-			kinds, run = []string{"repack"}, repack
+			kinds, run = []string{"repack", "purge_repo"}, byKind(map[string]work{"repack": repack, "purge_repo": purge})
 		case i >= jobRunners:
 			kinds, run = []string{"import", "follow"}, imports
 		}
@@ -57,6 +57,11 @@ func runJobs(stop context.Context, s *store.Store, imports, repack work, may fun
 		})
 	}
 	wait.Wait()
+}
+
+// byKind gives each job to the work of its kind.
+func byKind(of map[string]work) work {
+	return func(ctx context.Context, j *store.Job) (time.Duration, error) { return of[j.Kind](ctx, j) }
 }
 
 // work does one job (store.RunJob).

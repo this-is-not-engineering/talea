@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -1063,6 +1064,63 @@ func FuzzWants(f *testing.F) {
 			if got, err := hex.DecodeString(string(body[a.at : a.at+40])); err != nil || !bytes.Equal(got, a.id[:]) {
 				t.Fatalf("the id is not where it is said to be: %q", body)
 			}
+		}
+	})
+}
+
+// repo_set changes HEAD of an open copy, and the copy of a deleted repository
+// still gets its moves.
+func TestCopyFollowsRepoChanges(t *testing.T) {
+	eachServed(t, func(t *testing.T, e *served) {
+		repo := e.repo("ana/r")
+		one := e.commit(repo, "one", map[string]string{"a": "1\n"})
+		e.set(repo, "refs/heads/main", format.ID{}, one)
+		dir := e.copyDir(repo)
+		trunk := "refs/heads/trunk"
+		_, err := e.s.RepoSet(bg, e.ana, store.RepoSetInput{Repo: "ana/r", DefaultBranch: &trunk})
+		e.must(err)
+		e.copyDir(repo)
+		if got := trimmed(t, dir, "symbolic-ref", "HEAD"); got != trunk {
+			t.Error("HEAD is", got)
+		}
+
+		e.refs(repo, nil, move("refs/heads/trunk", format.ID{}, one)) // the copy is behind
+		_, err = e.s.RepoDelete(bg, e.ana, store.RepoGetInput{Repo: "ana/r"})
+		e.must(err)
+		e.copyDir(repo)
+		last, shown, _, err := e.s.Hidden(bg, repo)
+		e.must(err)
+		if shown != last {
+			t.Errorf("events shown to %d of %d", shown, last)
+		}
+	})
+}
+
+// purge_repo takes the rows and the copy on disk; so does a start that finds a
+// copy without a repository.
+func TestCopyPurge(t *testing.T) {
+	eachServed(t, func(t *testing.T, e *served) {
+		repo := e.repo("ana/r")
+		e.set(repo, "refs/heads/main", format.ID{}, e.commit(repo, "one", map[string]string{"a": "1\n"}))
+		dir := filepath.Dir(e.copyDir(repo)) // data_dir/git/<repo>/<epoch>
+		dir = filepath.Dir(dir)
+		_, err := e.s.RepoDelete(bg, e.ana, store.RepoGetInput{Repo: "ana/r"})
+		e.must(err)
+		e.tx(func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(bg, `UPDATE jobs SET run_after=0 WHERE kind='purge_repo'`)
+			return err
+		})
+		j, err := e.s.TakeJob(bg, "purge_repo")
+		e.must(err)
+		e.must(e.s.RunJob(bg, j, e.c.Purge))
+		if _, err := os.Stat(dir); !errors.Is(err, fs.ErrNotExist) {
+			t.Error("the copy stays:", err)
+		}
+
+		e.must(os.MkdirAll(dir, 0o700))
+		e.c.adopt(bg)
+		if _, err := os.Stat(dir); !errors.Is(err, fs.ErrNotExist) {
+			t.Error("the stray copy stays:", err)
 		}
 	})
 }

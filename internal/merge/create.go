@@ -50,6 +50,7 @@ var (
 
 // Merger makes the changesets of one server.
 type Merger struct {
+	graph   *read.Reader // merge bases
 	db      *db.DB
 	store   *store.Store
 	limiter *access.Limiter
@@ -63,7 +64,9 @@ type Merger struct {
 
 // New gives the merger of a server. key signs the commits that it writes.
 func New(d *db.DB, s *store.Store, l *access.Limiter, key ed25519.PrivateKey) *Merger {
-	return &Merger{db: d, store: s, limiter: l, key: key}
+	// shortcut: a second commit graph beside the one of package read; share it
+	// if its memory matters.
+	return &Merger{db: d, store: s, limiter: l, key: key, graph: read.New(s)}
 }
 
 // ChangesetCreate is the input of changeset_create.

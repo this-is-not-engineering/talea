@@ -1,0 +1,16 @@
+POST /v1/repo_create
+{
+  "repo": "ana/old"
+}
+
+200
+Content-Type: application/json
+{
+  "repo_id": "<row1>",
+  "repo": "ana/old",
+  "visibility": "private",
+  "default_branch": "refs/heads/main",
+  "mode": "normal",
+  "created_at": <micros>,
+  "event_no": 1
+}

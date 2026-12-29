@@ -90,6 +90,19 @@ func FindRepo(ctx context.Context, tx *sql.Tx, name string) (*Repo, error) {
 	return &r.Repo, nil
 }
 
+// FindCopied is FindRepo for the git copy: a deleted repository keeps its copy
+// up to date, so that its events are shown.
+func FindCopied(ctx context.Context, tx *sql.Tx, id format.RowID) (*Repo, error) {
+	r, err := findRepo(ctx, tx, id.String())
+	if err == nil && r.Mode == "purging" {
+		err = noRepo()
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &r.Repo, nil
+}
+
 // view runs fn in a transaction that only reads.
 func (s *Store) view(ctx context.Context, fn func(*sql.Tx) error) error {
 	return s.db.Retry(ctx, func() error {

@@ -343,8 +343,22 @@ func noRevisionIf(missing bool) error {
 // objects that it and the new ones below it name (checks.md, "Changesets of a
 // fork").
 func showFork(ctx context.Context, tx *sql.Tx, c *access.Caller, pool, repo, from format.RowID, id format.ID) error {
+	return bringFork(ctx, tx, c, pool, repo, from, id, true)
+}
+
+// BringFork copies the LFS objects that a changeset of a fork and the new ones
+// below it name. draft also makes it a draft of repo, so that it can be a parent
+// or a value of a ref there. The caller has checked the right to read in from.
+func (s *Store) BringFork(ctx context.Context, c *access.Caller, pool, repo, from format.RowID, id format.ID, draft bool) error {
+	return s.update(ctx, func(tx *sql.Tx) error { return bringFork(ctx, tx, c, pool, repo, from, id, draft) })
+}
+
+func bringFork(ctx context.Context, tx *sql.Tx, c *access.Caller, pool, repo, from format.RowID, id format.ID, draft bool) error {
 	if err := giveObjects(ctx, tx, c, pool, repo, from, id); err != nil {
 		return err
+	}
+	if !draft {
+		return nil
 	}
 	t := now()
 	_, err := tx.ExecContext(ctx, `INSERT INTO drafts (repo_id, changeset_id, pool_id, principal_id, created_at, expires_at)

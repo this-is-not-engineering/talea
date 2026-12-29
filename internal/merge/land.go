@@ -463,7 +463,7 @@ func (l *lander) plan(ctx context.Context, onto format.ID) (plan *Plan, exists b
 	start := time.Now()
 	limited, cancel := context.WithTimeout(ctx, l.left)
 	defer cancel()
-	plan, conflict, err := combine(limited, l.m.store, repo.Access.ID, repo.Pool, Rebase, l.source.ID(), format.ID{}, onto, o)
+	plan, conflict, err := l.m.combine(limited, repo.Access.ID, repo.Pool, Rebase, l.source.ID(), format.ID{}, onto, o)
 	l.left -= time.Since(start)
 	if err != nil {
 		if errors.Is(limited.Err(), context.DeadlineExceeded) && ctx.Err() == nil {

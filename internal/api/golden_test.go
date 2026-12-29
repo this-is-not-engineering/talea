@@ -329,6 +329,13 @@ func TestGolden(t *testing.T) {
 		v1("ssh_key_list", e.ana, "ssh_key_list", `{}`)
 		v1("ssh_key_revoke", e.ana, "ssh_key_revoke", `{"key_id":"$key"}`)
 
+		v1("repo_create-rename", e.ana, "repo_create", `{"repo":"ana/old"}`)
+		v1("repo_rename", e.ana, "repo_rename", `{"repo":"ana/old","to":"ana/new"}`)
+		v1("repo_set", e.ana, "repo_set", `{"repo":"ana/new","default_branch":"refs/heads/trunk","archived":true}`)
+		v1("repo_delete", e.ana, "repo_delete", `{"repo":"ana/new"}`)
+		v1("repo_get-deleted", e.ana, "repo_get", `{"repo":"ana/new"}`)
+		v1("repo_restore", e.ana, "repo_restore", `{"repo":"ana/new"}`)
+
 		v1("repo_create-import", e.ana, "repo_create", `{"repo":"ana/imported"}`)
 		v1("import_start", e.ana, "import_start", `{"repo":"ana/imported","url":"https://example.com/team/app.git",
 			"credential":{"user":"ana","password":"not in any answer"}}`)

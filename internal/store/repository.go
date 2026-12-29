@@ -34,7 +34,10 @@ type Repository struct {
 	ForkedFrom  string `json:"forked_from,omitempty"`  // if the caller can read the source
 	StoredBytes *int64 `json:"stored_bytes,omitempty"` // of the pool, for who administers
 	// Of repo_get too.
-	Follow *FollowState `json:"follow,omitempty"`
+	PurgeAt int64 `json:"purge_at,omitempty" jsonschema:"microseconds since 1970; if deleted"`
+	// Only the answer of repo_rename has it.
+	RenamedFrom string       `json:"renamed_from,omitempty" jsonschema:"the old name, which works no more"`
+	Follow      *FollowState `json:"follow,omitempty"`
 }
 
 func (r repoRow) public() Repository {
@@ -62,20 +65,17 @@ func (s *Store) RepoCreate(ctx context.Context, c *access.Caller, server format.
 	if in.DefaultBranch == "" {
 		in.DefaultBranch = "refs/heads/main"
 	}
-	owner, name, _ := strings.Cut(strings.ToLower(in.Repo), "/")
-	switch {
-	case !ownerForm.MatchString(owner) || !nameForm.MatchString(name) || strings.Contains(name, "..") ||
-		strings.HasSuffix(name, ".git") || strings.HasSuffix(name, ".lock"):
-		return out, fmt.Errorf("%w: repo is owner/name, the name 1 to 100 of a-z 0-9 . _ -, not ending in .git or .lock", format.ErrInvalid)
-	case in.Visibility != "private" && in.Visibility != "public":
-		return out, fmt.Errorf("%w: visibility is private or public", format.ErrInvalid)
-	case !strings.HasPrefix(in.DefaultBranch, "refs/heads/"):
-		return out, fmt.Errorf("%w: default_branch is a branch, refs/heads/…", format.ErrInvalid)
-	}
-	if err := format.CheckRefName(in.DefaultBranch); err != nil {
+	owner, name, err := newName(in.Repo)
+	if err != nil {
 		return out, err
 	}
-	err := s.db.Retry(ctx, func() error {
+	if in.Visibility != "private" && in.Visibility != "public" {
+		return out, fmt.Errorf("%w: visibility is private or public", format.ErrInvalid)
+	}
+	if err := checkDefaultBranch(in.DefaultBranch); err != nil {
+		return out, err
+	}
+	err = s.db.Retry(ctx, func() error {
 		return s.db.Tx(ctx, func(tx *sql.Tx) (err error) {
 			out, err = s.repoCreate(ctx, tx, c, server, owner, name, in)
 			return err
@@ -90,44 +90,8 @@ func (s *Store) RepoCreate(ctx context.Context, c *access.Caller, server format.
 func (s *Store) repoCreate(ctx context.Context, tx *sql.Tx, c *access.Caller, server format.RowID,
 	owner, name string, in RepoCreateInput) (Repository, error) {
 	var none Repository
-	// A rename of the owner must not pass between (access.md).
-	lock := `SELECT principal_id FROM principals WHERE name=$1 AND kind IN ('person','group') AND owner_id IS NULL`
-	if s.db.Postgres() {
-		lock += ` FOR KEY SHARE`
-	}
-	var b []byte
-	var ownerID format.RowID // zero if there is none: then only a grant on the server is left
-	switch err := tx.QueryRowContext(ctx, lock, owner).Scan(&b); {
-	case err == nil:
-		ownerID = format.RowID(b)
-	case !errors.Is(err, sql.ErrNoRows):
+	if err := s.roomFor(ctx, tx, c, owner, name, format.RowID{}); err != nil {
 		return none, err
-	}
-	answer, err := access.May(ctx, tx, c, access.Ask{Right: "repo_create"}, &access.Repo{Owner: ownerID})
-	switch {
-	case err != nil:
-		return none, err
-	case answer == access.NoScope:
-		return none, fmt.Errorf("%w: the token does not allow repo_create on %s", access.ErrDenied, owner)
-	case answer != access.Yes:
-		return none, fmt.Errorf("%w: the account has no right repo_create on %s", access.ErrDenied, owner)
-	case ownerID == (format.RowID{}):
-		return none, fmt.Errorf("%w: there is no owner %s", format.ErrInvalid, owner)
-	}
-	var taken, owned int64
-	if err := tx.QueryRowContext(ctx, `SELECT count(CASE WHEN name=$2 THEN 1 END), count(CASE WHEN mode<>'purging' THEN 1 END)
-		FROM repos WHERE owner=$1`, owner, name).Scan(&taken, &owned); err != nil {
-		return none, err
-	}
-	if taken > 0 {
-		return none, fmt.Errorf("%w: the repository %s/%s exists", access.ErrConflict, owner, name)
-	}
-	limit, err := access.Limit(ctx, tx, ownerID, "owned_repos")
-	if err != nil {
-		return none, err
-	}
-	if limit != access.NoLimit && owned >= limit {
-		return none, &LimitError{Limit: "owned_repos", Max: limit}
 	}
 	pool, err := InsertPool(ctx, tx)
 	if err != nil {
@@ -138,9 +102,7 @@ func (s *Store) repoCreate(ctx context.Context, tx *sql.Tx, c *access.Caller, se
 	if err != nil {
 		return none, err
 	}
-	// A new repository protects its default branch (access.md).
-	if _, err := tx.ExecContext(ctx, `INSERT INTO ref_rules (repo_id, pattern, check_name, on_result, created_by, created_at)
-		VALUES ($1,$2,'',0,$3,$4)`, repo[:], in.DefaultBranch, c.Principal[:], now()); err != nil {
+	if err := protectDefault(ctx, tx, repo, in.DefaultBranch, c.Principal); err != nil {
 		return none, err
 	}
 	if _, err := s.AppendEvent(ctx, tx, repo, "repo", nil, &c.Principal, map[string]any{"change": "created",
@@ -171,6 +133,11 @@ func (s *Store) RepoGet(ctx context.Context, c *access.Caller, in RepoGetInput) 
 			return err
 		}
 		out = r.public()
+		if r.Mode == "deleted" {
+			if out.PurgeAt, err = purgeAt(ctx, tx, r.Access.ID); err != nil {
+				return err
+			}
+		}
 		switch f, err := readFollow(ctx, tx, r.Access.ID); {
 		case err == nil:
 			out.Follow = &FollowState{f.Direction, f.State, f.LastOKAt}
