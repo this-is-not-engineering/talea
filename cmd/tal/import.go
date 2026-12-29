@@ -25,6 +25,7 @@ import (
 func importCommand(ctx context.Context, args []string) error {
 	f := newCommand("import")
 	stop, asJSON := f.Bool("stop", false, ""), f.Bool("json", false, "")
+	follow := f.Bool("follow", false, "")
 	if err := f.parse(args, 1, 2); err != nil {
 		return err
 	}
@@ -32,8 +33,8 @@ func importCommand(ctx context.Context, args []string) error {
 	if *stop {
 		want = 1
 	}
-	if len(f.args) != want {
-		return fmt.Errorf("%w: import <url|directory|bundle> <repo>, or import --stop <repo>", errUsage)
+	if len(f.args) != want || *follow && (*stop || !strings.Contains(f.arg(0), "://")) {
+		return fmt.Errorf("%w: import <url|directory|bundle> <repo>, import --follow <url> <repo>, or import --stop <repo>", errUsage)
 	}
 	c, err := newClient()
 	if err != nil {
@@ -83,6 +84,9 @@ func importCommand(ctx context.Context, args []string) error {
 		if _, err := c.call(ctx, "repo_create", store.RepoCreateInput{Repo: repo}, &store.Repository{}); err != nil {
 			return err
 		}
+	}
+	if *follow {
+		return c.startFollow(ctx, repo, source, *asJSON)
 	}
 	if isURL {
 		// The same address is returned again, so the call may repeat.

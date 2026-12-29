@@ -16,18 +16,25 @@ import (
 // removal_* jobs, which come with step 5. None of today's kinds is long.
 const jobRunners = 4
 
-// importRunners is how many imports run at once (import.md, "Limits"). They are
-// long, so they have their own goroutines.
-const importRunners = 2
+// importRunners is how many imports and follows run at once (import.md,
+// "Limits"). They are long, so they have their own goroutines, and so have the
+// repacks: 2 at once (servers.md, "Limits").
+const (
+	importRunners = 2
+	repackRunners = 2
+)
 
 // runJobs takes and runs jobs until stop ends, which ends the running ones too.
 // may says whether a job may start.
-func runJobs(stop context.Context, s *store.Store, imports work, may func() bool, log *slog.Logger) {
+func runJobs(stop context.Context, s *store.Store, imports, repack work, may func() bool, log *slog.Logger) {
 	var wait sync.WaitGroup
-	for i := range jobRunners + importRunners {
+	for i := range jobRunners + importRunners + repackRunners {
 		kinds, run := store.StoreJobs, work(s.Work)
-		if i >= jobRunners {
-			kinds, run = []string{"import"}, imports
+		switch {
+		case i >= jobRunners+importRunners:
+			kinds, run = []string{"repack"}, repack
+		case i >= jobRunners:
+			kinds, run = []string{"import", "follow"}, imports
 		}
 		wait.Go(func() {
 			for stop.Err() == nil {

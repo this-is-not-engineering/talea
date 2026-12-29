@@ -1,0 +1,20 @@
+POST /v1/follow_start
+{
+  "repo": "ana/followed",
+  "direction": "in",
+  "url": "https://example.com/team/app",
+  "credential": {
+    "user": "ana",
+    "password": "not in any answer"
+  }
+}
+
+503
+Content-Type: application/json
+{
+  "error": {
+    "code": "unavailable",
+    "message": "this server runs no follows",
+    "retry": false
+  }
+}

@@ -1,0 +1,19 @@
+POST /v1/follow_run
+{
+  "repo": "ana/followed"
+}
+
+200
+Content-Type: application/json
+{
+  "direction": "in",
+  "url": "https://example.com/team/app.git",
+  "state": "running",
+  "problem": null,
+  "skipped": [],
+  "failures": 0,
+  "last_try_at": 0,
+  "last_ok_at": null,
+  "created_at": <micros>,
+  "principal_id": "<row1>"
+}

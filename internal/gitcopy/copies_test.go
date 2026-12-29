@@ -195,11 +195,22 @@ func move(ref string, old, next format.ID) store.Move {
 	return m
 }
 
+// bring writes the objects of id into the copy and gives back the lock at once:
+// no repack runs beside it.
+func (e *served) bring(repo format.RowID, id format.ID) {
+	e.t.Helper()
+	release, err := e.c.Bring(bg, repo, false, id)
+	e.must(err)
+	if release != nil {
+		release()
+	}
+}
+
 // set moves one ref and brings the copy up to date, as land does.
 func (e *served) set(repo format.RowID, ref string, old, next format.ID) {
 	e.t.Helper()
 	if next != (format.ID{}) {
-		e.must(e.c.Bring(bg, repo, next))
+		e.bring(repo, next)
 	}
 	e.must(e.c.Sync(bg, repo, e.refs(repo, nil, move(ref, old, next))))
 }
@@ -262,7 +273,7 @@ func (e *served) annotated(repo format.RowID, name string, target format.ID) (id
 	id = format.ID{7, 7, 7}
 	e.exec(`INSERT INTO tags (pool_id, tag_id, git_id, changeset_id, tail, created_at) VALUES ($1,$2,$3,$4,$5,0)`,
 		pool[:], id[:], git[:], target[:], tail)
-	e.must(e.c.Bring(bg, repo, id))
+	e.bring(repo, id)
 	e.must(e.c.Sync(bg, repo, e.refs(repo, []format.ID{id}, move("refs/tags/"+name, format.ID{}, id))))
 	return id, git
 }
@@ -953,14 +964,14 @@ func TestCopyCrashChild(t *testing.T) {
 		_, err = c.Open(bg, repo)
 	case "land.objects_in_copy":
 		if _, err = c.Open(bg, repo); err == nil {
-			err = c.Bring(bg, repo, next)
+			_, err = c.Bring(bg, repo, false, next)
 		}
 	default:
 		if _, err = c.Open(bg, repo); err != nil {
 			break
 		}
 		// main moves, feat goes and feat/x comes: two transactions of git.
-		if err = c.Bring(bg, repo, next); err != nil {
+		if _, err = c.Bring(bg, repo, false, next); err != nil {
 			break
 		}
 		var out []store.Moved

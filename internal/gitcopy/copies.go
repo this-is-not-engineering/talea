@@ -26,10 +26,6 @@ import (
 // The git copies of the home (servers.md, "Opening the git copy"; events.md,
 // "Showing an event"). A copy is derived from the rows and can be rebuilt.
 //
-// shortcut: no maintenance lock, and a commit that is in the copy counts as
-// present even if no ref reaches it. Both matter only with a repack, which
-// deletes such objects: the repack job of step 4 must bring both.
-
 // Config is what the git side of one server needs.
 type Config struct {
 	DB      *db.DB
@@ -56,6 +52,7 @@ type Copies struct {
 	repos   map[format.RowID]*gitCopy
 	touched map[format.RowID]time.Time // when a token was last noted as used
 	blocked map[string]time.Time       // who has used up unknown_ids_per_day, and until when
+	push    receiver                   // receive.go
 }
 
 // gitCopy is what this process knows of one copy.
@@ -63,9 +60,12 @@ type gitCopy struct {
 	mu   sync.Mutex // the mutex of the repository in events.md
 	head string     // what HEAD was last set to
 
-	at    sync.Mutex // guards the two below; a writer of objects does not wait for mu
+	maint chan struct{} // the maintenance lock: holds one (maintain.go)
+
+	at    sync.Mutex // guards the three below; a writer of objects does not wait for mu
 	dir   string     // the git directory; "" while not open
 	epoch int64
+	runs  *sync.WaitGroup // of Reading
 }
 
 func (g *gitCopy) opened() (dir string, epoch int64) {
@@ -111,7 +111,7 @@ func (c *Copies) copyOf(repo format.RowID) *gitCopy {
 	defer c.mu.Unlock()
 	g := c.repos[repo]
 	if g == nil {
-		g = &gitCopy{}
+		g = &gitCopy{maint: make(chan struct{}, 1)}
 		c.repos[repo] = g
 	}
 	return g
@@ -122,7 +122,8 @@ func busy(format string, args ...any) error {
 }
 
 // with runs f under the mutex of the repository. f goes on if ctx ends first:
-// a move that happened must reach the copy, whoever asked for it.
+// a move that happened must reach the copy, whoever asked for it. If f finds
+// that it needs the maintenance lock, it runs again with it.
 func (c *Copies) with(ctx context.Context, repo format.RowID, f func(context.Context, *gitCopy) error) error {
 	c.mu.Lock()
 	if c.closed {
@@ -135,14 +136,24 @@ func (c *Copies) with(ctx context.Context, repo format.RowID, f func(context.Con
 	g := c.copyOf(repo)
 	go func() {
 		defer c.running.Done()
-		g.mu.Lock()
-		defer g.mu.Unlock()
-		defer func() {
-			if p := recover(); p != nil {
-				done <- fmt.Errorf("git copy of %s: panic: %v\n%s", repo, p, debug.Stack())
+		run := func(ctx context.Context) (err error) {
+			g.mu.Lock()
+			defer g.mu.Unlock()
+			defer func() {
+				if p := recover(); p != nil {
+					err = fmt.Errorf("git copy of %s: panic: %v\n%s", repo, p, debug.Stack())
+				}
+			}()
+			return f(ctx, g)
+		}
+		err := run(c.ctx)
+		if errors.Is(err, errNeedsLock) {
+			var release func()
+			if release, err = c.Maintenance(c.ctx, repo); err == nil {
+				err = run(context.WithValue(c.ctx, heldKey{}, true))
+				release()
 			}
-		}()
-		err := f(c.ctx, g)
+		}
 		if err != nil && c.ctx.Err() == nil {
 			c.Log.Error("git copy", "repo_id", repo.String(), "cause", err.Error())
 		}
@@ -186,26 +197,47 @@ func (c *Copies) Open(ctx context.Context, repo format.RowID) (string, error) {
 // Bring writes into the copy the git objects of ids, changesets or annotated
 // tags that the caller is about to point a ref at. It does nothing while the
 // copy is not open: opening derives what the rows have.
-func (c *Copies) Bring(ctx context.Context, repo format.RowID, ids ...format.ID) error {
+//
+// If the copy has one of the objects already and no ref reaches it, Bring takes
+// the maintenance lock and returns release, else release is nil. The caller
+// calls it when the ref is set in the copy, or when it gives up. held: the
+// caller has the lock already.
+func (c *Copies) Bring(ctx context.Context, repo format.RowID, held bool, ids ...format.ID) (release func(), err error) {
 	dir, _ := c.copyOf(repo).opened()
 	if dir == "" {
-		return nil
+		return nil, nil
 	}
 	pool, err := c.pool(ctx, repo)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	want := make([]format.GitID, len(ids))
 	for i, id := range ids {
 		if want[i], err = c.gitIDOf(ctx, pool, id); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	if err := c.derive(ctx, repo, pool, dir, want, false); err != nil {
-		return err
+	how := haveReached
+	if held {
+		how = haveLocked
+	}
+	err = c.derive(ctx, repo, pool, dir, want, how)
+	if errors.Is(err, errNeedsLock) {
+		wait, cancel := context.WithTimeout(ctx, bringWait)
+		defer cancel()
+		if release, err = c.Maintenance(wait, repo); err != nil {
+			return nil, err
+		}
+		err = c.derive(ctx, repo, pool, dir, want, haveLocked)
+	}
+	if err != nil {
+		if release != nil {
+			release()
+		}
+		return nil, err
 	}
 	fault.Point("land.objects_in_copy")
-	return nil
+	return release, nil
 }
 
 // adopt gives each copy the epoch of this start (servers.md, "Old git
@@ -317,6 +349,9 @@ func (c *Copies) open(ctx context.Context, g *gitCopy, repo format.RowID) error 
 		return err
 	}
 	g.set(dir, epoch)
+	if err := c.Store.RepackWeekly(ctx, repo); err != nil {
+		return err
+	}
 	info, err := c.info(ctx, repo)
 	if err != nil {
 		return err
@@ -369,7 +404,7 @@ func (c *Copies) build(ctx context.Context, repo format.RowID, final string, rem
 		want = append(want, id)
 		fmt.Fprintf(&set, "create %s %s\n", name, id)
 	}
-	if err := c.derive(ctx, repo, pool, dir, want, true); err != nil {
+	if err := c.derive(ctx, repo, pool, dir, want, haveNone); err != nil {
 		return err
 	}
 	if err := c.updateRefs(ctx, dir, set.Bytes()); err != nil {
@@ -449,6 +484,7 @@ func (c *Copies) sync(ctx context.Context, g *gitCopy, repo format.RowID, want i
 		shown := time.Now()
 		err = c.Store.ShowEvents(ctx, repo, epoch, last)
 		db.MoveSeconds.Since(shown, "show")
+		c.repackSoon(ctx, repo, dir)
 	}
 	if err != nil && ctx.Err() == nil {
 		// The copy may hold a part of the moves, or lack an object.
@@ -461,6 +497,9 @@ func (c *Copies) sync(ctx context.Context, g *gitCopy, repo format.RowID, want i
 // repair compares every branch and tag of the copy with the rows, writes what
 // is missing, sets what differs and shows the events.
 func (c *Copies) repair(ctx context.Context, dir string, epoch int64, repo format.RowID) error {
+	if err := dropRefLocks(dir); err != nil {
+		return busy("%w", err)
+	}
 	// The numbers before the refs: a later move stays hidden.
 	last, shown, _, err := c.Store.Hidden(ctx, repo)
 	if err != nil {
@@ -495,7 +534,11 @@ func (c *Copies) repair(ctx context.Context, dir string, epoch int64, repo forma
 		if err != nil {
 			return err
 		}
-		if err := c.derive(ctx, repo, pool, dir, want, false); err != nil {
+		how := haveReached
+		if ctx.Value(heldKey{}) != nil {
+			how = haveLocked
+		}
+		if err := c.derive(ctx, repo, pool, dir, want, how); err != nil {
 			return err
 		}
 	}
@@ -517,6 +560,9 @@ func (c *Copies) setHead(ctx context.Context, g *gitCopy, branch string) error {
 		return nil
 	}
 	dir, _ := g.opened()
+	if err := os.Remove(filepath.Join(dir, "HEAD.lock")); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return busy("%w", err)
+	}
 	err := Run(ctx, Command{GitDir: dir, Args: []string{"symbolic-ref", "HEAD", branch}, ExtraFiles: c.held()})
 	if err == nil {
 		g.head = branch

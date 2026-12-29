@@ -624,6 +624,66 @@ Source control server. repo is owner/name. rev is a branch, a tag or a changeset
   "name": "ref_list"
 }
 {
+  "description": "Create, move or delete a branch, or create a tag.",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "repo": {
+        "type": "string"
+      },
+      "ref": {
+        "type": "string",
+        "description": "full ref name; a name without refs/ is a branch"
+      },
+      "expect": {
+        "type": [
+          "null",
+          "string"
+        ],
+        "description": "full id that the ref has now; null to create it"
+      },
+      "to": {
+        "type": [
+          "null",
+          "string"
+        ],
+        "description": "revision that the ref shall have; null to delete it"
+      },
+      "force": {
+        "type": "boolean",
+        "description": "move to a changeset that does not contain the present one"
+      },
+      "tag": {
+        "type": [
+          "null",
+          "object"
+        ],
+        "properties": {
+          "message": {
+            "type": "string"
+          }
+        },
+        "description": "make an annotated tag",
+        "required": [
+          "message"
+        ],
+        "additionalProperties": false
+      },
+      "request_key": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo",
+      "ref",
+      "expect",
+      "to"
+    ],
+    "additionalProperties": false
+  },
+  "name": "ref_set"
+}
+{
   "description": "List the repositories you can read.",
   "inputSchema": {
     "type": "object",

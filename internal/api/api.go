@@ -53,6 +53,10 @@ type Config struct {
 	// Of the imports: the key of their credentials, and who takes a bundle.
 	CredentialKey []byte
 	Importer      *gitcopy.Importer // nil: no bundle is taken
+	// Of the follows: who asks a source for the first time, nil: none, and the
+	// public_url without a slash at its end, for the address of the hook.
+	Probe     func(context.Context, *access.Caller, string, *store.ImportCredential) (string, error)
+	PublicURL string
 }
 
 type api struct {

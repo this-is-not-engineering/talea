@@ -1,0 +1,17 @@
+POST /v1/ref_set
+{
+  "repo": "ana/app",
+  "ref": "main",
+  "expect": "<id1>",
+  "to": null
+}
+
+403
+Content-Type: application/json
+{
+  "error": {
+    "code": "denied",
+    "message": "refs/heads/main is the default branch and cannot be deleted",
+    "retry": false
+  }
+}

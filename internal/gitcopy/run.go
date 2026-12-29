@@ -39,6 +39,7 @@ type Command struct {
 	DataLimit  uint64        // RLIMIT_DATA, for a program that reads a pack from outside; 0 sets none
 	Timeout    time.Duration // 0: only the context
 	MaxOutput  int64         // bytes of standard output; 0: any number
+	Nice       int           // of the whole process group; 0: as this server
 }
 
 // Error is a git program that did not end well. It counts as "unavailable".
@@ -133,6 +134,10 @@ func Run(ctx context.Context, c Command) error {
 	db.GitProcesses.Add(1, service)
 	// git gets no byte of input before its limits are set.
 	limitErr := limit(cmd.Process.Pid, c.DataLimit)
+	if c.Nice != 0 {
+		// A lower priority is a courtesy: without it the work is the same.
+		syscall.Setpriority(syscall.PRIO_PGRP, cmd.Process.Pid, c.Nice)
+	}
 	if limitErr != nil {
 		cancel(limitErr)
 	}

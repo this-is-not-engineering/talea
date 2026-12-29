@@ -30,7 +30,9 @@ import (
 const (
 	listsAtOnce = 100
 	maxRequest  = 32 << 20 // of a fetch, after gzip
-	runLimit    = time.Hour
+	// Above this a request counts against git_at_once before it is read further.
+	smallRequest = 64 << 10
+	runLimit     = time.Hour
 )
 
 // Variables only for the tests.
@@ -55,6 +57,7 @@ var uploadSettings = []string{
 func (c *Copies) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /{owner}/{name}/info/refs", measured("git_refs", c.infoRefs))
 	mux.HandleFunc("POST /{owner}/{name}/git-upload-pack", measured("git_upload_pack", c.uploadPack))
+	mux.HandleFunc("POST /{owner}/{name}/git-receive-pack", measured("git_receive_pack", c.receivePack))
 }
 
 // measured counts the time and the bytes of one git request; log counts its
@@ -285,7 +288,7 @@ func (c *Copies) infoRefs(w http.ResponseWriter, r *http.Request) {
 	}
 	caller, repo, no := c.door(r)
 	if no == nil && service == "git-receive-pack" {
-		no = &refusal{status: http.StatusForbidden, text: "this server does not take pushes yet"}
+		no = c.mayPush(ctx, caller, repo)
 	}
 	if no == nil {
 		no = c.count(ctx, caller, r)
@@ -303,17 +306,22 @@ func (c *Copies) infoRefs(w http.ResponseWriter, r *http.Request) {
 	}
 	dir, err := c.ready(ctx, repo)
 	if err != nil {
+		db.GitRefused.Add(1, "behind")
 		refuse(busyRefusal(err))
 		return
 	}
-	protocol := r.Header.Get("Git-Protocol")
-	var first []byte
-	if protocol != "version=2" {
-		first = []byte(pkt("# service=git-upload-pack\n") + "0000")
+	if service == "git-receive-pack" {
+		err = c.advertisePush(w, r, dir)
+	} else {
+		protocol := r.Header.Get("Git-Protocol")
+		var first []byte
+		if protocol != "version=2" {
+			first = []byte(pkt("# service=git-upload-pack\n") + "0000")
+		}
+		w.Header().Set("Content-Type", "application/x-git-upload-pack-advertisement")
+		w.Header().Set("Cache-Control", "no-cache")
+		err = c.serve(w, r, first, protocol, nil, "--http-backend-info-refs", dir)
 	}
-	w.Header().Set("Content-Type", "application/x-git-upload-pack-advertisement")
-	w.Header().Set("Cache-Control", "no-cache")
-	err = c.serve(w, r, first, protocol, nil, "--http-backend-info-refs", dir)
 	switch {
 	case errors.Is(err, errAnswered):
 		panic(http.ErrAbortHandler)
@@ -344,7 +352,13 @@ func (c *Copies) uploadPack(w http.ResponseWriter, r *http.Request) {
 		refuse(no)
 		return
 	}
-	body, no := readRequest(w, r)
+	done := func() {}
+	defer func() { done() }()
+	body, no := readRequest(w, r, func() (no *refusal) {
+		// A count of its own: a running clone does not hold back a list of refs.
+		done, no = c.hold(ctx, caller, r, "git_large")
+		return no
+	})
 	if no != nil {
 		refuse(no)
 		return
@@ -358,34 +372,23 @@ func (c *Copies) uploadPack(w http.ResponseWriter, r *http.Request) {
 		refuse(&refusal{text: "this is not a fetch request", cause: err})
 		return
 	}
+	// git takes no id in a list of refs, and none is looked up without a slot.
+	if command == "ls-refs" && len(asked) > 0 {
+		refuse(&refusal{text: "this is not a fetch request"})
+		return
+	}
 	dir, err := c.ready(ctx, repo)
 	if err != nil {
+		db.GitRefused.Add(1, "behind")
 		refuse(busyRefusal(err))
 		return
 	}
-	wants, no := c.check(ctx, caller, r, repo, body, asked)
-	if no != nil {
-		refuse(no)
-		return
-	}
-	// A draft that somebody wants may exist only in the rows.
-	if len(wants) > 0 {
-		if err := c.derive(ctx, repo.Access.ID, repo.Pool, dir, wants, false); err != nil {
-			refuse(busyRefusal(err))
-			return
-		}
-	}
-	// A list of refs needs no slot; what makes a pack does.
+	// A list of refs needs no slot; what makes a pack does. It is taken before the
+	// ids are looked up, so that few requests cost the database at once.
 	if command != "ls-refs" {
-		budgets, err := c.budgets(ctx, caller, r, "git_at_once")
-		if err != nil {
-			refuse(busyRefusal(err))
-			return
-		}
-		done, ok := c.Limiter.Hold("git_at_once", budgets)
-		if !ok {
-			db.GitRefused.Add(1, "limit")
-			refuse(&refusal{text: "too many git operations at once for this account"})
+		done, no := c.hold(ctx, caller, r, "git_at_once")
+		if no != nil {
+			refuse(no)
 			return
 		}
 		defer done()
@@ -395,6 +398,20 @@ func (c *Copies) uploadPack(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		defer release()
+	}
+	// A repack does not prune what this run may still read.
+	defer c.Reading(repo.Access.ID)()
+	wants, no := c.check(ctx, caller, r, repo, body, asked)
+	if no != nil {
+		refuse(no)
+		return
+	}
+	// A draft that somebody wants may exist only in the rows.
+	if len(wants) > 0 {
+		if err := c.derive(ctx, repo.Access.ID, repo.Pool, dir, wants, haveAll); err != nil {
+			refuse(busyRefusal(err))
+			return
+		}
 	}
 	err = c.serve(w, r, nil, protocol, body, "--stateless-rpc", dir)
 	switch {
@@ -408,10 +425,25 @@ func (c *Copies) uploadPack(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// readRequest reads the whole request into memory and undoes gzip. After a
+// hold counts one run, as name, against the caller's git_at_once.
+func (c *Copies) hold(ctx context.Context, caller *access.Caller, r *http.Request, name string) (done func(), no *refusal) {
+	budgets, err := c.budgets(ctx, caller, r, "git_at_once")
+	if err != nil {
+		return func() {}, busyRefusal(err)
+	}
+	done, ok := c.Limiter.Hold(name, budgets)
+	if !ok {
+		db.GitRefused.Add(1, "limit")
+		return func() {}, &refusal{text: "too many git operations at once for this account"}
+	}
+	return done, nil
+}
+
+// readRequest reads the whole request into memory and undoes gzip. large is
+// asked before more than smallRequest bytes are kept. After a
 // failure the time limit stays, so that the rest of the request cannot hold the
 // connection.
-func readRequest(w http.ResponseWriter, r *http.Request) ([]byte, *refusal) {
+func readRequest(w http.ResponseWriter, r *http.Request, large func() *refusal) ([]byte, *refusal) {
 	rc := http.NewResponseController(w)
 	// The limit on the compressed bytes too: empty gzip members give no output.
 	var in io.Reader = &patient{http.MaxBytesReader(w, r.Body, maxRequest), rc}
@@ -433,10 +465,18 @@ func readRequest(w http.ResponseWriter, r *http.Request) ([]byte, *refusal) {
 	default:
 		return nil, bad(errors.New("unknown encoding"))
 	}
-	body, err := io.ReadAll(io.LimitReader(in, maxRequest+1))
+	var buf bytes.Buffer
+	_, err := buf.ReadFrom(io.LimitReader(in, smallRequest))
+	if err == nil && buf.Len() == smallRequest {
+		if no := large(); no != nil {
+			return nil, no
+		}
+		_, err = buf.ReadFrom(io.LimitReader(in, maxRequest+1-smallRequest))
+	}
 	if err != nil {
 		return nil, bad(err)
 	}
+	body := buf.Bytes()
 	if len(body) > maxRequest {
 		return nil, &refusal{text: "the request is too large"}
 	}

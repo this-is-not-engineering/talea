@@ -55,6 +55,15 @@ func historyTools() []*operation {
 				out, err := a.Store.RefList(ctx, c, in)
 				return refList(out), err
 			}).read().tool("List branches and tags."),
+		op("ref_set", func(in merge.RefSet) (string, []string) {
+			var revs []string
+			if in.To != nil {
+				revs = []string{*in.To}
+			}
+			return in.Repo, revs
+		}, func(ctx context.Context, a *api, c *access.Caller, in merge.RefSet) (merge.RefSetOutput, error) {
+			return a.merge.SetRef(ctx, c, in)
+		}).tool("Create, move or delete a branch, or create a tag."),
 	}
 }
 

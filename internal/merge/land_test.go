@@ -28,7 +28,7 @@ type gitCopies struct {
 	during  func() // runs in Bring: between the plan and the move
 }
 
-func (g *gitCopies) Bring(_ context.Context, _ format.RowID, ids ...format.ID) error {
+func (g *gitCopies) Bring(_ context.Context, _ format.RowID, _ bool, ids ...format.ID) (func(), error) {
 	g.mu.Lock()
 	g.brought = append(g.brought, ids...)
 	during := g.during
@@ -36,7 +36,7 @@ func (g *gitCopies) Bring(_ context.Context, _ format.RowID, ids ...format.ID) e
 	if during != nil {
 		during()
 	}
-	return nil
+	return nil, nil
 }
 
 func (g *gitCopies) Sync(ctx context.Context, repo format.RowID, _ int64) error {

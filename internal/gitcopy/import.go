@@ -149,9 +149,10 @@ func isBundle(path string) (bool, error) {
 
 // problem is why a run failed, as the report says it.
 type problem struct {
-	Reason string `json:"reason"`
-	Text   string `json:"text"`
-	Object string `json:"object,omitempty"`
+	Reason string   `json:"reason"`
+	Text   string   `json:"text"`
+	Object string   `json:"object,omitempty"`
+	Refs   []string `json:"refs,omitempty"` // of a follow that found commits which exist only here
 }
 
 func (p *problem) Error() string { return p.Reason + ": " + p.Text }
@@ -256,14 +257,19 @@ type importRun struct {
 	budgets []access.Budget
 	listed  []sourceRef // of the source before the fetch, without those skipped by name
 	report  importReport
+	release func()           // of the maintenance lock; nil: not held
+	follow  *store.FollowRow // nil: an import
 }
 
-// Run is the work of the job of one import (store.RunJob). An error puts the job
-// back; every other end is written into the row.
+// Run is the work of the job of one import or follow (store.RunJob). An error
+// puts the job back; every other end is written into the row.
 func (im *Importer) Run(ctx context.Context, j *store.Job) (time.Duration, error) {
 	mu, _ := im.runs.LoadOrStore(j.Repo, &sync.Mutex{})
 	mu.(*sync.Mutex).Lock()
 	defer mu.(*sync.Mutex).Unlock()
+	if j.Kind == "follow" {
+		return im.followJob(ctx, j)
+	}
 	row, err := im.Store.ImportRun(ctx, j.Repo)
 	if err != nil {
 		return 0, err
@@ -366,10 +372,16 @@ func (x *importRun) authorize(ctx context.Context) (c *access.Caller, repo *stor
 }
 
 func (x *importRun) check(tx *sql.Tx, ctx context.Context) error {
+	if x.follow != nil {
+		return store.FollowCheck(ctx, tx, x.j, x.follow.CreatedAt, x.epoch)
+	}
 	return store.ImportCheck(ctx, tx, x.j, x.row.StartedAt, x.epoch)
 }
 
 func (x *importRun) progress(ctx context.Context, phase string, done, total int) error {
+	if x.follow != nil {
+		return nil // shortcut: a follow shows no progress, only its report
+	}
 	return x.Store.ImportProgress(ctx, x.j, x.row.StartedAt, x.epoch, phase, int64(done), int64(total))
 }
 
@@ -433,19 +445,15 @@ func (x *importRun) run(ctx context.Context) (err error) {
 	if err := x.progress(ctx, "fetch", 0, 0); err != nil {
 		return err
 	}
-	ctx, end := context.WithCancelCause(ctx)
-	watched := make(chan struct{})
-	go func() {
-		defer close(watched)
-		x.watch(ctx, end)
-	}()
+	ctx, stop := x.watched(ctx)
+	defer stop(&err)
+
+	// A repack that prunes waits: git borrows from the copy during the fetch.
+	defer x.Reading(x.j.Repo)()
 	defer func() {
-		// What the watcher saw is why the steps failed.
-		if cause := context.Cause(ctx); err != nil && cause != nil && !errors.Is(cause, context.Canceled) {
-			err = cause
+		if x.release != nil {
+			x.release()
 		}
-		end(nil)
-		<-watched
 	}()
 
 	started := time.Now()
@@ -496,15 +504,7 @@ func (x *importRun) run(ctx context.Context) (err error) {
 	var take []sourceRef // the refs that may move
 	if found != nil {
 		x.report.Seconds.Fetch = seconds(started)
-		ids = map[format.GitID]format.ID{}
-		for _, r := range listed {
-			f := found[r.id]
-			if f.Kind == "commit" || f.Kind == "tag" && strings.HasPrefix(r.name, "refs/tags/") {
-				ids[r.id], take = f.ID, append(take, r)
-			} else {
-				x.report.Skipped = append(x.report.Skipped, skippedRef{r.name, r.id.String(), "target"})
-			}
-		}
+		ids, take = x.taken(listed, found)
 	} else if ids, take, err = x.load(ctx, started); err != nil {
 		return err
 	}
@@ -516,9 +516,10 @@ func (x *importRun) run(ctx context.Context) (err error) {
 	if err := x.move(ctx, take, ids); err != nil {
 		return err
 	}
-	if err := x.Sync(ctx, x.j.Repo, math.MaxInt64); err != nil {
+	if err := x.syncHeld(ctx, x.j.Repo, math.MaxInt64); err != nil {
 		return err
 	}
+	x.release()
 	x.report.Seconds.Refs = seconds(started)
 
 	x.report.Result = "done"
@@ -530,11 +531,49 @@ func (x *importRun) run(ctx context.Context) (err error) {
 		return err
 	}
 	x.cleanup(ctx, x.j.Repo, x.row)
-	// shortcut: no job repack and no job snapshot yet; step 4 builds them.
+	// The full repack makes the bitmap, and it is due at once.
+	if err := os.Remove(filepath.Join(x.base, lastFull)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		x.Log.Warn("ask for a repack", "cause", err.Error())
+	} else if err := x.Store.RepackDue(ctx, x.j.Repo); err != nil {
+		x.Log.Warn("ask for a repack", "cause", err.Error())
+	}
 	if err := x.Store.Analyze(ctx); err != nil {
 		x.Log.Warn("analyze after an import", "cause", err.Error())
 	}
 	return nil
+}
+
+// watched ends the context when the watcher says so. The caller defers stop with
+// its error.
+func (x *importRun) watched(ctx context.Context) (context.Context, func(*error)) {
+	ctx, end := context.WithCancelCause(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		x.watch(ctx, end)
+	}()
+	return ctx, func(err *error) {
+		// What the watcher saw is why the steps failed.
+		if cause := context.Cause(ctx); *err != nil && cause != nil && !errors.Is(cause, context.Canceled) {
+			*err = cause
+		}
+		end(nil)
+		<-done
+	}
+}
+
+// taken gives the refs that may move, of a list whose objects the refs here reach.
+func (x *importRun) taken(listed []sourceRef, found map[format.GitID]store.GitFound) (ids map[format.GitID]format.ID, take []sourceRef) {
+	ids = map[format.GitID]format.ID{}
+	for _, r := range listed {
+		f := found[r.id]
+		if f.Kind == "commit" || f.Kind == "tag" && strings.HasPrefix(r.name, "refs/tags/") {
+			ids[r.id], take = f.ID, append(take, r)
+		} else {
+			x.report.Skipped = append(x.report.Skipped, skippedRef{r.name, r.id.String(), "target"})
+		}
+	}
+	return ids, take
 }
 
 func seconds(since time.Time) int64 { return int64(time.Since(since).Round(time.Second) / time.Second) }
@@ -723,6 +762,9 @@ func (x *importRun) load(ctx context.Context, started time.Time) (map[format.Git
 		}
 		return no[r.id]
 	})
+	if err := x.lock(ctx); err != nil {
+		return nil, nil, err
+	}
 	if err := x.give(); err != nil {
 		return nil, nil, err
 	}
@@ -1054,10 +1096,16 @@ func (x *importRun) convert(ctx context.Context, brought, tips []format.GitID) (
 	return ids, report, err
 }
 
+// lock takes the maintenance lock, if the run has not got it. It is held until
+// the copy has the refs.
+func (x *importRun) lock(ctx context.Context) (err error) {
+	if x.release == nil {
+		x.release, err = x.Maintenance(ctx, x.j.Repo)
+	}
+	return err
+}
+
 // give is step 7: the packs of staging go into the git copy.
-//
-// shortcut: no maintenance lock. The repack of step 4 must bring it, and the run
-// must hold it from here until the copy has the refs.
 func (x *importRun) give() error {
 	indexes, err := filepath.Glob(filepath.Join(x.staging, "objects", "pack", "*.idx"))
 	if err != nil {
@@ -1106,6 +1154,10 @@ var jobVias = map[string]bool{"import": true, "follow": true, "fork": true}
 // move is steps 8 and 9.
 func (x *importRun) move(ctx context.Context, refs []sourceRef, ids map[format.GitID]format.ID) error {
 	fault.Point("import.before_refs")
+	// Also without new packs: what a ref reached may have no ref by now.
+	if err := x.lock(ctx); err != nil {
+		return err
+	}
 	_, repo, err := x.authorize(ctx)
 	if err != nil {
 		return err

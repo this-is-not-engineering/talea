@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"maps"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/this-is-not-engineering/talea/internal/access"
 	"github.com/this-is-not-engineering/talea/internal/db"
+	"github.com/this-is-not-engineering/talea/internal/store"
 )
 
 func fuzzEnv(f *testing.F) *env {
@@ -45,6 +47,9 @@ func serve(e *env, path, body string) *httptest.ResponseRecorder {
 func FuzzRequest(f *testing.F) {
 	e := fuzzEnv(f)
 	e.seed("private")
+	e.a.Probe = func(_ context.Context, _ *access.Caller, url string, _ *store.ImportCredential) (string, error) {
+		return url, nil
+	}
 	for _, o := range operations() {
 		// The seeds do not lock ana out for the ones that follow.
 		body := strings.ReplaceAll(strings.ReplaceAll(inputs[o.name], "$R", "ana/app"), `"name":"calls_per_minute"`, `"name":"open_drafts"`)

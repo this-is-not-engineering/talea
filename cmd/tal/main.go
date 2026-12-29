@@ -14,6 +14,7 @@ import (
 	"syscall"
 
 	"github.com/this-is-not-engineering/talea/internal/db"
+	"github.com/this-is-not-engineering/talea/internal/gitcopy"
 	"github.com/this-is-not-engineering/talea/internal/server"
 	"github.com/this-is-not-engineering/talea/internal/store"
 )
@@ -41,6 +42,7 @@ With TAL_SERVER and TAL_TOKEN:
   diff <repo> <rev> [--base <rev>] [--merge-base] [--glob <glob>] [--stat] [--json]
   land <repo> <changeset> [--to <branch>] [--how rebase|exact] [--dry-run] [--json]
   import <url|directory|bundle> <repo> [--json]
+  import --follow <url> <repo> [--json]
   import --stop <repo>
   ssh-key add <file.pub> [--label <text>] [--days <n>] [--json]
   ssh-key list [<account>] [--json]
@@ -51,6 +53,10 @@ With TAL_SERVER and TAL_TOKEN:
 `
 
 func main() {
+	// Started by git through a link in data_dir/hooks (servers.md).
+	if gitcopy.IsHook(os.Args[0]) {
+		os.Exit(gitcopy.RunHook(os.Args[0], os.Stdin, os.Stdout, os.Stderr))
+	}
 	ctx := context.Background()
 	// tal mcp waits in a read of stdin, which no context ends: there a signal has
 	// its usual effect.

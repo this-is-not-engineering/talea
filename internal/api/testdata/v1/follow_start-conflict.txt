@@ -1,0 +1,20 @@
+POST /v1/follow_start
+{
+  "repo": "ana/followed",
+  "direction": "in",
+  "url": "https://example.com/team/app",
+  "credential": {
+    "user": "ana",
+    "password": "not in any answer"
+  }
+}
+
+409
+Content-Type: application/json
+{
+  "error": {
+    "code": "conflict",
+    "message": "this repository follows already: follow_stop ends that",
+    "retry": false
+  }
+}

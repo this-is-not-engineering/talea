@@ -23,6 +23,7 @@ import (
 	"github.com/this-is-not-engineering/talea/internal/db"
 	"github.com/this-is-not-engineering/talea/internal/format"
 	"github.com/this-is-not-engineering/talea/internal/gitcopy"
+	"github.com/this-is-not-engineering/talea/internal/merge"
 	"github.com/this-is-not-engineering/talea/internal/store"
 )
 
@@ -118,14 +119,21 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger, listening func(net.
 	if err != nil {
 		return err
 	}
+	landing := merge.New(d, st, limiter, key)
+	landing.AtHome(s.id, copies)
+	copies.LandWith(landPushed(landing))
+	if err := copies.Hooks(); err != nil {
+		return err
+	}
 	mux := http.NewServeMux()
 	copies.Register(mux)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { answer(w, true) })
 	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) { answer(w, s.ready(r.Context())) })
 	mux.HandleFunc("GET /v1/signing_keys", signingKeys(d, limiter, cfg.Host(), log))
 	mux.Handle("/", api.New(api.Config{DB: d, Store: st, Limiter: limiter, Key: key, Server: s.id, DataDir: cfg.DataDir, Log: log,
-		Copies: copies, CredentialKey: credentials, Importer: imports}))
-	web := &http.Server{Handler: cfg.withCallerAddr(mux), ReadHeaderTimeout: 10 * time.Second,
+		Copies: copies, CredentialKey: credentials, Importer: imports, Probe: imports.Probe,
+		PublicURL: strings.TrimSuffix(cfg.PublicURL, "/")}))
+	web := &http.Server{Handler: cfg.withCallerAddr(withFollowHook(mux, followHook(d, st, limiter, log))), ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout: time.Minute, // an upload moves it with each read
 		IdleTimeout: 2 * time.Minute, ErrorLog: slog.NewLogLogger(log.Handler(), slog.LevelWarn)}
 
@@ -147,7 +155,11 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger, listening func(net.
 	jobs, stopJobs := context.WithCancel(run)
 	defer stopJobs()
 	jobsDone, leaseDone := make(chan struct{}), make(chan struct{})
-	go func() { defer close(jobsDone); defer loseChecks(jobs, st, s.leased, log)(); runJobs(jobs, st, imports.Run, s.leased, log) }()
+	go func() {
+		defer close(jobsDone)
+		defer loseChecks(jobs, st, s.leased, log)()
+		runJobs(jobs, st, imports.Run, copies.Repack, s.leased, log)
+	}()
 	// After the homes are taken: the copies of this server that lack a move.
 	keptDone := make(chan struct{})
 	go func() { defer close(keptDone); copies.KeepCurrent(jobs) }()

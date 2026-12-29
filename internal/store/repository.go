@@ -33,6 +33,8 @@ type Repository struct {
 	// Only repo_get fills the two below.
 	ForkedFrom  string `json:"forked_from,omitempty"`  // if the caller can read the source
 	StoredBytes *int64 `json:"stored_bytes,omitempty"` // of the pool, for who administers
+	// Of repo_get too.
+	Follow *FollowState `json:"follow,omitempty"`
 }
 
 func (r repoRow) public() Repository {
@@ -169,6 +171,12 @@ func (s *Store) RepoGet(ctx context.Context, c *access.Caller, in RepoGetInput) 
 			return err
 		}
 		out = r.public()
+		switch f, err := readFollow(ctx, tx, r.Access.ID); {
+		case err == nil:
+			out.Follow = &FollowState{f.Direction, f.State, f.LastOKAt}
+		case !errors.Is(err, sql.ErrNoRows):
+			return err
+		}
 		if r.Access.ForkedFrom != nil {
 			source, err := findRepo(ctx, tx, r.Access.ForkedFrom.String())
 			switch {

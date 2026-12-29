@@ -53,6 +53,81 @@ func (c *Copies) gitIDOf(ctx context.Context, pool format.RowID, id format.ID) (
 	return tag.Git, nil
 }
 
+// presence says what of the copy a write may rely on.
+type presence int
+
+const (
+	haveNone    presence = iota // the copy has nothing, so it is not asked
+	haveAll                     // what it has is enough: no ref is set to it
+	haveReached                 // a ref will be set: only what a ref reaches counts
+	haveLocked                  // as kept, and the caller holds the maintenance lock
+)
+
+// reached gives those commits of ids that a ref of the copy reaches, and says
+// whether the copy has one of the others. A repack may delete that one.
+func reached(ctx context.Context, dir string, ids []format.GitID) (out map[format.GitID]bool, others bool, err error) {
+	out, err = present(ctx, dir, ids)
+	if err != nil || len(out) == 0 {
+		return out, false, err
+	}
+	refs, err := refValues(ctx, dir)
+	if err != nil {
+		return nil, false, err
+	}
+	var ask strings.Builder
+	for id := range out {
+		if !refs[id] {
+			ask.WriteString(id.String() + "\n")
+		}
+	}
+	if ask.Len() == 0 {
+		return out, false, nil
+	}
+	var list bytes.Buffer
+	if err := Run(ctx, Command{GitDir: dir, Args: []string{"rev-list", "--stdin", "--not", "--all"},
+		Stdin: strings.NewReader(ask.String()), Stdout: &list}); err != nil {
+		if ctx.Err() != nil {
+			return nil, false, err
+		}
+		// An object below one of them is gone: none of them counts.
+		for id := range out {
+			if !refs[id] {
+				delete(out, id)
+				others = true
+			}
+		}
+		return out, others, nil
+	}
+	for line := range strings.Lines(list.String()) {
+		var id format.GitID
+		if err := id.UnmarshalText([]byte(strings.TrimSuffix(line, "\n"))); err != nil {
+			return nil, false, unavailable(err)
+		}
+		if out[id] {
+			delete(out, id)
+			others = true
+		}
+	}
+	return out, others, nil
+}
+
+// refValues are the objects that the refs of the copy name.
+func refValues(ctx context.Context, dir string) (map[format.GitID]bool, error) {
+	var out bytes.Buffer
+	if err := Run(ctx, Command{GitDir: dir, Args: []string{"for-each-ref", "--format=%(objectname)"}, Stdout: &out}); err != nil {
+		return nil, err
+	}
+	refs := map[format.GitID]bool{}
+	for line := range strings.Lines(out.String()) {
+		var id format.GitID
+		if err := id.UnmarshalText([]byte(strings.TrimSuffix(line, "\n"))); err != nil {
+			return nil, unavailable(err)
+		}
+		refs[id] = true
+	}
+	return refs, nil
+}
+
 // present asks the copy which of these objects it has. A commit that it has
 // came in one pack with all that it needs.
 func present(ctx context.Context, dir string, ids []format.GitID) (map[format.GitID]bool, error) {
@@ -87,21 +162,28 @@ type deriver struct {
 	repo, pool format.RowID
 	commits    map[format.ID]*store.GitCommit // rows read
 	done       map[format.GitID]bool          // trees and blobs written
-	add        Add                            // of the pack that is being written
+	how        presence
+	add        Add // of the pack that is being written
 }
 
 // derive writes into the copy at dir what it lacks of the objects that the
 // rows know under these git ids, and what they need. The caller knows that the
-// repository may show them. fresh: the copy has nothing, so it is not asked.
-func (c *Copies) derive(ctx context.Context, repo, pool format.RowID, dir string, ids []format.GitID, fresh bool) error {
+// repository may show them. With haveReached it answers errNeedsLock, and has written
+// nothing, if the copy has one of the objects and no ref reaches it.
+func (c *Copies) derive(ctx context.Context, repo, pool format.RowID, dir string, ids []format.GitID, how presence) error {
 	have := map[format.GitID]bool{}
-	if !fresh {
-		var err error
-		if have, err = present(ctx, dir, ids); err != nil {
-			return err
-		}
+	var err error
+	switch how {
+	case haveAll:
+		have, err = present(ctx, dir, ids)
+	case haveReached, haveLocked:
+		// The commits among the others are asked about below.
+		have, err = refValues(ctx, dir)
 	}
-	d := &deriver{c: c, ctx: ctx, repo: repo, pool: pool, commits: map[format.ID]*store.GitCommit{}, done: map[format.GitID]bool{}}
+	if err != nil {
+		return err
+	}
+	d := &deriver{c: c, ctx: ctx, repo: repo, pool: pool, commits: map[format.ID]*store.GitCommit{}, done: map[format.GitID]bool{}, how: how}
 	var roots []format.ID
 	var tags []tagOf
 	var others []func() error // files and directories that were asked for
@@ -134,7 +216,20 @@ func (c *Copies) derive(ctx context.Context, repo, pool format.RowID, dir string
 			others = append(others, func() error { return d.blob(id, git) })
 		}
 	}
-	order, err := d.missing(dir, roots, fresh)
+	if how == haveReached && len(tags) > 0 {
+		list := make([]format.GitID, len(tags))
+		for i, t := range tags {
+			list[i] = t.Git
+		}
+		old, err := present(ctx, dir, list)
+		if err != nil {
+			return err
+		}
+		if len(old) > 0 {
+			return errNeedsLock
+		}
+	}
+	order, err := d.missing(dir, roots)
 	if err != nil {
 		return err
 	}
@@ -183,12 +278,12 @@ func (d *deriver) row(id format.ID) (*store.GitCommit, error) {
 	return c, err
 }
 
-// missing walks the parents in the rows down to commits that the copy has. It
-// gives the others, each after its parents.
+// missing walks the parents in the rows down to commits that the copy has, as
+// far as d.how counts them. It gives the others, each after its parents.
 //
 // shortcut: one git process for each step of the walk, so as many as a branch
 // has new commits. One cat-file that stays open when long branches are common.
-func (d *deriver) missing(dir string, roots []format.ID, fresh bool) ([]*store.GitCommit, error) {
+func (d *deriver) missing(dir string, roots []format.ID) ([]*store.GitCommit, error) {
 	lacks := map[format.ID]bool{}
 	seen := map[format.ID]bool{}
 	for level := roots; len(level) > 0; {
@@ -206,11 +301,20 @@ func (d *deriver) missing(dir string, roots []format.ID, fresh bool) ([]*store.G
 			rows, ids = append(rows, row), append(ids, row.Git)
 		}
 		have := map[format.GitID]bool{}
-		if !fresh && len(ids) > 0 {
-			var err error
-			if have, err = present(d.ctx, dir, ids); err != nil {
-				return nil, err
+		var err error
+		switch {
+		case len(ids) == 0 || d.how == haveNone:
+		case d.how == haveAll:
+			have, err = present(d.ctx, dir, ids)
+		default:
+			var others bool
+			have, others, err = reached(d.ctx, dir, ids)
+			if err == nil && others && d.how == haveReached {
+				err = errNeedsLock
 			}
+		}
+		if err != nil {
+			return nil, err
 		}
 		level = nil
 		for _, row := range rows {

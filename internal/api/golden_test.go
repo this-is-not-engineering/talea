@@ -3,6 +3,7 @@ package api
 import (
 	"archive/tar"
 	"bytes"
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -14,6 +15,9 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/this-is-not-engineering/talea/internal/access"
+	"github.com/this-is-not-engineering/talea/internal/store"
 )
 
 var update = flag.Bool("update", false, "write the golden files in testdata/")
@@ -53,8 +57,8 @@ func scrub(s string) string {
 		})
 	}
 	for _, r := range []struct{ pattern, with string }{
-		{`\b\d{16}\b`, "<micros>"},
 		{`\b[0-9a-f]{16}  `, "<short>  "},
+		{`\b\d{16}\b`, "<micros>"},
 		{`(changeset )[0-9a-f]{12}\b`, "${1}<short>"},
 		{`\b1[6-9]\d{8}\b`, "<seconds>"},
 		{`\d{4}-\d{2}-\d{2}T[0-9:.]+(Z|[+-]\d\d:\d\d)`, "<time>"},
@@ -64,6 +68,7 @@ func scrub(s string) string {
 		{`(more: cursor )\S+`, "${1}<cursor>"},
 		{`("retry_after_ms": ?)\d+`, "${1}<ms>"},
 		{`(Retry-After: )\d+`, "${1}<s>"},
+		{`(/hooks/follow/)[A-Za-z0-9_-]{43}`, "${1}<hook>"},
 		{`a{100,}`, "<many a>"},
 	} {
 		s = regexp.MustCompile(r.pattern).ReplaceAllString(s, r.with)
@@ -204,6 +209,10 @@ func TestGolden(t *testing.T) {
 			door("blame", e.ana, "blame", `{"repo":"ana/app","path":"a.txt"}`)
 			door("search", e.ana, "search", `{"repo":"ana/app","pattern":"o.e"}`)
 			door("ref_list", e.ana, "ref_list", `{"repo":"ana/app","contains":"$base"}`)
+			door("ref_set-absent", e.ana, "ref_set", `{"repo":"ana/app","ref":"topic","expect":null,"to":null}`)
+			door("error-ref-moved", e.ana, "ref_set", `{"repo":"ana/app","ref":"main","expect":null,"to":"$left"}`)
+			door("error-ref-default", e.ana, "ref_set", `{"repo":"ana/app","ref":"main","expect":"$left","to":null}`)
+			door("error-ref-to", e.ana, "ref_set", `{"repo":"ana/app","ref":"topic","expect":null,"to":"nowhere"}`)
 			door("changeset_combine", e.ana, "changeset_combine",
 				`{"repo":"ana/app","how":"rebase","source":"$right","onto":"main","resolve":[{"path":"a.txt","take":"change"}]}`)
 			door("error-land-conflict", e.ana, "land", `{"repo":"ana/app","ref":"main","source":"$right"}`)
@@ -212,6 +221,10 @@ func TestGolden(t *testing.T) {
 		v1("ancestry", e.ana, "ancestry", `{"repo":"ana/app","a":"$left","b":"$right"}`)
 		v1("ref_log", e.ana, "ref_log", `{"repo":"ana/app","ref":"refs/heads/main"}`)
 		v1("events", e.ana, "events", `{"repo":"ana/app","limit":3}`)
+		v1("ref_set", e.ana, "ref_set", `{"repo":"ana/app","ref":"topic","expect":null,"to":"$tip"}`)
+		call("ref_set", e.ana, "ref_set", `{"repo":"ana/app","ref":"refs/heads/topic2","expect":null,"to":"$tip"}`)
+		v1("ref_set-delete", e.ana, "ref_set", `{"repo":"ana/app","ref":"topic","expect":"$tip","to":null}`)
+		call("ref_set-delete", e.ana, "ref_set", `{"repo":"ana/app","ref":"refs/heads/topic2","expect":"$tip","to":null}`)
 		v1("rule_set", e.ana, "rule_set", `{"repo":"ana/app","ref":"refs/heads/main","check":"test"}`)
 		v1("rule_list", e.ana, "rule_list", `{"repo":"ana/app"}`)
 		var next struct {
@@ -318,6 +331,23 @@ func TestGolden(t *testing.T) {
 			"credential":{"user":"ana","password":"not in any answer"}}`)
 		v1("import_get", e.ana, "import_get", `{"repo":"ana/imported"}`)
 		v1("import_stop", e.ana, "import_stop", `{"repo":"ana/imported"}`)
+
+		// The source is not asked in this test.
+		v1("repo_create-follow", e.ana, "repo_create", `{"repo":"ana/followed"}`)
+		const followed = `{"repo":"ana/followed","direction":"in","url":"https://example.com/team/app",
+			"credential":{"user":"ana","password":"not in any answer"}}`
+		v1("follow_start-unavailable", e.ana, "follow_start", followed)
+		e.a.PublicURL = "https://tal.example"
+		e.a.Probe = func(_ context.Context, _ *access.Caller, url string, _ *store.ImportCredential) (string, error) {
+			return url + ".git", nil
+		}
+		v1("follow_start", e.ana, "follow_start", followed)
+		v1("follow_start-conflict", e.ana, "follow_start", followed)
+		v1("follow_get", e.ana, "follow_get", `{"repo":"ana/followed"}`)
+		v1("repo_get-follow", e.ana, "repo_get", `{"repo":"ana/followed"}`)
+		v1("follow_run", e.ana, "follow_run", `{"repo":"ana/followed"}`)
+		v1("follow_stop", e.ana, "follow_stop", `{"repo":"ana/followed"}`)
+		v1("follow_get-not_found", e.ana, "follow_get", `{"repo":"ana/followed"}`)
 
 		// The bytes of every file go away: nothing about the disk reaches the caller.
 		e.must(filepath.WalkDir(e.dir, func(path string, d fs.DirEntry, err error) error {

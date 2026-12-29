@@ -40,14 +40,12 @@ var ErrBehind = errors.New("behind")
 
 // GitCopy is what land needs of the git copies of this server;
 // *gitcopy.Copies is one.
-//
-// shortcut: no maintenance lock (merging.md, "How land works", step 7). It
-// matters only with a repack; the repack job of step 4 must bring it here and
-// in the copies.
 type GitCopy interface {
 	// Bring writes into the copy the git objects of ids and of their ancestors.
-	// A copy that is absent or closed is no error: nothing is written.
-	Bring(ctx context.Context, repo format.RowID, ids ...format.ID) error
+	// A copy that is absent or closed is no error: nothing is written. If Bring
+	// took the maintenance lock (merging.md, "How land works", step 7), release
+	// gives it back, else it is nil. held says that the caller has it already.
+	Bring(ctx context.Context, repo format.RowID, held bool, ids ...format.ID) (release func(), err error)
 	// Sync is syncCopy(repo, eventNo) of events.md. When ctx ends first it goes
 	// on, and returns an error: the copy does not show the move yet.
 	Sync(ctx context.Context, repo format.RowID, eventNo int64) error
@@ -149,6 +147,7 @@ type lander struct {
 	o      Options
 	left   time.Duration // of combineTime, for all plans together
 	out    LandOutput
+	held   []func() // releases of the maintenance lock, until the call ends
 }
 
 // Land puts source, and what is below it and not on the branch yet, on a
@@ -188,6 +187,9 @@ func (m *Merger) Land(ctx context.Context, c *access.Caller, in Land) (out LandO
 	defer func() {
 		if err != nil {
 			l.out.Cleanup()
+		}
+		for _, release := range l.held {
+			release()
 		}
 	}()
 
@@ -378,10 +380,13 @@ func (l *lander) attempt(ctx context.Context) error {
 		// git refuses a branch whose commit is not in the copy.
 		if l.m.copies != nil && (tip == nil || head != *tip) {
 			start := time.Now()
-			err := l.m.copies.Bring(ctx, repo.Access.ID, head)
+			release, err := l.m.copies.Bring(ctx, repo.Access.ID, len(l.held) > 0, head)
 			db.MoveSeconds.Since(start, "objects")
 			if err != nil {
 				return err
+			}
+			if release != nil {
+				l.held = append(l.held, release)
 			}
 		}
 		start := time.Now()
@@ -394,6 +399,8 @@ func (l *lander) attempt(ctx context.Context) error {
 			}
 			return moveRefusal(err, candidate)
 		}
+		// The move is committed: a caller that goes away now changes nothing.
+		ctx = context.WithoutCancel(ctx)
 		if l.in.RequestKey != "" {
 			// A call with the same key may have moved first, on another server.
 			e, err := l.m.store.Requested(ctx, repo.Access.ID, l.c, l.in.RequestKey, ref)
@@ -688,7 +695,9 @@ func moveRefusal(err error, candidate format.ID) error {
 		if candidate != (format.ID{}) {
 			details["candidate"] = candidate
 		}
-		message += "; wait for them with check_list, then call land again with the same source"
+		message += "; " + refused.NextStep()
 	}
-	return refuse(refused.Code, details, "%s", message)
+	out := refuse(refused.Code, details, "%s", message)
+	out.GitLines = refused.CheckLines()
+	return out
 }

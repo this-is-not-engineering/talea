@@ -55,7 +55,9 @@ var testServer = format.RowID{1}
 // move at once. The git side is tested in gitcopy and in cmd/tal.
 type shownCopy struct{ s *store.Store }
 
-func (shownCopy) Bring(context.Context, format.RowID, ...format.ID) error { return nil }
+func (shownCopy) Bring(context.Context, format.RowID, bool, ...format.ID) (func(), error) {
+	return nil, nil
+}
 
 func (c shownCopy) Sync(ctx context.Context, repo format.RowID, _ int64) error {
 	epoch, err := c.s.Epoch(ctx, repo, testServer)

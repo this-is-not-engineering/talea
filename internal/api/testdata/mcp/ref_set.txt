@@ -1,0 +1,10 @@
+tools/call ref_set
+{
+  "repo": "ana/app",
+  "ref": "refs/heads/topic2",
+  "expect": null,
+  "to": "<id1>"
+}
+
+200 isError=false
+== created refs/heads/topic2 at <id1>

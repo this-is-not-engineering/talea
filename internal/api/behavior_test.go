@@ -37,6 +37,13 @@ var inputs = map[string]string{
 	"import_start":       `{"repo":"$R","url":"https://example.com/a.git"}`,
 	"import_get":         `{"repo":"$R"}`,
 	"import_stop":        `{"repo":"$R"}`,
+	"follow_start":       `{"repo":"$R","direction":"in","url":"https://example.com/a.git"}`,
+	"follow_get":         `{"repo":"$R"}`,
+	"follow_run":         `{"repo":"$R"}`,
+	"follow_stop":        `{"repo":"$R"}`,
+	"check_set":          `{"repo":"$R","changeset_id":"0000000000000000000000000000000000000000000000000000000000000000","name":"test","state":"requested"}`,
+	"check_list":         `{"repo":"$R","rev":"main"}`,
+	"claim":              `{"name":"test","minutes":10}`,
 	"whoami":             `{"repo":"$R"}`,
 	"token_create":       `{"scope":[{"in":["$R"],"rights":["read"]}],"label":"l","seconds":60}`,
 	"token_list":         `{"principal":"ana"}`,
@@ -55,6 +62,7 @@ var inputs = map[string]string{
 	"land":               `{"repo":"$R","ref":"main","source":"0000000000000000000000000000000000000000000000000000000000000000"}`,
 	"changeset_combine":  `{"repo":"$R","how":"rebase","source":"0000000000000000000000000000000000000000000000000000000000000000","onto":"main"}`,
 	"ref_list":           `{"repo":"$R"}`,
+	"ref_set":            `{"repo":"$R","ref":"topic","expect":null,"to":"main"}`,
 	"ancestry":           `{"repo":"$R","a":"main","b":"main"}`,
 	"ref_log":            `{"repo":"$R"}`,
 	"rule_set":           `{"repo":"$R","ref":"refs/heads/main","protect":true}`,
@@ -564,7 +572,7 @@ func TestAgent(t *testing.T) {
 		}
 		tools, err := session.ListTools(ctx, nil)
 		e.must(err)
-		if len(tools.Tools) != 12 {
+		if len(tools.Tools) != 15 {
 			t.Errorf("%d tools", len(tools.Tools))
 		}
 		call := func(name string, arguments obj) (string, bool) {
