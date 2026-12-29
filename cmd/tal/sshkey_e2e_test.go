@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/ed25519"
@@ -19,6 +20,14 @@ import (
 	"github.com/this-is-not-engineering/talea/internal/taltest"
 )
 
+// publicHere makes public_url the loopback address that the commands call.
+func publicHere(t *testing.T, in installation) {
+	t.Helper()
+	b, err := os.ReadFile(in.config)
+	must(t, err)
+	must(t, os.WriteFile(in.config, bytes.Replace(b, []byte(`"https://tal.example"`), []byte(`"http://127.0.0.1"`), 1), 0o600))
+}
+
 // Key files in the form that ssh-keygen writes, through the real program.
 func TestSSHKeyEndToEnd(t *testing.T) {
 	taltest.EachDB(t, func(t *testing.T, dsn string) {
@@ -27,6 +36,8 @@ func TestSSHKeyEndToEnd(t *testing.T) {
 			database = dsn
 		}
 		in := install(t, database)
+		// The proof names the host of public_url: here the address of the server.
+		publicHere(t, in)
 		admin := strings.TrimSpace(ok(t, nil, "admin", "init", "--config", in.config, "--name", "ana"))
 		server := serve(t, in.config)
 		env := []string{"TAL_SERVER=" + server.url, "TAL_TOKEN=" + admin}

@@ -6491,12 +6491,16 @@
                   },
                   "seconds": {
                     "type": "integer"
+                  },
+                  "proof": {
+                    "type": "string"
                   }
                 },
                 "required": [
                   "public_key",
                   "label",
-                  "seconds"
+                  "seconds",
+                  "proof"
                 ],
                 "additionalProperties": false
               }

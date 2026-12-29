@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -16,8 +17,11 @@ import (
 	"strings"
 	"testing"
 
+	"golang.org/x/crypto/ssh"
+
 	"github.com/this-is-not-engineering/talea/internal/access"
 	"github.com/this-is-not-engineering/talea/internal/store"
+	"github.com/this-is-not-engineering/talea/internal/taltest"
 )
 
 var update = flag.Bool("update", false, "write the golden files in testdata/")
@@ -328,9 +332,14 @@ func TestGolden(t *testing.T) {
 		e.get(slow.Token, "repo_get", obj{"repo": "ana/app"}, nil)
 		both("rate_limited", slow.Token, "repo_list", `{}`)
 
-		// A fixed key, so that the fingerprint does not change.
-		out = v1("ssh_key_add", e.ana, "ssh_key_add",
-			`{"public_key":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIC","label":"laptop","seconds":3600}`)
+		// A fixed key, so that the fingerprint and the proof do not change.
+		signer, err := ssh.NewSignerFromSigner(ed25519.NewKeyFromSeed(bytes.Repeat([]byte{2}, ed25519.SeedSize)))
+		e.must(err)
+		body, err := json.Marshal(obj{"public_key": strings.TrimSpace(string(ssh.MarshalAuthorizedKey(signer.PublicKey()))),
+			"label": "laptop", "seconds": 3600,
+			"proof": taltest.SSHSign(t, signer, access.KeyNamespace, access.KeyProofMessage("ana", access.Host))})
+		e.must(err)
+		out = v1("ssh_key_add", e.ana, "ssh_key_add", string(body))
 		vars["key"] = text(out, "key_id")
 		v1("ssh_key_list", e.ana, "ssh_key_list", `{}`)
 		v1("ssh_key_revoke", e.ana, "ssh_key_revoke", `{"key_id":"$key"}`)
