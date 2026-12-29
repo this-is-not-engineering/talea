@@ -300,6 +300,10 @@ func TestRemovalForkOpenedByScan(t *testing.T) {
 		if faults != 0 {
 			t.Error(faults, "faults")
 		}
+		// The fork borrows from the base: both copies are sound.
+		if found, sum := e.checkCopies(true); len(found) != 0 || sum.Copies != 2 {
+			t.Error("tal verify:", found, sum.Copies)
+		}
 	})
 }
 

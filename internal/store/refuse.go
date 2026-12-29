@@ -179,20 +179,18 @@ func searchText(ctx context.Context, q querier, pool, repo format.RowID, tail []
 	if x.prints, err = printRemovals(ctx, q, pool, repo); err != nil {
 		return x, err
 	}
-	var removed *RemovedError
-	if err = refuseText(ctx, q, pool, repo, tail, changes); errors.As(err, &removed) {
-		x.refused = err
-	} else if err != nil {
-		return x, err
+	if len(x.prints) > 0 {
+		var removed *RemovedError
+		if err = refuseText(ctx, q, pool, repo, tail, changes); errors.As(err, &removed) {
+			x.refused = err
+		} else if err != nil {
+			return x, err
+		}
 	}
+	// Also before the phase hold, which may begin before the transaction does.
 	var id, stored []byte
 	err = q.QueryRowContext(ctx, `SELECT removal_id, request FROM removals WHERE pool_id=$1 AND state='running'
-		AND phase='hold'`, pool[:]).Scan(&id, &stored)
-	if errors.Is(err, sql.ErrNoRows) {
-		// The phase hold may begin before the transaction does.
-		err = q.QueryRowContext(ctx, `SELECT removal_id, request FROM removals WHERE pool_id=$1 AND state='running'
-			ORDER BY started_at, removal_id LIMIT 1`, pool[:]).Scan(&id, &stored)
-	}
+		ORDER BY CASE WHEN phase='hold' THEN 0 ELSE 1 END, started_at, removal_id LIMIT 1`, pool[:]).Scan(&id, &stored)
 	if errors.Is(err, sql.ErrNoRows) {
 		return x, nil
 	}
@@ -210,11 +208,11 @@ func searchText(ctx context.Context, q querier, pool, repo format.RowID, tail []
 // check is refuseText in the transaction. It searches again only if another
 // removal has fingerprints now.
 func (x *searched) check(ctx context.Context, tx *sql.Tx, pool, repo format.RowID, tail []byte, changes []format.Change) error {
-	now, err := printRemovals(ctx, tx, pool, repo)
+	present, err := printRemovals(ctx, tx, pool, repo)
 	if err != nil {
 		return err
 	}
-	if !slices.Equal(now, x.prints) {
+	if !slices.Equal(present, x.prints) {
 		return refuseText(ctx, tx, pool, repo, tail, changes)
 	}
 	return x.refused

@@ -180,6 +180,28 @@ func TestRemovalLateContent(t *testing.T) {
 	})
 }
 
+// A late path that only as a whole has the text does not keep the switch away.
+func TestRemovalLatePathAcrossNames(t *testing.T) {
+	eachStore(t, func(t *testing.T, s *Store) {
+		const across = "private/name1"
+		repo, id, _ := removalOf(t, s, map[string]string{"s": "S=" + across},
+			RemovalCreateInput{Literals: []RemovalLiteral{{Find: across}}})
+		other := commit(t, s, repo, "not affected", map[string]string{"o": "o"})
+		must(t, s.RemovalScan(ctx, id, nil))
+		startNow(t, s, id)
+		must(t, s.RemovalRewrite(ctx, id))
+		done := false
+		fault.Hook = func(point string) {
+			if point == "removal.switch_round" && !done {
+				done = true
+				commit(t, s, repo, "late", map[string]string{across: "y"}, other)
+			}
+		}
+		defer func() { fault.Hook = nil }()
+		must(t, s.RemovalSwitch(ctx, id, nil))
+	})
+}
+
 // A follow of a fork that the scan opened ends with the start, and the mode with
 // it.
 func TestRemovalEndsFollowOfOpenFork(t *testing.T) {

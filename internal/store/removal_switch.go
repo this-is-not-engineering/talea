@@ -368,10 +368,11 @@ func (s *Store) unswitched(ctx context.Context, tx *sql.Tx, j *job, since int64)
 		return false, err
 	}
 	found := false
+	m := j.ns.matcher()
 	err = each(ctx, tx, func(rows *sql.Rows) error {
 		var id, text []byte
 		err := rows.Scan(&id, &text)
-		if _, known := targets["tail"][format.ID(id)]; err == nil && !known && j.ns.in(text) {
+		if _, known := targets["tail"][format.ID(id)]; err == nil && !known && m.find(text) >= 0 {
 			found = true
 		}
 		return err
@@ -389,7 +390,10 @@ func (s *Store) unswitched(ctx context.Context, tx *sql.Tx, j *job, since int64)
 			return err
 		}
 		c.ID = format.ID(id)
-		found = found || j.ns.in(path)
+		// By component, as the search does: else the round finds nothing to do.
+		for part := range bytes.SplitSeq(path, []byte{'/'}) {
+			found = found || m.find(part) >= 0
+		}
 		if !j.seen[c.ID] {
 			unseen[c.ID] = c
 		}

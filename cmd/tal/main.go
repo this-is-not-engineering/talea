@@ -356,6 +356,10 @@ func local(ctx context.Context, name string, args []string) error {
 			old, err = gitcopy.NoRetired(ctx, s, cfg.DataDir, printFault)
 			sum.Faults += old
 		}
+		if err == nil {
+			// --rebuild also asks for the complete check of the copies.
+			err = gitcopy.CheckCopies(ctx, s, cfg.DataDir, *rebuild, &sum, printFault)
+		}
 		return verified(sum, err)
 	default: // db restored
 		return s.DBRestored(ctx)
