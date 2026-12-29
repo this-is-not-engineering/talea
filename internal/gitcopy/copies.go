@@ -35,6 +35,8 @@ type Config struct {
 	Server  format.RowID // this server: it keeps the copies of which it is the home
 	Lock    *os.File     // of DataDir; every git that writes refs holds it too
 	Log     *slog.Logger
+	// PublicURL is the public_url without a slash at its end: git-lfs gets it.
+	PublicURL string
 }
 
 // Copies is the git copies of the repositories whose home is this server.

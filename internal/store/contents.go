@@ -20,7 +20,8 @@ import (
 )
 
 const (
-	// MaxContent is the limit of an upload until step 5 brings LFS objects.
+	// MaxContent is the limit of an ordinary content in a changeset. Above it
+	// only an LFS object may be (MaxObject).
 	MaxContent = 100 << 20
 
 	compressUpTo = 8 << 20
@@ -247,7 +248,7 @@ func removeFiles(paths []string) {
 // Upload keeps size bytes of r for 24 hours, for this repository and this
 // principal only. The caller has checked the right to write.
 func (s *Store) Upload(ctx context.Context, repo, principal format.RowID, r io.Reader, size int64) (*Upload, error) {
-	c, err := s.WriteContent(ctx, repo, r, size, MaxContent)
+	c, err := s.WriteContent(ctx, repo, r, size, MaxObject)
 	if err != nil {
 		return nil, err
 	}

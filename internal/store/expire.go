@@ -296,7 +296,7 @@ func (s *Store) Expire(ctx context.Context) (full bool, err error) {
 		_, err := tx.ExecContext(ctx, `DELETE FROM ssh_keys WHERE expires_at<$1`, old)
 		return err
 	}))
-	failed = append(failed, s.emptyOutput(ctx))
+	failed = append(failed, s.emptyOutput(ctx), s.expireObjects(ctx, t))
 	return drafts == expireBatch || uploads == expireBatch, errors.Join(failed...)
 }
 

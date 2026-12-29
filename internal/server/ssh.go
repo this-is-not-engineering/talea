@@ -40,6 +40,8 @@ var (
 // gitCommand is the whole of what a client may run; nothing goes to a shell.
 var gitCommand = regexp.MustCompile(`^(git-upload-pack|git-receive-pack) '?/?([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)/?'?$`)
 
+var lfsCommand = regexp.MustCompile(`^(git-lfs-authenticate) '?/?([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)/?'? (upload|download)$`)
+
 type sshServer struct {
 	db     *db.DB
 	copies *gitcopy.Copies
@@ -302,18 +304,24 @@ func (s *sshServer) command(ctx context.Context, c net.Conn, from netip.Addr, pr
 		fmt.Fprintf(channel.Stderr(), "Hello %s. This server has no shell. Use it with git.\n", name)
 		return 1
 	}
-	m := gitCommand.FindStringSubmatch(line)
+	m, upload := gitCommand.FindStringSubmatch(line), false
+	if m == nil {
+		if m = lfsCommand.FindStringSubmatch(line); m != nil {
+			upload = m[3] == "upload"
+		}
+	}
 	if m == nil {
 		text := "this server runs only git"
+		// git-lfs tries this first, and then asks for git-lfs-authenticate.
 		if strings.HasPrefix(line, "git-lfs-") {
-			text = "git-lfs over SSH is not offered"
+			text = "the bytes of Git LFS do not go over SSH"
 		}
 		fmt.Fprintln(channel.Stderr(), text)
 		return 127
 	}
 	return s.copies.ServeSSH(ctx, gitcopy.SSHSession{
 		Service: m[1], Repo: strings.TrimSuffix(strings.ToLower(m[2]), ".git"), Fingerprint: print, Addr: from,
-		Protocol: protocol, In: channel, Out: channel, Cut: func() { c.Close() },
+		Protocol: protocol, In: channel, Out: channel, Errors: channel.Stderr(), Upload: upload, Cut: func() { c.Close() },
 	})
 }
 

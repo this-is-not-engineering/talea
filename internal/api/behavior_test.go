@@ -415,7 +415,7 @@ func TestUpload(t *testing.T) {
 			size   int64
 			status string
 		}{
-			{e.ana, store.MaxContent + 1, "HTTP/1.1 413"},
+			{e.ana, store.MaxObject + 1, "HTTP/1.1 413"},
 			{"", 10, "HTTP/1.1 401"},
 			{"tal_" + strings.Repeat("a", 58), 10, "HTTP/1.1 401"},
 			{e.agent("reader", on("ana/app", "read")), 10, "HTTP/1.1 403"},
