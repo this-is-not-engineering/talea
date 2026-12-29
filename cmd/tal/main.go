@@ -50,12 +50,18 @@ With TAL_SERVER and TAL_TOKEN:
   ssh-key revoke <key id>
   check list <repo> <rev> [--ref <branch>] [--wait] [--json]
   check set <repo> <changeset> <name> <requested|pass|fail> [--output <file|->] [--source-repo <fork>]
+  repo create <owner/name> [--public] [--default-branch <branch>]
   repo fork <repo> <owner/name>
   repo rename <repo> <owner/name>
   repo set <repo> [--public|--private] [--confirm-forks <id,id>] [--default-branch <branch>] [--archive|--unarchive] [--unfork]
   repo delete <repo>
   repo restore <repo>
   member set <group> <account> [--remove]
+  principal create <person|agent|service|group> <name> [--display <text>]
+  grant set <account> --in <place> --right <right> [--ref <pattern>|--check <pattern>]
+      [--expires <time>] [--remove]
+  agent token (<agent>|--as <service>) --in <place> --right <right>... [--ref <pattern>]...
+      [--path <path>]... [--check <pattern>]... [--hours <n>] [--label <text>]
   mcp
 `
 
@@ -132,7 +138,7 @@ func run(ctx context.Context, args []string) error {
 		return errUsage
 	}
 	name, rest := args[0], args[1:]
-	if (name == "admin" || name == "db" || name == "changeset" || name == "ssh-key" || name == "check" || name == "repo" || name == "member") && len(rest) > 0 {
+	if (name == "admin" || name == "db" || name == "changeset" || name == "ssh-key" || name == "check" || name == "repo" || name == "member" || name == "principal" || name == "grant" || name == "agent") && len(rest) > 0 {
 		name, rest = name+" "+rest[0], rest[1:]
 	}
 	switch name {
@@ -166,6 +172,14 @@ func run(ctx context.Context, args []string) error {
 		return checkList(ctx, rest)
 	case "check set":
 		return checkSet(ctx, rest)
+	case "repo create":
+		return repoCreate(ctx, rest)
+	case "principal create":
+		return principalCreate(ctx, rest)
+	case "grant set":
+		return grantSet(ctx, rest)
+	case "agent token":
+		return agentToken(ctx, rest)
 	case "repo fork":
 		return repoFork(ctx, rest)
 	case "repo rename":

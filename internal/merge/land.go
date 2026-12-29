@@ -90,8 +90,12 @@ type LandOutput struct {
 	CopyBehind  bool         `json:"copy_behind,omitempty"`
 
 	dryRun   bool
+	keeps    bool // of an already: New contains source, so no id of it changed
 	cleanups []func()
 }
+
+// Keeps tells whether source landed before as it is, or merged.
+func (o LandOutput) Keeps() bool { return o.keeps }
 
 // Cleanup deletes the files that no row needs. Call it after the answer is sent.
 func (o LandOutput) Cleanup() {
@@ -372,7 +376,8 @@ func (l *lander) attempt(ctx context.Context) error {
 	move := store.MoveCall{Repo: repo.Access.ID, Caller: l.c, Epoch: epoch, Via: "land",
 		RequestKey: l.in.RequestKey, Atomic: true,
 		Moves: []store.Move{{Ref: ref, Old: tip, New: &head, Land: &store.Landing{
-			Source: l.source.ID(), SourceRepo: fork, How: string(l.how), MergedFiles: len(plan.Merged), Pairs: plan.Mapping}}}}
+			Source: l.source.ID(), SourceRepo: fork, How: string(l.how), MergedFiles: len(plan.Merged), Pairs: plan.Mapping,
+			Lost: plan.Lost}}}}
 	for _, n := range plan.New {
 		move.JustStored = append(move.JustStored, n.ID)
 	}
@@ -444,7 +449,7 @@ func (l *lander) attempt(ctx context.Context) error {
 			// A call with the same key may have moved first, on another server.
 			e, err := l.m.store.Requested(ctx, repo.Access.ID, l.c, l.in.RequestKey, ref)
 			if err == nil && e != nil && e.New != nil && *e.New != head {
-				return l.answer(ctx, e.Old, *e.New, e.MoveNo, e.EventNo)
+				return l.keyed(ctx, e)
 			}
 		}
 		if moved[0].MoveNo == 0 { // every change is on the branch already
@@ -624,10 +629,7 @@ func (l *lander) earlier(ctx context.Context, tip *format.ID) (done bool, err er
 			return false, moveRefusal(err, format.ID{})
 		}
 		if e != nil {
-			if e.New == nil { // ref_set deleted the ref with this key
-				return false, badField("request_key", "request_key", "another call used this request_key: send a new one")
-			}
-			return true, l.answer(ctx, e.Old, *e.New, e.MoveNo, e.EventNo)
+			return true, l.keyed(ctx, e)
 		}
 	}
 	if tip == nil {
@@ -664,7 +666,40 @@ func (l *lander) earlier(ctx context.Context, tip *format.ID) (done bool, err er
 	if err != nil || !has {
 		return false, err
 	}
+	// Contained is not landed if a merge brought it in and resolved it.
+	merged, err := l.m.store.ResolvedMerge(ctx, l.repo.Pool, *tip, l.source.ID())
+	if err != nil {
+		return false, err
+	}
+	if merged != (format.ID{}) {
+		return false, refuse(format.ErrInvalid, map[string]any{"reason": "resolved_in_merge", "changeset_id": merged},
+			"a merge with a resolution brought source in, and land cannot restore what it left out: "+
+				"make a draft with changeset_combine, how pick")
+	}
 	return true, l.answer(ctx, nil, l.source.ID(), 0, 0)
+}
+
+// keyed answers with the move that request_key made before, if it was a land of
+// source: a key belongs to one source.
+func (l *lander) keyed(ctx context.Context, e *store.Earlier) error {
+	other := badField("request_key", "request_key", "another call used this request_key: send a new one")
+	if e.New == nil { // ref_set deleted the ref with this key
+		return other
+	}
+	to, moveNo, err := l.landedRow(ctx, l.source.ID())
+	if err != nil {
+		return err
+	}
+	if to == (format.ID{}) || moveNo != e.MoveNo {
+		has, err := l.m.store.Contains(ctx, l.repo.Pool, *e.New, l.source.ID())
+		if err != nil {
+			return err
+		}
+		if !has {
+			return other
+		}
+	}
+	return l.answer(ctx, e.Old, *e.New, e.MoveNo, e.EventNo)
 }
 
 // answer is the result of a move of the past. Its mapping are the changesets of
@@ -673,6 +708,10 @@ func (l *lander) earlier(ctx context.Context, tip *format.ID) (done bool, err er
 func (l *lander) answer(ctx context.Context, old *format.ID, new format.ID, moveNo, eventNo int64) error {
 	l.out.Old, l.out.MoveNo, l.out.EventNo, l.out.Already = old, moveNo, eventNo, true
 	if err := l.newIs(ctx, new); err != nil {
+		return err
+	}
+	var err error
+	if l.out.keeps, err = l.m.store.Contains(ctx, l.repo.Pool, new, l.source.ID()); err != nil {
 		return err
 	}
 	l.out.Mapping = []LandedPair{}

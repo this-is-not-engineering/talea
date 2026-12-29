@@ -206,6 +206,9 @@ func (c *Copies) Repack(ctx context.Context, j *store.Job) (time.Duration, error
 		if err := dropRefLocks(dir); err != nil {
 			return unavailable(err)
 		}
+		if err := c.dropChangeRefs(ctx, dir); err != nil {
+			return err
+		}
 		return Run(ctx, Command{GitDir: dir, Args: []string{"pack-refs", "--all"}, ExtraFiles: c.held()})
 	}); err != nil {
 		return 0, err

@@ -290,8 +290,9 @@ func (c *Copies) sshUpload(ctx context.Context, s *sshRun) int {
 	}
 	// A repack does not prune what this session may still read.
 	defer c.Reading(repo.Access.ID)()
+	var shown []string // of the changes that the last list of refs named
 	run := func(ctx context.Context, in io.Reader, mode ...string) error {
-		return Run(ctx, Command{Args: append(uploadSettings[:len(uploadSettings):len(uploadSettings)], append(mode, dir)...),
+		return Run(ctx, Command{Args: uploadArgs(shown, append(mode, dir)...),
 			Protocol: s.Protocol, Stdin: in, Loose: true, Stdout: s, Timeout: runLimit})
 	}
 	if s.Protocol != "version=2" {
@@ -335,6 +336,12 @@ func (c *Copies) sshUpload(ctx context.Context, s *sshRun) int {
 			}
 			if no := c.wanted(ctx, caller, s, repo, dir, body, ids); no != nil {
 				return no
+			}
+			shown = nil
+			if command == "ls-refs" {
+				if shown, err = c.showChanges(ctx, repo, dir, body); err != nil {
+					return busyRefusal(err)
+				}
 			}
 			if err := run(ctx, bytes.NewReader(body), "--stateless-rpc"); err != nil {
 				return busyRefusal(err)

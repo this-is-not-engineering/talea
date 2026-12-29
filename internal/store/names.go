@@ -1,7 +1,6 @@
 package store
 
 import (
-	"cmp"
 	"context"
 	"crypto/rand"
 	"database/sql"
@@ -121,46 +120,51 @@ type Review struct {
 	Branch string
 }
 
-// nameReview names the changesets of a push that stand under r.Head, the oldest
-// first. added are those that the repository did not have.
-func nameReview(ctx context.Context, tx *sql.Tx, repo, pool format.RowID, r Review, added map[format.ID]bool,
-	taken map[[16]byte]bool) error {
+// maxNamed bounds what one ref of a push names, because the lock of the pool is
+// held. A variable only for the tests.
+var maxNamed = 1000
+
+// nameReview names the first-parent chain of r.Head above what the branch
+// contains, the oldest first, whether the repository had it before or not.
+func nameReview(ctx context.Context, tx *sql.Tx, repo, pool format.RowID, r Review, taken map[[16]byte]bool) error {
+	var reach map[int64]int64
+	var tip position
+	err := tx.QueryRowContext(ctx, `SELECT c.chain_id, c.depth FROM refs r CROSS JOIN changesets c
+		WHERE r.repo_id=$1 AND r.name=$2 AND c.pool_id=r.pool_id AND c.changeset_id=r.changeset_id`,
+		repo[:], r.Branch).Scan(&tip.chain, &tip.depth)
+	switch {
+	case errors.Is(err, sql.ErrNoRows): // the first push of a branch
+	case err != nil:
+		return err
+	default:
+		if reach, err = reachOf(ctx, tx, pool, []position{tip}); err != nil {
+			return err
+		}
+	}
 	type one struct {
-		id         format.ID
-		tail       []byte
-		generation int64
+		id   format.ID
+		tail []byte
 	}
 	var chain []one
-	seen := map[format.ID]bool{}
-	for todo := []format.ID{r.Head}; len(todo) > 0; {
-		id := todo[len(todo)-1]
-		todo = todo[:len(todo)-1]
-		if seen[id] || !added[id] {
-			continue
-		}
-		seen[id] = true
+	for id := r.Head; len(chain) < maxNamed; {
 		c := one{id: id}
-		if err := tx.QueryRowContext(ctx, `SELECT tail, generation FROM changesets WHERE pool_id=$1 AND changeset_id=$2`,
-			pool[:], id[:]).Scan(&c.tail, &c.generation); err != nil {
+		var at position
+		var parent []byte
+		if err := tx.QueryRowContext(ctx, `SELECT c.tail, c.chain_id, c.depth, p.parent_id FROM changesets c
+			LEFT JOIN changeset_parents p ON p.pool_id=c.pool_id AND p.changeset_id=c.changeset_id AND p.position=0
+			WHERE c.pool_id=$1 AND c.changeset_id=$2`, pool[:], id[:]).Scan(&c.tail, &at.chain, &at.depth, &parent); err != nil {
 			return err
+		}
+		if at.depth <= reach[at.chain] {
+			break
 		}
 		chain = append(chain, c)
-		if err := each(ctx, tx, func(rows *sql.Rows) error {
-			var parent []byte
-			err := rows.Scan(&parent)
-			if err == nil {
-				todo = append(todo, format.ID(parent))
-			}
-			return err
-		}, `SELECT parent_id FROM changeset_parents WHERE pool_id=$1 AND changeset_id=$2 ORDER BY position`,
-			pool[:], id[:]); err != nil {
-			return err
+		if parent == nil {
+			break
 		}
+		id = format.ID(parent)
 	}
-	slices.SortFunc(chain, func(a, b one) int {
-		return cmp.Or(cmp.Compare(a.generation, b.generation), slices.Compare(a.id[:], b.id[:]))
-	})
-	for _, c := range chain {
+	for _, c := range slices.Backward(chain) {
 		if err := nameChange(ctx, tx, repo, pool, c.id, c.tail, naming{target: r.Branch, taken: taken}); err != nil {
 			return err
 		}
@@ -168,12 +172,74 @@ func nameReview(ctx context.Context, tx *sql.Tx, repo, pool format.RowID, r Revi
 	return nil
 }
 
-// closeChange marks the open change of version as landed with landed.
-func closeChange(ctx context.Context, tx *sql.Tx, repo, pool format.RowID, version, landed format.ID) error {
-	_, err := tx.ExecContext(ctx, `UPDATE changes SET landed_id=$1 WHERE repo_id=$2 AND landed_id IS NULL
+// targets are the two values of changes.target that a move of ref closes: ref
+// itself, and the empty one if ref is the default branch.
+func (x *mover) targets(ref string) (string, string) {
+	if ref == x.repo.DefaultBranch {
+		return ref, ""
+	}
+	return ref, ref
+}
+
+// closeChange marks the open change of version as landed with landed, if ref is
+// its target.
+func (x *mover) closeChange(ref string, version, landed format.ID) error {
+	a, b := x.targets(ref)
+	_, err := x.tx.ExecContext(x.ctx, `UPDATE changes SET landed_id=$1 WHERE repo_id=$2 AND landed_id IS NULL
+		AND target IN ($5,$6)
 		AND change_id IN (SELECT change_id FROM change_versions WHERE pool_id=$3 AND changeset_id=$4 AND repo_id=$2)`,
-		landed[:], repo[:], pool[:], version[:])
+		landed[:], x.m.Repo[:], x.pool[:], version[:], a, b)
 	return err
+}
+
+// closeGained closes the changes whose version a move has put on the branch
+// ref: what no ref reached before, and the first-parent chain down to the old
+// value, which another branch may have reached already.
+func (x *mover) closeGained(ref string, cur, next *refTarget, raised []span) error {
+	ctx, tx, repo := x.ctx, x.tx, x.m.Repo
+	a, b := x.targets(ref)
+	// Most moves have no open change, and then the history is not read.
+	// shortcut: this reads every change of the repository; an index of the open
+	// ones by target when that is too slow.
+	var open int
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM (SELECT 1 FROM changes
+		WHERE repo_id=$1 AND landed_id IS NULL AND target IN ($2,$3) LIMIT 1) c`, repo[:], a, b).Scan(&open); err != nil || open == 0 {
+		return err
+	}
+	gained := slices.Clip(raised)
+	if cur != nil {
+		old, err := positionOf(ctx, tx, x.pool, cur.changeset)
+		if err != nil {
+			return err
+		}
+		tip, err := positionOf(ctx, tx, x.pool, next.changeset)
+		if err != nil {
+			return err
+		}
+		if err := down(ctx, tx, x.pool, tip, func(p position) (bool, error) {
+			low := int64(0)
+			if p.chain == old.chain {
+				low = old.depth
+			}
+			gained = append(gained, span{p.chain, low, p.depth})
+			return p.chain != old.chain, nil
+		}); err != nil {
+			return err
+		}
+	}
+	for _, r := range gained {
+		if _, err := tx.ExecContext(ctx, `UPDATE changes SET landed_id=(SELECT v.changeset_id FROM change_versions v
+			JOIN changesets s ON s.pool_id=v.pool_id AND s.changeset_id=v.changeset_id
+			WHERE v.repo_id=changes.repo_id AND v.change_id=changes.change_id AND s.chain_id=$3 AND s.depth>$4 AND s.depth<=$5
+			ORDER BY v.version DESC LIMIT 1)
+			WHERE repo_id=$1 AND landed_id IS NULL AND target IN ($6,$7) AND change_id IN (SELECT v.change_id FROM changesets s
+			JOIN change_versions v ON v.pool_id=s.pool_id AND v.changeset_id=s.changeset_id AND v.repo_id=$1
+			WHERE s.pool_id=$2 AND s.chain_id=$3 AND s.depth>$4 AND s.depth<=$5)`,
+			repo[:], x.pool[:], r.chain, r.low, r.high, a, b); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // expireChanges deletes the changes whose versions have all gone with their

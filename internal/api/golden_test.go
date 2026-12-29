@@ -246,6 +246,7 @@ func TestGolden(t *testing.T) {
 
 		// Required checks. The refused land has asked for "test" already.
 		v1("check_set", e.ana, "check_set", `{"repo":"ana/app","changeset_id":"$next","name":"test","state":"requested"}`)
+		v1("draft_keep", e.ana, "draft_keep", `{"repo":"ana/app","changeset_id":"$next","days":30}`)
 		call("check_set", e.ana, "check_set", `{"repo":"ana/app","changeset_id":"$next","name":"test","state":"requested"}`)
 		report := `{"repo":"ana/app","changeset_id":"$next","name":"test","state":"pass"}`
 		v1("error-check-denied", e.ana, "check_set", report)

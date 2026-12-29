@@ -284,7 +284,7 @@ func (s *Store) expireObjects(ctx context.Context, t int64) error {
 			rows = append(rows, x)
 			return err
 		}, `SELECT l.repo_id, l.oid, l.pool_id FROM lfs_objects l
-			WHERE (l.repo_id, l.oid) > ($1, $2) AND l.created_at<=$3 AND NOT `+fmt.Sprintf(namedByPointer, "$4")+`
+			WHERE (l.repo_id, l.oid) > ($1, $2) AND l.created_at<=$3 AND NOT `+fmt.Sprintf(namedByPointer, "$4")+notSplit("l")+`
 			ORDER BY l.repo_id, l.oid LIMIT $5`, afterRepo, afterOID, old, t, expireBatch)
 		if err != nil {
 			s.objectsSwept.Store(last)
@@ -297,7 +297,7 @@ func (s *Store) expireObjects(ctx context.Context, t int64) error {
 					return err
 				}
 				n, err := affected(ctx, tx, `DELETE FROM lfs_objects AS l WHERE l.repo_id=$1 AND l.oid=$2 AND l.created_at<=$3
-					AND NOT `+fmt.Sprintf(namedByPointer, "$4"), x.repo, x.oid, old, t)
+					AND l.pool_id=$5 AND NOT `+fmt.Sprintf(namedByPointer, "$4")+notSplit("l"), x.repo, x.oid, old, t, x.pool)
 				if err != nil || n == 0 {
 					return err
 				}

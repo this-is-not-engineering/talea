@@ -51,6 +51,8 @@ type Plan struct {
 	Mapping []store.Pair   // from, to; several from-ids may share one to-id
 	Merged  []MergedFile   // contents were merged there
 	Note    string         // what the caller should know about a revert
+	// Lost are changesets below source whose work a squash does not keep.
+	Lost []format.ID
 
 	charge int64 // of the text that resolve brought, for upload_bytes_per_day
 }
@@ -288,8 +290,51 @@ func (x *combiner) joined(ctx context.Context, at, tip *store.Readable) ([]*unit
 	if u.change, err = x.node(ctx, at.Tree()); err != nil {
 		return nil, err
 	}
+	if x.how == Squash {
+		if x.plan.Lost, err = x.lost(ctx, u.from, at, u.change); err != nil {
+			return nil, err
+		}
+	}
 	u.files, err = x.differ(ctx, u.base, u.change)
 	return []*unit{u}, err
+}
+
+// lost gives those of ids, but not source itself, that changed a path which the
+// tree of source holds otherwise: their land must not answer "already".
+func (x *combiner) lost(ctx context.Context, ids []format.ID, source *store.Readable, tree *format.Node) ([]format.ID, error) {
+	var out []format.ID
+	for _, id := range ids {
+		if id == source.ID() {
+			continue
+		}
+		at, err := x.s.Ancestor(ctx, source, id)
+		if err != nil {
+			return nil, err
+		}
+		had, err := x.node(ctx, at.Tree())
+		if err != nil {
+			return nil, err
+		}
+		files, err := x.s.Changes(ctx, at)
+		if err != nil {
+			return nil, err
+		}
+		for _, c := range files {
+			a, err := x.lookup(ctx, had, c.Path)
+			if err != nil {
+				return nil, err
+			}
+			b, err := x.lookup(ctx, tree, c.Path)
+			if err != nil {
+				return nil, err
+			}
+			if !same(a, b) {
+				out = append(out, id)
+				break
+			}
+		}
+	}
+	return out, nil
 }
 
 // undone is the one step of revert: from source back to since.
@@ -540,10 +585,15 @@ func (x *combiner) tail(u *unit, into string) ([]byte, error) {
 		}
 	case Revert:
 		if text == "" {
-			text = fmt.Sprintf("Revert %q\n\nThis reverts commit %s", clip(subject, 200), h.Git)
+			title := `Revert "` + clip(subject, 200) + `"`
+			// git's word for the revert of a revert.
+			if of, ok := strings.CutPrefix(subject, `Revert "`); ok && !strings.HasPrefix(of, `Revert "`) {
+				title = `Reapply "` + clip(of, 200)
+			}
+			text = fmt.Sprintf("%s\n\nThis reverts commit %s", title, h.Git)
 			switch {
 			case len(u.from) > 1:
-				text = fmt.Sprintf("Revert %q\n\nThis reverts commits %s..%s", clip(subject, 200), u.below, h.Git)
+				text = fmt.Sprintf("%s\n\nThis reverts commits %s..%s", title, u.below, h.Git)
 			case len(h.Parents) > 1:
 				text += fmt.Sprintf(", reversing changes made to %s", h.Parents[0].Git)
 			}
@@ -607,7 +657,12 @@ func (x *combiner) checkResults(ctx context.Context, tip *store.Readable) error 
 	var paths [][]byte
 	for _, n := range x.plan.New {
 		roots := []*format.Node{onto}
-		for _, id := range n.From {
+		from := n.From
+		if x.how == Revert {
+			// Old entries are what a revert writes: they are no excuse.
+			from = nil
+		}
+		for _, id := range from {
 			if trees[id] == nil {
 				from, err := x.s.Resolve(ctx, x.from, id.String())
 				if err != nil {

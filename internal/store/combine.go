@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/this-is-not-engineering/talea/internal/access"
 	"github.com/this-is-not-engineering/talea/internal/format"
@@ -88,12 +89,66 @@ func (s *Store) LandedAs(ctx context.Context, repo format.RowID, ref string, sou
 	return format.ID(landed), nil
 }
 
+// ResolvedMerge gives a merge with a resolution that tip contains and that
+// brought source in; zero: there is none. tip then contains source, but not
+// necessarily its work (merging.md, "Security").
+func (s *Store) ResolvedMerge(ctx context.Context, pool format.RowID, tip, source format.ID) (found format.ID, err error) {
+	err = s.view(ctx, func(tx *sql.Tx) error {
+		if err := s.fixJoins(ctx, tx); err != nil {
+			return err
+		}
+		type merge struct{ id, from, onto format.ID }
+		var merges []merge
+		// shortcut: every resolved merge of the pool is asked in turn; keep
+		// an index of them when that is too slow.
+		if err := each(ctx, tx, func(rows *sql.Rows) error {
+			var id, from, onto []byte
+			err := rows.Scan(&id, &from, &onto)
+			if err == nil {
+				merges = append(merges, merge{format.ID(id), format.ID(from), format.ID(onto)})
+			}
+			return err
+		}, `SELECT changeset_id, from_id, onto_id FROM rewrites WHERE pool_id=$1 AND how='merge' AND resolved_files>0`,
+			pool[:]); err != nil {
+			return err
+		}
+		for _, m := range merges {
+			// What onto had already was not up to the resolution.
+			brought, err := contains(ctx, tx, pool, m.from, source)
+			if err != nil {
+				return err
+			}
+			if !brought {
+				continue
+			}
+			had, err := contains(ctx, tx, pool, m.onto, source)
+			if err != nil {
+				return err
+			}
+			if had {
+				continue
+			}
+			if on, err := contains(ctx, tx, pool, tip, m.id); err != nil || on {
+				if on {
+					found = m.id
+				}
+				return err
+			}
+		}
+		return nil
+	})
+	return found, err
+}
+
 // Rewrite is what the server made a new changeset from: its rows of rewrites.
 type Rewrite struct {
 	From             []format.ID // the sources
 	How              string
 	Onto             format.ID // the changeset that the call named as the target
 	Merged, Resolved int
+	// Lost are those of From whose work the result does not keep: their rows
+	// count as resolved, so that land does not follow them.
+	Lost []format.ID
 }
 
 func insertRewrite(ctx context.Context, tx *sql.Tx, in NewChangeset, pool format.RowID, id format.ID) error {
@@ -105,10 +160,14 @@ func insertRewrite(ctx context.Context, tx *sql.Tx, in NewChangeset, pool format
 		if from == id {
 			continue
 		}
+		resolved := r.Resolved
+		if slices.Contains(r.Lost, from) {
+			resolved = max(resolved, 1)
+		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO rewrites (repo_id, changeset_id, from_id, pool_id, how, onto_id,
 			principal_id, merged_files, resolved_files, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
 			ON CONFLICT (pool_id, changeset_id, repo_id, from_id) DO NOTHING`,
-			in.Repo[:], id[:], from[:], pool[:], r.How, r.Onto[:], in.Caller.Principal[:], r.Merged, r.Resolved, now()); err != nil {
+			in.Repo[:], id[:], from[:], pool[:], r.How, r.Onto[:], in.Caller.Principal[:], r.Merged, resolved, now()); err != nil {
 			return err
 		}
 	}

@@ -1217,13 +1217,34 @@ func TestCopyForkBorrows(t *testing.T) {
 			t.Error("the fork copied its base:", count)
 		}
 
+		// A fetch that began before a branch went still finds what it reads.
+		side := e.commit(second, "side", map[string]string{"a": "side\n"}, commit)
+		e.set(second, "refs/heads/side", format.ID{}, side)
+		sideGit := e.git(side, second)
+		_, err = e.c.Open(bg, second)
+		e.must(err)
+		done := e.c.Reading(second)
+		e.set(second, "refs/heads/side", side, format.ID{})
+
 		// A fork that leaves the pool borrows nothing any more.
 		public := "public"
 		_, err = e.s.RepoSet(bg, e.ana, store.RepoSetInput{Repo: "ana/two", Visibility: &public,
 			ConfirmForks: []string{source.String(), first.String()}})
 		e.must(err)
 		run("split_pool")
-		run("unborrow")
+		ran := make(chan struct{})
+		go func() {
+			defer close(ran)
+			run("unborrow")
+		}()
+		select {
+		case <-ran:
+			t.Error("unborrow did not wait for the run that reads")
+		case <-time.After(time.Second):
+		}
+		done()
+		<-ran
+		trimmed(t, other, "cat-file", "-e", sideGit)
 		if _, err := os.Stat(filepath.Join(other, "objects", "info", "alternates")); !errors.Is(err, fs.ErrNotExist) {
 			t.Error("still borrows:", err)
 		}

@@ -32,7 +32,10 @@ func landPushed(m *merge.Merger) gitcopy.LandFunc {
 			return gitcopy.Landed{}, landRefusal(err, strings.TrimPrefix(ref, "refs/heads/"))
 		}
 		out.Cleanup()
-		return gitcopy.Landed{Head: out.NewGitID, Merged: in.How == string(merge.Merge), CopyBehind: out.CopyBehind}, nil
+		// A push that landed before answers as it did then. If the head is not
+		// the pushed commit but contains it, that was a merge.
+		merged := in.How == string(merge.Merge) || out.Keeps()
+		return gitcopy.Landed{Head: out.NewGitID, Merged: merged, CopyBehind: out.CopyBehind}, nil
 	}
 }
 
