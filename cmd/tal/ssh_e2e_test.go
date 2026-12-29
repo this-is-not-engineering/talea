@@ -358,6 +358,15 @@ func (f *sshForge) refusals(key, main, secret string) {
 	if !strings.HasPrefix(out2, "000eversion 2\n") {
 		t.Errorf("version 2: %q", out2)
 	}
+	// A request without end is refused.
+	endless, err := client.NewSession()
+	must(t, err)
+	must(t, endless.Setenv("GIT_PROTOCOL", "version=2"))
+	endless.Stdin = strings.NewReader(strings.Repeat("0001", 9<<20))
+	reply, err := endless.Output("git-upload-pack 'ana/shop'")
+	if err == nil || !strings.Contains(string(reply), "ERR this is not a fetch request") {
+		t.Errorf("an endless request: %v", err)
+	}
 	// Protocol 0, a have in the second group: a hidden id is as an unknown one.
 	packet := func(s string) string { return fmt.Sprintf("%04x%s", len(s)+4, s) }
 	answer := func(have string) string {

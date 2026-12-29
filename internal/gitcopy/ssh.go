@@ -157,14 +157,14 @@ func sshSection(r io.Reader, v2 bool, first func()) ([]byte, error) {
 			return nil, errors.New("a packet has no length")
 		}
 		out = append(out, n[:]...)
+		if len(out)+max(size-4, 0) > maxRequest {
+			return nil, errors.New("the request is too large")
+		}
 		if size == 0 {
 			return out, nil
 		}
 		if size <= 2 { // delimiter, end
 			continue
-		}
-		if len(out)+size-4 > maxRequest {
-			return nil, errors.New("the request is too large")
 		}
 		at := len(out)
 		out = append(out, make([]byte, size-4)...)
@@ -187,6 +187,45 @@ func packetLength(n [4]byte) (int, bool) {
 		size = size<<4 | d
 	}
 	return size, size != 3 && size <= 65520
+}
+
+// growing is one request: above smallRequest it counts against git_at_once
+// before it is read further, as over HTTPS.
+type growing struct {
+	r     io.Reader
+	n     int
+	large func() (func(), *refusal)
+	done  func() // nil: not counted
+	no    *refusal
+}
+
+func (g *growing) Read(p []byte) (int, error) {
+	if g.n >= smallRequest && g.done == nil {
+		if g.done, g.no = g.large(); g.no != nil {
+			return 0, errors.New(g.no.text)
+		}
+	}
+	n, err := g.r.Read(p)
+	g.n += n
+	return n, err
+}
+
+func (g *growing) end() {
+	if g.done != nil {
+		g.done()
+	}
+}
+
+// why is the refusal for a request that could not be read.
+func (g *growing) why(text string, cause error) *refusal {
+	if g.no != nil {
+		return g.no
+	}
+	return &refusal{text: text, cause: cause}
+}
+
+func (c *Copies) growing(ctx context.Context, caller *access.Caller, s *sshRun) *growing {
+	return &growing{r: s, large: func() (func(), *refusal) { return c.hold(ctx, caller, s.r, "git_large") }}
 }
 
 // prepare is what a fetch needs once before git may make a pack: a place in the
@@ -246,13 +285,15 @@ func (c *Copies) sshUpload(ctx context.Context, s *sshRun) int {
 	}
 	for {
 		s.limit(firstByte)
-		body, err := sshSection(s, true, func() { s.limit(quiet) })
+		in := c.growing(ctx, caller, s)
+		body, err := sshSection(in, true, func() { s.limit(quiet) })
+		in.end() // what follows counts by itself
 		if err == io.EOF || err == nil && string(body) == "0000" {
 			c.log(ctx, op, caller, s.r, nil)
 			return 0
 		}
 		if err != nil {
-			return c.no(ctx, op, caller, s, &refusal{text: "this is not a fetch request", cause: err})
+			return c.no(ctx, op, caller, s, in.why("this is not a fetch request", err))
 		}
 		no := func() *refusal {
 			var no *refusal
@@ -326,8 +367,18 @@ func (c *Copies) sshUploadOne(ctx context.Context, s *sshRun, caller *access.Cal
 	}()
 	s.limit(firstByte)
 	in := &checkedInput{next: func() ([]byte, error) {
-		body, err := sshSection(s, false, func() { s.limit(quiet) })
+		large := c.growing(ctx, caller, s)
+		body, err := sshSection(large, false, func() { s.limit(quiet) })
+		large.end()
 		if err != nil {
+			if err == io.EOF {
+				return nil, err
+			}
+			mu.Lock()
+			refused = large.why("this is not a fetch request", err)
+			mu.Unlock()
+			io.WriteString(s, pkt("ERR "+refused.text+"\n"))
+			cancel()
 			return nil, err
 		}
 		s.limit(firstByte)
@@ -417,9 +468,11 @@ func (c *Copies) sshReceive(ctx context.Context, s *sshRun) int {
 	}
 
 	s.limit(firstCommand) // a pre-push hook may run tests now
-	head, req, err := readCommands(s, maxCommandBytes)
+	large := c.growing(ctx, caller, s)
+	head, req, err := readCommands(large, maxCommandBytes)
+	large.end()
 	if err != nil {
-		return c.no(ctx, op, caller, s, &refusal{text: "this is not a push request", cause: err})
+		return c.no(ctx, op, caller, s, large.why("this is not a push request", err))
 	}
 	if len(req.commands) == 0 {
 		return 0
