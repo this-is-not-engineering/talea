@@ -112,7 +112,7 @@ The [proposal](docs/proposal.md#plan) says what each step must show before the n
 
 ## The name
 
-*Talea* is Latin for a cutting used to grow a new plant, which is also what a scion is.
+*Talea* is Latin for a cutting used to grow a new plant.
 
 ## Credits
 
