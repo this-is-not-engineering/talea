@@ -57,6 +57,12 @@ func TestReadPointers(t *testing.T) {
 			t.Errorf("%+v", object[1:])
 		}
 
+		missing := e.v1(e.ana, "lfs_missing", `{"repo":"ana/app"}`)
+		if missing.status != 200 || !strings.Contains(missing.body, strings.Repeat("ab", 32)) || !strings.Contains(missing.body, `"path":"gone.bin"`) ||
+			strings.Contains(missing.body, id.String()) || strings.Contains(missing.body, `"cursor"`) {
+			t.Errorf("lfs_missing: %d %s", missing.status, missing.body)
+		}
+		e.expect(e.v1(e.ana, "lfs_missing", `{"repo":"ana/app","cursor":"eHl6"}`), 400, "invalid")
 		list := e.v1(e.ana, "dir_list", `{"repo":"ana/app"}`)
 		if n := strings.Count(list.body, `"lfs":`); n != 2 {
 			t.Errorf("dir_list: %s", list.body)

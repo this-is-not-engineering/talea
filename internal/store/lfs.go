@@ -6,6 +6,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -357,5 +358,47 @@ func (s *Store) MissingObjects(ctx context.Context, repo format.RowID, after []b
 		}
 		out[i].Path, out[i].ChangesetID = string(path), format.ID(id)
 	}
+	return out, nil
+}
+
+// LFSMissingInput is the input of lfs_missing.
+type LFSMissingInput struct {
+	Repo   string `json:"repo"`
+	Cursor string `json:"cursor,omitempty"`
+}
+
+// LFSMissingOutput is the output of lfs_missing.
+type LFSMissingOutput struct {
+	Objects []MissingObject `json:"objects"`
+	Cursor  string          `json:"cursor,omitempty"`
+}
+
+// LFSMissing is the operation lfs_missing.
+func (s *Store) LFSMissing(ctx context.Context, c *access.Caller, in LFSMissingInput) (out LFSMissingOutput, err error) {
+	limit, after, err := page(0, in.Cursor)
+	if err != nil {
+		return out, err
+	}
+	last, err := hex.DecodeString(after)
+	if err != nil {
+		return out, fmt.Errorf("%w: the cursor cannot be read", format.ErrInvalid)
+	}
+	var repo format.RowID
+	if err := s.view(ctx, func(tx *sql.Tx) error {
+		r, err := opened(ctx, tx, c, in.Repo)
+		repo = r.Access.ID
+		return err
+	}); err != nil {
+		return out, err
+	}
+	list, err := s.MissingObjects(ctx, repo, last, limit+1)
+	if err != nil {
+		return out, err
+	}
+	if len(list) > limit {
+		list = list[:limit]
+		out.Cursor = nextPage(hex.EncodeToString(list[limit-1].OID[:]))
+	}
+	out.Objects = append([]MissingObject{}, list...)
 	return out, nil
 }
