@@ -17,10 +17,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/this-is-not-engineering/talea/internal/access"
+	"github.com/this-is-not-engineering/talea/internal/db"
 	"github.com/this-is-not-engineering/talea/internal/format"
 	"github.com/this-is-not-engineering/talea/internal/store"
 	"github.com/this-is-not-engineering/talea/internal/taltest"
@@ -618,5 +620,96 @@ func TestOutgoing(t *testing.T) {
 		if got := ask(request); got != want {
 			t.Errorf("%q: %q, want %q", request, got, want)
 		}
+	}
+}
+
+// A relaxed message of the strict check passes and stands in the report, and the
+// commit keeps its id.
+func TestImportWarnings(t *testing.T) {
+	eachServed(t, func(t *testing.T, e *served) {
+		source := generated(t)
+		tree := trimmed(t, source, "rev-parse", "HEAD^{tree}")
+		cmd := exec.Command("git", "hash-object", "-t", "commit", "-w", "--stdin", "--literally")
+		cmd.Dir = source
+		cmd.Stdin = strings.NewReader("tree " + tree + "\nauthor a <a@example.com> 1700000000 +051800\n" +
+			"committer a <a@example.com> 1700000000 +0000\n\nodd zone\n")
+		out, err := cmd.Output()
+		e.must(err)
+		odd := strings.TrimSpace(string(out))
+		taltest.Git(t, source, "update-ref", "refs/heads/odd", odd)
+
+		repo := e.repo("ana/app")
+		im := e.importer()
+		e.bundle(im, "ana/app", repo, source)
+		r := e.wantDone(im, "ana/app")
+		if len(r.Warnings) != 1 || r.Warnings[0].Message != "badTimezone" || r.Warnings[0].Count != 1 || r.Warnings[0].Objects[0].String() != odd {
+			t.Errorf("warnings: %+v", r.Warnings)
+		}
+		clone := filepath.Join(t.TempDir(), "clone")
+		taltest.Git(t, ".", "clone", "-q", "--mirror", e.url("ana/app"), clone)
+		if got := trimmed(t, clone, "rev-parse", "refs/heads/odd"); got != odd {
+			t.Error("the commit has another id:", got)
+		}
+	})
+}
+
+// TestImportKillChild is the server that TestImportKill kills.
+func TestImportKillChild(t *testing.T) {
+	point := os.Getenv("TAL_CRASH")
+	if point == "" {
+		return
+	}
+	os.Setenv("TAL_TEST_KILL", point+":1")
+	taltest.SetHook()
+	d, err := db.Open(bg, os.Getenv("TAL_CRASH_DSN"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := os.Getenv("TAL_CRASH_DIR")
+	s := store.New(d, data)
+	c := New(bg, Config{DB: d, Store: s, Limiter: access.NewLimiter(), DataDir: data, Server: format.RowID{9}})
+	im, err := NewImporter(bg, c, credentialKeyForTest, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	j, err := s.TakeJob(bg, "import")
+	if err != nil || j == nil {
+		t.Fatal("no job:", err)
+	}
+	t.Fatal("not killed:", s.RunJob(bg, j, im.Run))
+}
+
+// A server that dies during an import goes on with it after its next start.
+func TestImportKill(t *testing.T) {
+	for _, point := range []string{"import.batch", "import.before_refs"} {
+		t.Run(point, func(t *testing.T) {
+			eachServed(t, func(t *testing.T, e *served) {
+				source := generated(t)
+				repo := e.repo("ana/app")
+				e.bundle(e.importer(), "ana/app", repo, source)
+				e.c.Close()
+
+				ctx, cancel := context.WithTimeout(bg, 90*time.Second)
+				defer cancel()
+				cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestImportKillChild$")
+				cmd.Env = append(os.Environ(), "TAL_CRASH="+point, "TAL_CRASH_DSN="+e.dsn, "TAL_CRASH_DIR="+e.data)
+				out, err := cmd.CombinedOutput()
+				var exit *exec.ExitError
+				if !errors.As(err, &exit) || exit.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
+					t.Fatalf("the child did not die at %s: %v\n%s", point, err, out)
+				}
+
+				// The next start: the next epoch, and the lease has ended.
+				e.exec(`UPDATE homes SET epoch = epoch + 1`)
+				e.exec(`UPDATE jobs SET lease_until = 0, run_after = 0`)
+				e.connect()
+				r := e.wantDone(e.importer(), "ana/app")
+				if r.Refs.Created != len(imported) {
+					t.Errorf("after the kill: %+v", r)
+				}
+				e.same(source, "ana/app", imported)
+				e.rows()
+			})
+		})
 	}
 }
