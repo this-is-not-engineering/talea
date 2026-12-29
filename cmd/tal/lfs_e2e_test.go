@@ -7,12 +7,20 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"io"
+	"log"
 	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/this-is-not-engineering/talea/internal/format"
 	"github.com/this-is-not-engineering/talea/internal/taltest"
@@ -27,9 +35,32 @@ func (f *forge) reachable() {
 	must(f.t, err)
 	addr := l.Addr().String()
 	must(f.t, l.Close())
+	// A proxy in front that can cut a download in the middle.
+	proxy := httptest.NewServer(&httputil.ReverseProxy{
+		Rewrite: func(r *httputil.ProxyRequest) {
+			r.SetURL(&url.URL{Scheme: "http", Host: addr})
+			r.Out.Host = r.In.Host
+		},
+		ModifyResponse: func(res *http.Response) error {
+			q := res.Request
+			if q.Method != "GET" || !strings.Contains(q.URL.Path, "/info/lfs/objects/") {
+				return nil
+			}
+			if part := q.Header.Get("Range"); part != "" {
+				f.ranges.Store(part, true)
+			}
+			if f.cut.CompareAndSwap(true, false) {
+				res.Body = io.NopCloser(io.MultiReader(io.LimitReader(res.Body, res.ContentLength/2), iotest.ErrReader(io.ErrUnexpectedEOF)))
+			}
+			return nil
+		},
+		ErrorLog: log.New(io.Discard, "", 0),
+	})
+	f.t.Cleanup(proxy.Close)
+	public := proxy.Listener.Addr().String()
 	b, err := os.ReadFile(f.in.config)
 	must(f.t, err)
-	b = bytes.Replace(b, []byte(`"https://tal.example"`), []byte(`"http://`+addr+`"`), 1)
+	b = bytes.Replace(b, []byte(`"https://tal.example"`), []byte(`"http://`+public+`"`), 1)
 	b = bytes.Replace(b, []byte(`"http_addr":"127.0.0.1:0"`), []byte(`"http_addr":"`+addr+`"`), 1)
 	must(f.t, os.WriteFile(f.in.config, b, 0o600))
 	f.start()
@@ -79,8 +110,17 @@ func TestLFSEndToEnd(t *testing.T) {
 		copyDir := f.clone(f.admin, "ana/shop")
 		sameFiles(t, copyDir, map[string]string{"big.bin": pointerOf(large)})
 		run(copyDir, "lfs", "install", "--local")
-		run(copyDir, "lfs", "pull")
+		// The first download is cut in the middle: git-lfs asks for the rest.
+		f.cut.Store(true)
+		if out, err := f.git(copyDir, "lfs", "pull"); err != nil {
+			t.Log("the cut pull:", out)
+			run(copyDir, "lfs", "pull")
+		}
 		sameFiles(t, copyDir, map[string]string{"big.bin": large})
+		if _, asked := f.ranges.Load("bytes=" + strconv.Itoa(len(large)/2) + "-" + strconv.Itoa(len(large)-1)); !asked {
+			f.ranges.Range(func(k, _ any) bool { t.Log("range:", k); return true })
+			t.Error("no Range request after a cut download")
+		}
 
 		// A pointer without its object: the push says what to do.
 		bare := f.clone(f.admin, "ana/shop")
