@@ -40,6 +40,8 @@ With TAL_SERVER and TAL_TOKEN:
   log <repo> [<rev>] [--path <p>] [--base <rev>] [--first-parent] [-n <n>] [--json]
   diff <repo> <rev> [--base <rev>] [--merge-base] [--glob <glob>] [--stat] [--json]
   land <repo> <changeset> [--to <branch>] [--how rebase|exact] [--dry-run] [--json]
+  import <url|directory|bundle> <repo> [--json]
+  import --stop <repo>
   mcp
 `
 
@@ -134,6 +136,8 @@ func run(ctx context.Context, args []string) error {
 		return diffCommand(ctx, rest)
 	case "land":
 		return landCommand(ctx, rest)
+	case "import":
+		return importCommand(ctx, rest)
 	case "mcp":
 		return mcpProxy(ctx, rest, os.Stdin, os.Stdout)
 	case "help", "-h", "--help":
