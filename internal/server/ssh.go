@@ -199,7 +199,7 @@ func (s *sshServer) handle(c net.Conn, from netip.Addr) {
 	defer done()
 	s.touch(ctx, print)
 	go ssh.DiscardRequests(requests) // no port forwarding
-	go s.watch(ctx, c, conn, print)
+	go s.watch(ctx, c, conn, print, aliveTime)
 	s.channels(ctx, c, from, print, channels)
 }
 
@@ -264,8 +264,8 @@ func (s *sshServer) channels(ctx context.Context, c net.Conn, from netip.Addr, p
 
 // watch cuts a client that misses three questions, and one whose key is no
 // longer valid: revoked, expired, or of a disabled account.
-func (s *sshServer) watch(ctx context.Context, c net.Conn, conn *ssh.ServerConn, print []byte) {
-	tick := time.NewTicker(aliveTime)
+func (s *sshServer) watch(ctx context.Context, c net.Conn, conn *ssh.ServerConn, print []byte, every time.Duration) {
+	tick := time.NewTicker(every)
 	defer tick.Stop()
 	for {
 		select {
@@ -278,7 +278,7 @@ func (s *sshServer) watch(ctx context.Context, c net.Conn, conn *ssh.ServerConn,
 			c.Close()
 			return
 		}
-		cut := time.AfterFunc(3*aliveTime, func() { conn.Close() })
+		cut := time.AfterFunc(3*every, func() { conn.Close() })
 		_, _, err := conn.SendRequest("keepalive@openssh.com", true, nil)
 		cut.Stop()
 		if err != nil {

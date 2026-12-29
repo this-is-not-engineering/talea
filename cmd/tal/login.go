@@ -35,9 +35,19 @@ type kept struct {
 	Account string `json:"account"`
 }
 
+// origin is scheme://host of a URL: the keychain and git know a server by it.
+func origin(server string) string {
+	u, err := url.Parse(server)
+	if err != nil {
+		return server
+	}
+	return u.Scheme + "://" + u.Host
+}
+
 // keychain runs the program of the system for its keychain. The secret goes in
 // by stdin: an argument is visible to every program on the machine.
 func keychain(ctx context.Context, verb, server, secret string) (string, error) {
+	server = origin(server)
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "linux":
@@ -160,6 +170,10 @@ func (c *client) signIn(ctx context.Context, issuer string, device bool) (kept, 
 	provider, err := oidc.NewProvider(ctx, chosen.URL)
 	if err != nil {
 		return k, fmt.Errorf("the identity provider: %w", err)
+	}
+	// The page goes to the browser of the system: nothing but a web page.
+	if e := provider.Endpoint(); !strings.HasPrefix(e.AuthURL, "https://") {
+		return k, fmt.Errorf("the identity provider names a sign-in page without https: %q", e.AuthURL)
 	}
 	conf := &oauth2.Config{ClientID: chosen.ClientID, Endpoint: provider.Endpoint(), Scopes: []string{"openid", "profile", "email"}}
 	conf.Endpoint.AuthStyle = oauth2.AuthStyleInParams // a public client has no secret
@@ -284,7 +298,7 @@ func deviceFlow(ctx context.Context, conf *oauth2.Config) (*oauth2.Token, error)
 // gitHelper makes git ask tal for the password of one server, and no other
 // helper: those would keep our token elsewhere. Without add it takes that back.
 func gitHelper(ctx context.Context, server string, add bool) error {
-	key := "credential." + server + ".helper"
+	key := "credential." + origin(server) + ".helper"
 	run := func(args ...string) error {
 		out, err := exec.CommandContext(ctx, "git", append([]string{"config", "--global"}, args...)...).CombinedOutput()
 		if err != nil {

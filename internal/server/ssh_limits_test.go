@@ -85,6 +85,18 @@ func TestSSHConnectionLimits(t *testing.T) {
 		t.Cleanup(func() {
 			s.close(ctx)
 			must(t, <-served)
+			// The variables are set back only when no connection reads them.
+			for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+				s.mu.Lock()
+				open := len(s.conns)
+				s.mu.Unlock()
+				if open == 0 {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("connections stay open:", open)
+				}
+			}
 		})
 
 		dial := func(signer ssh.Signer) *ssh.Client {
