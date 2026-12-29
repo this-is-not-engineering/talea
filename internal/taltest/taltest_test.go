@@ -258,7 +258,9 @@ func TestEveryUserOfDBRunsBoth(t *testing.T) {
 		} else if err != nil {
 			t.Fatal(err)
 		}
-		if !slices.Contains(p.Imports, "github.com/this-is-not-engineering/talea/internal/db") {
+		// Without database/sql it runs no statement: it takes only the errors of db.
+		if !slices.Contains(p.Imports, "database/sql") ||
+			!slices.Contains(p.Imports, "github.com/this-is-not-engineering/talea/internal/db") {
 			continue
 		}
 		users++

@@ -395,3 +395,65 @@ func TestRuns(t *testing.T) {
 		}
 	})
 }
+
+// A token without a parent has no chain that asks its maker for credentials,
+// so a maker without them cannot hand them out. Else an old login makes a
+// service of its own and, from that service, a token for a year.
+func TestNoCredentialsWithoutAParent(t *testing.T) {
+	eachDB(t, func(e *env) {
+		e.account("person", "ana")
+		login := e.login("ana")
+		id := e.caller(login).TokenID
+		e.exec(`UPDATE tokens SET created_at = $1 WHERE token_id = $2`, time.Now().Add(-time.Hour).UnixMicro(), id[:])
+		old := e.caller(login)
+		get(e, func(tx *sql.Tx) (Account, error) {
+			return PrincipalCreate(ctx, tx, old, PrincipalCreateInput{Kind: "service", Name: "ana.bot"})
+		})
+		admin := e.caller(e.create(e.root, TokenCreateInput{For: "operator", Scope: []ScopeItem{item("*", "server_admin")}}).Token)
+
+		for what, x := range map[string]struct {
+			c  *Caller
+			in TokenCreateInput
+		}{
+			"a service, named":   {old, TokenCreateInput{For: "ana.bot", Scope: []ScopeItem{item("*", "credentials")}}},
+			"a service, null":    {old, TokenCreateInput{For: "ana.bot"}},
+			"a person, by admin": {admin, TokenCreateInput{For: "ana"}},
+		} {
+			e.refused(what, ErrDenied, func(tx *sql.Tx) error { _, err := TokenCreate(ctx, tx, x.c, x.in); return err })
+		}
+		made := e.create(old, TokenCreateInput{For: "ana.bot", Scope: []ScopeItem{item("*", "read")}})
+		if e.caller(made.Token).Credentials {
+			t.Error("a token of an old login has credentials")
+		}
+	})
+}
+
+// token_create must not tell whether a repository exists to someone who cannot
+// read it, also not to a run whose service reads it through the server.
+func TestTokenCreateHidesRepositories(t *testing.T) {
+	eachDB(t, func(e *env) {
+		w := newWorld(e)
+		run := e.caller(w.botRun(w.bob).Token)
+		for what, x := range map[string]struct {
+			c     *Caller
+			right string
+		}{
+			"assume in a repository":   {w.eve, "assume"},
+			"a run, server grant only": {run, "read"},
+		} {
+			answer := func(repo string) string {
+				err := e.do(func(tx *sql.Tx) error {
+					_, err := TokenCreate(ctx, tx, x.c, TokenCreateInput{Scope: []ScopeItem{item(repo, x.right)}})
+					return err
+				})
+				if err == nil {
+					return "made"
+				}
+				return err.Error()
+			}
+			if there, missing := answer("bob/secret"), answer("bob/nothing"); there != missing {
+				t.Errorf("%s: %q for a repository, %q for none", what, there, missing)
+			}
+		}
+	})
+}

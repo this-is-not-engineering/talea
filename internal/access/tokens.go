@@ -112,9 +112,13 @@ func TokenCreate(ctx context.Context, tx *sql.Tx, c *Caller, in TokenCreateInput
 	if in.Scope == nil && (run || target.kind == "agent") {
 		return out, invalid("a token for an agent or a run must have a list as its scope")
 	}
-	scope, err := storedScope(ctx, tx, c, target, in.As != "", in.Scope)
+	scope, err := storedScope(ctx, tx, c, target, run, in.Scope)
 	if err != nil {
 		return out, err
+	}
+	// A token without a parent has no chain that asks its maker for credentials.
+	if parent == none && !c.Credentials && (in.Scope == nil || namesCredentials(scope)) {
+		return out, denied("without credentials, a token for another account needs a list that does not name them")
 	}
 
 	life, most := serviceLife, maxLife
@@ -275,22 +279,27 @@ func storedScope(ctx context.Context, tx *sql.Tx, c *Caller, target *account, ru
 		out[i] = s
 		out[i].In = make([]string, len(s.In))
 		for j, word := range s.In {
+			// By the word alone: after a lookup the answer would tell that a
+			// repository exists.
+			if assume != strings.HasPrefix(word, "service:") {
+				return nil, invalid("assume is in service:<name>, and only assume is")
+			}
 			place, err := placeOf(ctx, tx, word)
 			if err != nil {
 				return nil, err
-			}
-			if assume != (place.service != nil) {
-				return nil, invalid("assume is in service:<name>, and only assume is")
 			}
 			// A repository that neither the caller nor the new token's account
 			// can read is as missing as any other.
 			if place.repo != nil {
 				ok := false
+				// The caller without its scope, but a run keeps its starter.
+				self := *c
+				self.Layers = nil
 				other := &Caller{Principal: target.id, For: target.actsFor()}
 				if run { // no grants on the server in a run
 					other.Launcher = c.Principal
 				}
-				for _, who := range []*Caller{{Principal: c.Principal, For: c.For}, other} {
+				for _, who := range []*Caller{&self, other} {
 					answer, err := May(ctx, tx, who, Ask{Right: "read"}, place.repo)
 					if err != nil {
 						return nil, err
