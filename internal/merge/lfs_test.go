@@ -67,3 +67,18 @@ func TestLargeFiles(t *testing.T) {
 		}
 	})
 }
+
+// large-files.md, "Tests that prove it" 11: an image keeps its content id
+// through from, content_id and delete.
+func TestImageKeepsItsID(t *testing.T) {
+	each(t, func(t *testing.T, e *env) {
+		image := "\x89PNG\r\n\x1a\n\x00\x00 not a whole image"
+		id, _ := format.HashContent([]byte(image))
+		first := e.create(in(root, Change{Path: "a.png", ContentID: e.upload(image)}))
+		moved := e.create(in(first.ChangesetID, Change{Path: "b.png", From: &From{first.ChangesetID.String(), "a.png"}}, Change{Path: "a.png", Delete: true}))
+		again := e.create(in(moved.ChangesetID, Change{Path: "c.png", ContentID: id.String()}))
+		if tree := e.tree(again.ChangesetID); len(tree) != 2 || tree["b.png"] != image || tree["c.png"] != image {
+			t.Errorf("tree %q", tree)
+		}
+	})
+}
