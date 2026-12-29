@@ -35,6 +35,9 @@ const (
 // Variables only for the tests.
 var maxUnpacked int64 = 8 << 30
 
+// maxDiff bounds the paths of one commit: more do not fit a changeset.
+var maxDiff int64 = format.MaxChangesBytes
+
 var quarantineName = regexp.MustCompile(`^tmp_objdir-incoming-[A-Za-z0-9]{6}$`)
 
 // pushedKept is one command that PreReceive took, and what it found out.
@@ -576,7 +579,9 @@ func (c *Copies) checkPaths(ctx context.Context, run *pushRun, stage string, id 
 	}
 	var out bytes.Buffer
 	if err := Run(ctx, Command{GitDir: stage, Args: append(args, id.String()),
-		Env: []string{"GIT_NO_REPLACE_OBJECTS=1"}, Stdout: &out}); err != nil {
+		Env: []string{"GIT_NO_REPLACE_OBJECTS=1"}, Stdout: &out, MaxOutput: maxDiff}); errors.Is(err, format.ErrTooLarge) {
+		return refused("Commit %s changes more paths than one commit may.", id.String()[:7])
+	} else if err != nil {
 		return err
 	}
 	var denied []byte
