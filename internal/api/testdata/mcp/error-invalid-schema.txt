@@ -1,0 +1,13 @@
+tools/call file_read
+{
+  "repo": "ana/app",
+  "revv": "main",
+  "files": [
+    {
+      "path": "a.txt"
+    }
+  ]
+}
+
+200 isError=true
+validating "arguments": validating root: unexpected additional properties ["revv"]

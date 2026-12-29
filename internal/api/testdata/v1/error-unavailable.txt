@@ -1,0 +1,29 @@
+POST /v1/changeset_create
+{
+  "repo": "ana/app",
+  "parent_id": "<id1>",
+  "message": "m",
+  "changes": [
+    {
+      "path": "a.txt",
+      "edits": [
+        {
+          "old": "hello",
+          "new": "bye"
+        }
+      ]
+    }
+  ]
+}
+
+503
+Content-Type: application/json
+Retry-After: <s>
+{
+  "error": {
+    "code": "unavailable",
+    "message": "the server cannot answer now",
+    "retry": true,
+    "retry_after_ms": <ms>
+  }
+}

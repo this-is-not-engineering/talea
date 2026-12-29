@@ -1,0 +1,48 @@
+POST /v1/file_read
+{
+  "repo": "ana/app",
+  "files": [
+    {
+      "path": "a.txt"
+    },
+    {
+      "path": "docs/b.txt"
+    },
+    {
+      "path": "none"
+    }
+  ]
+}
+
+200
+Content-Type: application/json
+{
+  "changeset_id": "<id1>",
+  "ref": "refs/heads/main",
+  "files": [
+    {
+      "path": "a.txt",
+      "content_id": "<id2>",
+      "size": 6,
+      "start_line": 1,
+      "text": "hello\n",
+      "total_lines": 1
+    },
+    {
+      "path": "docs/b.txt",
+      "content_id": "<id3>",
+      "size": 10,
+      "start_line": 1,
+      "text": "one\r\ntwo\r\n",
+      "total_lines": 2,
+      "eol": "crlf"
+    },
+    {
+      "path": "none",
+      "error": {
+        "code": "not_found",
+        "message": "no such path at this revision"
+      }
+    }
+  ]
+}

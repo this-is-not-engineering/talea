@@ -1,0 +1,26 @@
+POST /v1/changeset_create
+{
+  "repo": "ana/app",
+  "parent_id": "<id1>",
+  "message": "m",
+  "changes": [
+    {
+      "path": "c",
+      "text": "c"
+    }
+  ]
+}
+
+403
+Content-Type: application/json
+{
+  "error": {
+    "code": "denied",
+    "message": "the token has no right write on ana/app",
+    "retry": false,
+    "details": {
+      "lacks": "token",
+      "right": "write"
+    }
+  }
+}

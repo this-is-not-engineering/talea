@@ -1,0 +1,16 @@
+POST /v1/grant_set
+{
+  "principal": "bob",
+  "in": "ana/app",
+  "right": "read",
+  "expires": <micros>
+}
+
+200
+Content-Type: application/json
+{
+  "principal": "bob",
+  "in": "ana/app",
+  "right": "read",
+  "expires_at": <micros>
+}

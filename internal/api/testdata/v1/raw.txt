@@ -1,0 +1,12 @@
+GET /v1/repos/ana/app/raw/main/docs/b.txt
+
+200
+Content-Type: text/plain; charset=utf-8
+Cache-Control: private, no-cache
+Content-Security-Policy: sandbox; default-src 'none'
+ETag: "<id1>"
+Talea-Changeset: <id2>
+X-Content-Type-Options: nosniff
+one
+two
+

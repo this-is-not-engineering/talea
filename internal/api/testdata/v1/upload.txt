@@ -1,0 +1,11 @@
+PUT /v1/repos/ana/app/blobs
+hello
+
+200
+Content-Type: application/json
+{
+  "content_id": "<id1>",
+  "git_id": "<git1>",
+  "size": 6,
+  "expires_at": <micros>
+}

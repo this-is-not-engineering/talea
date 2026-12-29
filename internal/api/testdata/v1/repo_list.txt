@@ -1,0 +1,18 @@
+POST /v1/repo_list
+{}
+
+200
+Content-Type: application/json
+{
+  "repos": [
+    {
+      "repo_id": "<row1>",
+      "repo": "ana/app",
+      "visibility": "private",
+      "default_branch": "refs/heads/main",
+      "mode": "normal",
+      "created_at": <micros>,
+      "event_no": 0
+    }
+  ]
+}

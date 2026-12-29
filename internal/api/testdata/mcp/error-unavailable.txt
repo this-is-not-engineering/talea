@@ -1,0 +1,20 @@
+tools/call changeset_create
+{
+  "repo": "ana/app",
+  "parent_id": "<id1>",
+  "message": "m",
+  "changes": [
+    {
+      "path": "a.txt",
+      "edits": [
+        {
+          "old": "hello",
+          "new": "bye"
+        }
+      ]
+    }
+  ]
+}
+
+200 isError=true
+== unavailable: the server cannot answer now

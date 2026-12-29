@@ -1,0 +1,4 @@
+go test fuzz v1
+string("token_create")
+string("{\"scope\":[{\"in\":null,\"rights\":null}],\"label\":\"\",\"seconds\":9223372036854775807}")
+bool(false)

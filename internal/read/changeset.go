@@ -266,11 +266,11 @@ func (r *Reader) DraftList(ctx context.Context, c *access.Caller, in DraftList) 
 	// the position.
 	var after *store.Draft
 	if in.Cursor != "" {
-		_, position, err := decodeCursor(in.Cursor, opDraftList, bound)
+		changeset, position, err := decodeCursor(in.Cursor, opDraftList, bound)
 		if err != nil {
 			return out, err
 		}
-		if len(position) != 8+len(format.ID{}) {
+		if changeset != (format.ID{}) || len(position) != 8+len(format.ID{}) {
 			return out, fmt.Errorf("%w: the cursor cannot be read", format.ErrInvalid)
 		}
 		after = &store.Draft{CreatedAt: int64(binary.BigEndian.Uint64(position)), ID: format.ID(position[8:])}

@@ -1,0 +1,6 @@
+tools/call repo_list
+{}
+
+200 isError=true
+== rate_limited: the limit calls_per_minute is 1
+{"limit":"calls_per_minute","max":1}

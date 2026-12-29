@@ -1,0 +1,11 @@
+tools/call dir_list
+{
+  "repo": "ana/app",
+  "glob": "**/*.txt"
+}
+
+200 isError=false
+== repo ana/app  changeset <id1>  refs/heads/main
+== a.txt  6 bytes
+== docs/b.txt  10 bytes
+== end of results

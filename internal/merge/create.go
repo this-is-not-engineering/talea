@@ -122,13 +122,24 @@ func (o ChangesetCreateOutput) Text() string {
 	return b.String()
 }
 
+// maxListed keeps the text for an agent within its 24 KiB (reading.md).
+const maxListed = 8 << 10
+
 // shown keeps hidden characters out of the text for an agent.
 func shown(paths []string) string {
-	out := make([]string, len(paths))
+	var b strings.Builder
 	for i, p := range paths {
-		out[i] = read.PathOut([]byte(p))
+		s := read.PathOut([]byte(p))
+		if i > 0 {
+			if b.Len()+len(s) > maxListed {
+				fmt.Fprintf(&b, " and %d more", len(paths)-i)
+				break
+			}
+			b.WriteString(", ")
+		}
+		b.WriteString(s)
 	}
-	return strings.Join(out, ", ")
+	return b.String()
 }
 
 // Error refuses a whole call. errors.Is finds its code.

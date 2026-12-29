@@ -1,0 +1,25 @@
+POST /v1/token_create
+{
+  "for": "ana.reader",
+  "scope": [
+    {
+      "in": [
+        "ana/app"
+      ],
+      "rights": [
+        "read"
+      ]
+    }
+  ],
+  "label": "reader",
+  "seconds": 3600
+}
+
+200
+Content-Type: application/json
+{
+  "token": "<token1>",
+  "id": "<row1>",
+  "account": "ana.reader",
+  "expires_at": <micros>
+}

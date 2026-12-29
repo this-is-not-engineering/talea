@@ -1,0 +1,18 @@
+POST /v1/repo_list
+{}
+
+429
+Content-Type: application/json
+Retry-After: <s>
+{
+  "error": {
+    "code": "rate_limited",
+    "message": "the limit calls_per_minute is 1",
+    "retry": true,
+    "retry_after_ms": <ms>,
+    "details": {
+      "limit": "calls_per_minute",
+      "max": 1
+    }
+  }
+}

@@ -1,0 +1,22 @@
+tools/call changeset_create
+{
+  "repo": "ana/app",
+  "parent_id": "<id1>",
+  "message": "Change a line",
+  "changes": [
+    {
+      "path": "docs/b.txt",
+      "edits": [
+        {
+          "old": "two",
+          "new": "2"
+        }
+      ]
+    }
+  ]
+}
+
+200 isError=false
+== draft <id2>, git <git1>
+== 1 file changed: docs/b.txt
+== it is on no branch and expires <day>

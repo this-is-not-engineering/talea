@@ -1,0 +1,27 @@
+POST /v1/changeset_create
+{
+  "repo": "ana/app",
+  "parent_id": "<id1>",
+  "message": "<many a>",
+  "changes": [
+    {
+      "path": "c",
+      "text": "c"
+    }
+  ]
+}
+
+413
+Content-Type: application/json
+{
+  "error": {
+    "code": "too_large",
+    "message": "the limit message_bytes is 65536",
+    "retry": false,
+    "details": {
+      "limit": "message_bytes",
+      "max": 65536,
+      "value": 65537
+    }
+  }
+}

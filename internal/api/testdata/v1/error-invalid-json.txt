@@ -1,0 +1,18 @@
+POST /v1/repo_get
+{
+  "repo": "ana/é"
+}
+
+400
+Content-Type: application/json
+{
+  "error": {
+    "code": "invalid",
+    "message": "the body is not clean JSON: UTF-8, whole surrogate pairs and each name once",
+    "retry": false,
+    "details": {
+      "field": "body",
+      "reason": "json"
+    }
+  }
+}

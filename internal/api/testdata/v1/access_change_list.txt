@@ -1,0 +1,19 @@
+POST /v1/access_change_list
+{
+  "repo": "ana/app"
+}
+
+200
+Content-Type: application/json
+{
+  "changes": [
+    {
+      "id": "<row1>",
+      "at": <micros>,
+      "account": "ana",
+      "token_id": "<row2>",
+      "operation": "grant_set",
+      "input": "{\"principal\":\"bob\",\"in\":\"ana/app\",\"right\":\"read\",\"expires\":\"<time>\"}"
+    }
+  ]
+}

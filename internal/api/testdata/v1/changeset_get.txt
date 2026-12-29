@@ -1,0 +1,27 @@
+POST /v1/changeset_get
+{
+  "repo": "ana/app",
+  "rev": "main"
+}
+
+200
+Content-Type: application/json
+{
+  "changeset_id": "<id1>",
+  "git_id": "<git1>",
+  "parents": [],
+  "author": "Ana Example \u003cana@users.tal.example\u003e",
+  "authored_at": <micros>,
+  "committer": "Ana Example \u003cana@users.tal.example\u003e",
+  "committed_at": <micros>,
+  "ref": "refs/heads/main",
+  "message": "Add files\n",
+  "signed": true,
+  "origin": {
+    "by": "ana",
+    "acting_for": "admin init",
+    "via": "http",
+    "at": <micros>
+  },
+  "landed": []
+}

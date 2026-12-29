@@ -1,0 +1,27 @@
+POST /v1/grant_list
+{
+  "principal": "bob"
+}
+
+200
+Content-Type: application/json
+{
+  "grants": [
+    {
+      "principal": "bob",
+      "in": "bob/*",
+      "right": "repo_admin"
+    },
+    {
+      "principal": "bob",
+      "in": "bob/*",
+      "right": "repo_create"
+    },
+    {
+      "principal": "bob",
+      "in": "ana/app",
+      "right": "read",
+      "expires_at": <micros>
+    }
+  ]
+}

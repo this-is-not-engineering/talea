@@ -137,6 +137,9 @@ func show(s string) string {
 	return b.String()
 }
 
+// Show is show, for the other texts that an agent reads.
+func Show(s string) string { return show(s) }
+
 // lossy gives s as UTF-8, with U+FFFD for each bad byte.
 func lossy(s string) (string, bool) {
 	if utf8.ValidString(s) {

@@ -1,0 +1,19 @@
+POST /v1/file_read
+{
+  "repo": "ana/none",
+  "files": [
+    {
+      "path": "a.txt"
+    }
+  ]
+}
+
+404
+Content-Type: application/json
+{
+  "error": {
+    "code": "not_found",
+    "message": "no such repository",
+    "retry": false
+  }
+}
