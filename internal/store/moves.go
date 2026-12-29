@@ -31,6 +31,9 @@ type MoveCall struct {
 	Moves         []Move // at most 1,000, deletions first
 	JustStored    []format.ID
 	DefaultBranch string // a follow sets it with its last moves; "": it stays
+	// Still says in the transaction of the moves whether the job that makes them
+	// may still write. nil: the call is no job.
+	Still func(*sql.Tx) error
 }
 
 // Move is one ref. The ids are those of changesets, or of annotated tags. nil:
@@ -329,6 +332,8 @@ func (x *mover) checkCall() error {
 		return noMove(access.ErrDenied, map[string]any{"reason": mode}, "the repository does not follow another one now")
 	case mode == "removing" && via != "land" && via != "ref_set":
 		return fmt.Errorf("%w: a removal is running", db.ErrUnavailable)
+	case x.m.Still != nil:
+		return x.m.Still(x.tx)
 	}
 	return nil
 }

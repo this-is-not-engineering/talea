@@ -271,6 +271,12 @@ func (s *Store) ImportStop(ctx context.Context, c *access.Caller, in ImportInput
 			return err
 		}
 		id := repo.Access.ID
+		// The lock of moveRefs: a move of this import ends before, or sees the stop.
+		if s.db.Postgres() {
+			if _, err := tx.ExecContext(ctx, `SELECT 1 FROM repos WHERE repo_id=$1 FOR NO KEY UPDATE`, id[:]); err != nil {
+				return err
+			}
+		}
 		if _, err := tx.ExecContext(ctx, `UPDATE imports SET state='stopped', credential=NULL, progress=NULL, finished_at=$2
 			WHERE repo_id=$1 AND state IN ('waiting','running')`, id[:], now()); err != nil {
 			return err

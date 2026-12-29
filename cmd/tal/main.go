@@ -50,6 +50,7 @@ With TAL_SERVER and TAL_TOKEN:
   ssh-key revoke <key id>
   check list <repo> <rev> [--ref <branch>] [--wait] [--json]
   check set <repo> <changeset> <name> <requested|pass|fail> [--output <file|->] [--source-repo <fork>]
+  runner <name> <minutes> <command> [argument...]
   repo create <owner/name> [--public] [--default-branch <branch>]
   repo fork <repo> <owner/name>
   repo rename <repo> <owner/name>
@@ -172,6 +173,8 @@ func run(ctx context.Context, args []string) error {
 		return checkList(ctx, rest)
 	case "check set":
 		return checkSet(ctx, rest)
+	case "runner":
+		return runner(ctx, rest)
 	case "repo create":
 		return repoCreate(ctx, rest)
 	case "principal create":

@@ -178,6 +178,17 @@ func TestCheckStates(t *testing.T) {
 		endLeases(t, s)
 		step("late report", set(t, s, run, "ana/shop", c, "test", "pass"), "pass", 1)
 
+		// A runner that lost its job does not turn the next one's fail into a pass.
+		d := commit(t, s, repo, "d", map[string]string{"d": "1"})
+		step("ask d", set(t, s, dev, "ana/shop", d, "test", "requested"), "requested", 1)
+		claim(t, s, run, "test")
+		endLeases(t, s)
+		claim(t, s, other, "test")
+		step("fail of the second runner", set(t, s, other, "ana/shop", d, "test", "fail"), "fail", 1)
+		refusedSet(t, s, run, CheckSetInput{Repo: "ana/shop", ChangesetID: d.String(), Name: "test", State: "pass"}, access.ErrConflict)
+		step("late fail", set(t, s, run, "ana/shop", d, "test", "fail"), "fail", 0)
+		step("the holder takes it back", set(t, s, other, "ana/shop", d, "test", "pass"), "pass", 1)
+
 		// The end of a long log, cut at a character.
 		long := strings.Repeat("é", maxCheckOutput) + "x"
 		_, err = s.CheckSet(ctx, run, CheckSetInput{Repo: "ana/shop", ChangesetID: c.String(), Name: "test", State: "pass", Output: long})
