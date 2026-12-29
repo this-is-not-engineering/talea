@@ -5,6 +5,7 @@ package main
 // test program as its ssh: a small client on golang.org/x/crypto/ssh.
 
 import (
+	"bufio"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
@@ -19,6 +20,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 
@@ -272,14 +274,18 @@ func TestSSHEndToEnd(t *testing.T) {
 		must200(t, f.p.url, f.admin, "ssh_key_revoke", fmt.Sprintf(`{"key_id":%q}`, keyID), nil)
 		f.fails("unable to authenticate", key, t.TempDir(), "ls-remote", f.url("ana/shop"))
 
-		f.refusals(reader)
+		f.refusals(reader, main, secret)
+		// An idle connection does not hold up the stop.
+		idle, err := dialSSH(f.addr, "git", reader, f.host)
+		must(t, err)
+		defer idle.Close()
 		f.stop()
 		verify(t, f.in.config)
 	})
 }
 
 // refusals is what the server does not do, asked for without git.
-func (f *sshForge) refusals(key string) {
+func (f *sshForge) refusals(key, main, secret string) {
 	t := f.t
 	t.Helper()
 	if _, err := dialSSH(f.addr, "ana", key, f.host); err == nil {
@@ -346,4 +352,57 @@ func (f *sshForge) refusals(key string) {
 	if err := s.Wait(); err != nil || !strings.Contains(string(list), "refs/heads/main") {
 		t.Errorf("upload-pack: %v %q", err, list)
 	}
+
+	// Protocol 2 is what the server speaks when it is asked to.
+	out2 := f.talk(client, "version=2", "0000")
+	if !strings.HasPrefix(out2, "000eversion 2\n") {
+		t.Errorf("version 2: %q", out2)
+	}
+	// Protocol 0, a have in the second group: a hidden id is as an unknown one.
+	packet := func(s string) string { return fmt.Sprintf("%04x%s", len(s)+4, s) }
+	answer := func(have string) string {
+		all := f.talk(client, "", packet("want "+main+" multi_ack_detailed\n")+"0000"+
+			packet("have "+strings.Repeat("1", 40)+"\n")+"0000"+packet("have "+have+"\n")+"0000"+"0009done\n")
+		_, after, found := strings.Cut(all, "0008NAK\n")
+		if !found || !strings.Contains(after, "PACK") {
+			t.Fatalf("no pack: %q", all)
+		}
+		return after[:strings.Index(after, "PACK")]
+	}
+	if hidden, unknown := answer(secret), answer(strings.Repeat("2", 40)); hidden != unknown || strings.Contains(hidden, "ACK "+secret) {
+		t.Errorf("a hidden have: %q, an unknown one: %q", hidden, unknown)
+	}
+
+	// Silent connections from one address do not stop a login from another.
+	for range 200 {
+		c, err := net.Dial("tcp", f.addr)
+		must(t, err)
+		defer c.Close()
+	}
+	from := net.Dialer{LocalAddr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 2)}, Timeout: 10 * time.Second}
+	c, err := from.Dial("tcp", f.addr)
+	must(t, err)
+	defer c.Close()
+	must(t, c.SetDeadline(time.Now().Add(10*time.Second)))
+	line, err := bufio.NewReader(c).ReadString('\n')
+	if err != nil || line != "SSH-2.0-talea\r\n" {
+		t.Errorf("login from another address: %q %v", line, err)
+	}
+}
+
+// talk runs upload-pack on ana/shop, sends input and gives all of the answer.
+func (f *sshForge) talk(client *ssh.Client, protocol, input string) string {
+	f.t.Helper()
+	s, err := client.NewSession()
+	must(f.t, err)
+	defer s.Close()
+	if protocol != "" {
+		must(f.t, s.Setenv("GIT_PROTOCOL", protocol))
+	}
+	s.Stdin = strings.NewReader(input)
+	out, err := s.Output("git-upload-pack 'ana/shop'")
+	if err != nil {
+		f.t.Errorf("upload-pack: %v %q", err, out)
+	}
+	return string(out)
 }
