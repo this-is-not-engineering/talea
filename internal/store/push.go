@@ -20,6 +20,17 @@ type RefNow struct {
 
 // RefsNow gives every ref of repo.
 func (s *Store) RefsNow(ctx context.Context, repo format.RowID) (map[string]RefNow, error) {
+	return s.refsNow(ctx, "", repo[:])
+}
+
+// RefAt gives one ref of repo; ok false: there is none.
+func (s *Store) RefAt(ctx context.Context, repo format.RowID, name string) (now RefNow, ok bool, err error) {
+	out, err := s.refsNow(ctx, " AND r.name=$2", repo[:], name)
+	now, ok = out[name]
+	return now, ok, err
+}
+
+func (s *Store) refsNow(ctx context.Context, where string, args ...any) (map[string]RefNow, error) {
 	out := map[string]RefNow{}
 	err := each(ctx, s.db.Read, func(rows *sql.Rows) error {
 		var name string
@@ -35,7 +46,7 @@ func (s *Store) RefsNow(ctx context.Context, repo format.RowID) (map[string]RefN
 		return nil
 	}, `SELECT r.name, r.changeset_id, c.git_id, r.tag_id, t.git_id FROM refs r
 		JOIN changesets c ON c.pool_id=r.pool_id AND c.changeset_id=r.changeset_id
-		LEFT JOIN tags t ON t.pool_id=r.pool_id AND t.tag_id=r.tag_id WHERE r.repo_id=$1`, repo[:])
+		LEFT JOIN tags t ON t.pool_id=r.pool_id AND t.tag_id=r.tag_id WHERE r.repo_id=$1`+where, args...)
 	return out, err
 }
 
