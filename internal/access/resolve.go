@@ -13,6 +13,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/this-is-not-engineering/talea/internal/format"
 )
@@ -132,8 +134,8 @@ func Resolve(ctx context.Context, tx *sql.Tx, cr Credential, via string) (*Calle
 		key, err = readKey(ctx, tx, "fingerprint", cr.Fingerprint)
 	case cr.KeyID != none:
 		key, err = readKey(ctx, tx, "key_id", cr.KeyID[:])
-	default:
-		return refused("the identity provider is not built yet")
+	default: // an access token of the identity provider has no row
+		return oauthCaller(ctx, tx, cr.OAuth, via)
 	}
 	if err != nil {
 		return nil, err
@@ -236,6 +238,35 @@ func Resolve(ctx context.Context, tx *sql.Tx, cr Credential, via string) (*Calle
 	}
 	c.Launcher, c.Credentials = starter.id, false
 	return c, nil
+}
+
+// oauthCaller has one layer: the scopes of the access token, on everything that
+// the person may do. So nothing that it can do is administration.
+func oauthCaller(ctx context.Context, tx *sql.Tx, t *OAuthToken, via string) (*Caller, error) {
+	a, why, err := active(ctx, tx, t.Principal)
+	if err != nil {
+		return nil, err
+	}
+	if why != "" || a.kind != "person" {
+		return nil, &Refused{"the identity: " + why}
+	}
+	rights := slices.DeleteFunc(slices.Clone(t.Scopes), func(s string) bool { return !slices.Contains(oauthRights, s) })
+	layer := []ScopeItem{} // allows nothing
+	if len(rights) > 0 {
+		layer = []ScopeItem{{In: []string{"server"}, Rights: rights, Refs: []string{"*"}}}
+	}
+	// A claim of the provider, so it follows the rule of a label.
+	label := "oauth client " + strings.ToValidUTF8(strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, t.Client), "")
+	for len(label) > 200 {
+		_, size := utf8.DecodeLastRuneInString(label)
+		label = label[:len(label)-size]
+	}
+	return &Caller{Principal: a.id, For: a.id, Layers: [][]ScopeItem{layer}, Label: label, Via: via}, nil
 }
 
 // active loads an account that may act. why says why it may not.

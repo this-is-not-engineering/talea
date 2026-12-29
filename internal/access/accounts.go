@@ -209,6 +209,7 @@ type PrincipalSetInput struct {
 type PrincipalSetOutput struct {
 	Account Account     `json:"account"`
 	Left    []TokenInfo `json:"left,omitempty"`
+	Trusts  []Trust     `json:"left_trusts,omitempty"`
 }
 
 // PrincipalSet is the operation principal_set. It takes d only to lock rows.
@@ -271,6 +272,9 @@ func PrincipalSet(ctx context.Context, d *db.DB, tx *sql.Tx, c *Caller, in Princ
 		}
 		a.disabled = true
 		if out.Left, err = left(ctx, tx, a.id, none); err != nil {
+			return out, err
+		}
+		if out.Trusts, err = leftTrusts(ctx, tx, a.id, none); err != nil {
 			return out, err
 		}
 	case in.Disabled != nil:
@@ -416,19 +420,26 @@ type Email struct {
 	ProvenBy string `json:"proven_by"`
 }
 
+// isAddress tells whether an email can have a row.
+func isAddress(email string) bool {
+	at := strings.LastIndexByte(email, '@')
+	return format.CheckName(email) == nil && at >= 1 && at < len(email)-1 && !builtIn(strings.ToLower(email))
+}
+
+func builtIn(lower string) bool { return Host != "" && strings.HasSuffix(lower, "@users."+Host) }
+
 // EmailSet is the operation email_set. It returns the addresses of the account.
 func EmailSet(ctx context.Context, tx *sql.Tx, c *Caller, in EmailSetInput) ([]Email, error) {
 	if err := notInRun(c); err != nil {
 		return nil, err
 	}
 	lower := strings.ToLower(in.Email)
-	at := strings.LastIndexByte(lower, '@')
-	if format.CheckName(in.Email) != nil || at < 1 || at == len(lower)-1 {
-		return nil, invalid("not an email address")
-	}
 	// Every account has <name>@users.<host> without a row; nobody else may have it.
-	if Host != "" && lower[at+1:] == "users."+Host {
+	if builtIn(lower) {
 		return nil, invalid("the addresses at users.%s are built in", Host)
+	}
+	if !isAddress(in.Email) {
+		return nil, invalid("not an email address")
 	}
 	a, err := accountByName(ctx, tx, in.Principal)
 	if err != nil {
