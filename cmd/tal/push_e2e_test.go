@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 
@@ -39,6 +40,9 @@ type forge struct {
 	p     *process
 	admin string
 	work  string // a clone of ana/shop by ana
+
+	cut    atomic.Bool // the next download of a large file is cut
+	ranges sync.Map    // the Range fields of the downloads
 }
 
 func newForge(t *testing.T, dsn string) *forge {
