@@ -51,7 +51,7 @@ func wellFormed(text string) bool {
 
 type tokenRow struct {
 	id, principal, parent format.RowID
-	sshKey                bool
+	sshKey                format.RowID // the key of a token for git-lfs, else none
 	scope, label          string
 	created, expires      int64
 	revoked               bool
@@ -72,7 +72,7 @@ func readToken(ctx context.Context, tx *sql.Tx, where string, key []byte) (*toke
 		return nil, err
 	}
 	t.id, t.principal, t.parent = rowID(id), rowID(principal), rowID(parent)
-	t.sshKey, t.revoked = sshKey != nil, revoked.Valid
+	t.sshKey, t.revoked = rowID(sshKey), revoked.Valid
 	return t, nil
 }
 
@@ -89,9 +89,9 @@ func chainOf(ctx context.Context, tx *sql.Tx, t *tokenRow) (chain []*tokenRow, w
 		if t.revoked {
 			return nil, "a token of the chain is revoked", nil
 		}
-		// The rows of SSH keys come in a later step; until then such a token is refused.
-		if t.sshKey {
-			return nil, "the token belongs to an SSH key", nil
+		// Only the server makes a token for a key, and without a parent.
+		if t.sshKey != none && t.parent != none {
+			return nil, "a token for an SSH key has a parent", nil
 		}
 		chain = append(chain, t)
 		if t.parent == none {
@@ -113,6 +113,7 @@ func Resolve(ctx context.Context, tx *sql.Tx, cr Credential, via string) (*Calle
 		}
 	}
 	var t *tokenRow
+	var key *keyRow
 	var err error
 	switch {
 	case set != 1:
@@ -127,39 +128,80 @@ func Resolve(ctx context.Context, tx *sql.Tx, cr Credential, via string) (*Calle
 		t, err = readToken(ctx, tx, "token_hash", sum[:])
 	case cr.TokenID != none:
 		t, err = readToken(ctx, tx, "token_id", cr.TokenID[:])
+	case cr.Fingerprint != nil:
+		key, err = readKey(ctx, tx, "fingerprint", cr.Fingerprint)
+	case cr.KeyID != none:
+		key, err = readKey(ctx, tx, "key_id", cr.KeyID[:])
 	default:
-		return refused("SSH keys and the identity provider are not built yet")
+		return refused("the identity provider is not built yet")
 	}
 	if err != nil {
 		return nil, err
 	}
-	if t == nil {
-		return refused("unknown token")
+	if t == nil && key == nil {
+		return refused("unknown token or SSH key")
 	}
 	at := now()
-	if !cr.NoExpiry && t.expires <= at {
-		return refused("expired")
+	var chain []*tokenRow
+	var why string
+	c := &Caller{Via: via}
+	if t != nil {
+		if !cr.NoExpiry && t.expires <= at {
+			return refused("expired")
+		}
+		if chain, why, err = chainOf(ctx, tx, t); err != nil {
+			return nil, err
+		}
+		if why != "" {
+			return refused(why)
+		}
+		c.Principal, c.TokenID, c.Label = t.principal, t.id, t.label
+		// A token for git-lfs, or one made from it, goes on with its key.
+		if root := chain[len(chain)-1]; root.sshKey != none {
+			if key, err = readKey(ctx, tx, "key_id", root.sshKey[:]); err != nil {
+				return nil, err
+			}
+			if key == nil || key.principal != root.principal {
+				return refused("the SSH key of the token is missing")
+			}
+		}
+	} else {
+		if !cr.NoExpiry && key.expires <= at {
+			return refused("the SSH key is expired")
+		}
+		c.Principal, c.KeyID, c.Label = key.principal, key.id, key.label
 	}
-	chain, why, err := chainOf(ctx, tx, t)
-	if err != nil {
-		return nil, err
-	}
-	if why != "" {
-		return refused(why)
+	var scopes []string
+	if key != nil {
+		of, why, err := behind(ctx, tx, key)
+		if err != nil {
+			return nil, err
+		}
+		if why != "" {
+			return refused(why)
+		}
+		chain = append(chain, of...)
+		scopes = append(scopes, key.scope)
 	}
 
-	c := &Caller{Principal: t.principal, TokenID: t.id, Label: t.label, Via: via, Credentials: true}
+	// An SSH key is only for git, so nothing that comes from one has credentials.
+	c.Credentials = key == nil
 	for _, u := range chain {
-		var layer []ScopeItem
-		if u.scope != "null" {
-			if err := json.Unmarshal([]byte(u.scope), &layer); err != nil {
-				return refused("the scope cannot be read")
-			}
-			c.Layers = append(c.Layers, layer)
-			c.Credentials = c.Credentials && namesCredentials(layer)
-		} else {
+		scopes = append(scopes, u.scope)
+		if u.scope == "null" {
 			c.Credentials = c.Credentials && at-u.created <= freshLogin.Microseconds()
 		}
+	}
+	for _, scope := range scopes {
+		if scope == "null" {
+			continue
+		}
+		var layer []ScopeItem
+		if err := json.Unmarshal([]byte(scope), &layer); err != nil {
+			return refused("the scope cannot be read")
+		}
+		c.Layers = append(c.Layers, layer)
+		c.Credentials = c.Credentials && namesCredentials(layer)
 	}
 
 	account, why, err := active(ctx, tx, c.Principal)

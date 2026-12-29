@@ -100,7 +100,7 @@ func TestChain(t *testing.T) {
 		}
 		runID := e.caller(run).TokenID
 		e.exec(`UPDATE tokens SET ssh_key_id = $1 WHERE token_id = $2`, runID[:], runID[:])
-		e.dead("a token of an SSH key, whose rows come later", run)
+		e.dead("a token of an SSH key that has no row", run)
 
 		e.must(func(tx *sql.Tx) error { return Touch(ctx, tx, w.ana.TokenID) })
 	})
