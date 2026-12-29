@@ -114,7 +114,17 @@ The [proposal](docs/proposal.md#plan) says what each step must show before the n
 
 ## The name
 
-*Talea* is Latin for a cutting used to grow a new plant, which is also what a scion is. The design grows from Scion, the system that Anthropic described in October 2026.
+*Talea* is Latin for a cutting used to grow a new plant, which is also what a scion is.
+
+## Credits
+
+Talea is built on ideas from three systems:
+
+- **[Scion](https://www.anthropic.com/research/redesigning-source-control)** (Anthropic): the design starts from it. History is changesets on a server, and agents work through an API.
+- **[Mononoke](https://github.com/facebook/sapling/tree/main/eden/mononoke)** (Meta): the data model that Scion follows, and the open example of one store that also serves git clients.
+- **[Pando](https://openai.com/index/scaling-git-at-openai/)** (OpenAI): it shows how far a new server can go while people keep a stock git. We compared our choices with it.
+
+Talea is a separate project, not affiliated with any of them.
 
 ## License
 
