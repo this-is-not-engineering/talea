@@ -37,6 +37,9 @@ With TAL_SERVER and TAL_TOKEN:
   show <repo> [<rev>] [--json]
   changeset create <repo> --parent <id|none> (-m <text> | -F <file>)
       [--put <path>[=<file>]]... [--delete <path>]... [--input <file.json|->] [--json]
+  log <repo> [<rev>] [--path <p>] [--base <rev>] [--first-parent] [-n <n>] [--json]
+  diff <repo> <rev> [--base <rev>] [--merge-base] [--glob <glob>] [--stat] [--json]
+  land <repo> <changeset> [--to <branch>] [--how rebase|exact] [--dry-run] [--json]
   mcp
 `
 
@@ -125,6 +128,12 @@ func run(ctx context.Context, args []string) error {
 		return show(ctx, rest)
 	case "changeset create":
 		return changesetCreate(ctx, rest)
+	case "log":
+		return logCommand(ctx, rest)
+	case "diff":
+		return diffCommand(ctx, rest)
+	case "land":
+		return landCommand(ctx, rest)
 	case "mcp":
 		return mcpProxy(ctx, rest, os.Stdin, os.Stdout)
 	case "help", "-h", "--help":
