@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/this-is-not-engineering/talea/internal/taltest"
 )
@@ -155,19 +156,31 @@ func TestChecksEndToEnd(t *testing.T) {
 
 		// Corrected: ask, wait while the runner works, land what was tested.
 		right := change("2+2=4")
+		// A runner waits before there is a job.
+		type claimed struct {
+			Job *struct {
+				ID string `json:"changeset_id"`
+			} `json:"job"`
+		}
+		idle := make(chan claimed)
+		go func() {
+			var out claimed
+			post(server, runner, "claim", `{"name":"test","minutes":10,"wait_s":20}`, &out)
+			idle <- out
+		}()
+		time.Sleep(100 * time.Millisecond)
 		if out := ok(t, env(agent), "check", "set", "ana/app", right, "test", "requested"); out != "test: requested\n" {
 			t.Errorf("tal check set: %q", out)
+		}
+		if got := <-idle; got.Job == nil || got.Job.ID != right {
+			t.Fatalf("the waiting runner got %+v", got.Job)
 		}
 		waited := make(chan string)
 		go func() {
 			out, _ := program(env(agent), "check", "list", "ana/app", right, "--wait").Output()
 			waited <- string(out)
 		}()
-		id, tree = job()
-		if id != right || file(tree) != "sum.txt: 2+2=4\n" {
-			t.Fatal("job", id)
-		}
-		ok(t, env(runner), "check", "set", "ana/app", id, "test", "pass")
+		ok(t, env(runner), "check", "set", "ana/app", right, "test", "pass")
 		if out := <-waited; !strings.Contains(out, "test\tpass\tci") {
 			t.Errorf("check list --wait: %q", out)
 		}
@@ -181,6 +194,13 @@ func TestChecksEndToEnd(t *testing.T) {
 		must200(t, server, agent, "file_read", `{"repo":"ana/app","files":[{"path":"sum.txt"}]}`, &got)
 		if len(got.Files) != 1 || got.Files[0].Text != "2+2=4\n" {
 			t.Errorf("main: %+v", got)
+		}
+		// The refused land named its branch in the event of the request.
+		status, answer, err = post(server, admin, "events", `{"repo":"ana/app","limit":100}`, nil)
+		must(t, err)
+		if status != 200 || !strings.Contains(answer, `"name":"test","state":"requested","ref":"refs/heads/main"`) ||
+			!strings.Contains(answer, `"name":"test","state":"pass"`) {
+			t.Errorf("events: %d %s", status, answer)
 		}
 	})
 }
