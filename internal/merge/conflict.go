@@ -7,7 +7,6 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"math"
-	"slices"
 	"unicode/utf8"
 
 	"github.com/this-is-not-engineering/talea/internal/access"
@@ -223,5 +222,5 @@ func conflictError(c *Conflict, done []store.Pair, args Combine, via string, ski
 	if c.Cursor != "" {
 		details["cursor"] = c.Cursor
 	}
-	return refuse(access.ErrConflict, details, "changeset %s conflicts in %s", c.At.String()[:12], shown(slices.Clip(paths)))
+	return refuse(access.ErrConflict, details, "changeset %s conflicts in %s", c.At.String()[:12], shown(paths))
 }

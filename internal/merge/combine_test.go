@@ -327,6 +327,10 @@ func TestKinds(t *testing.T) {
 			branch: files{"d/.gitattributes": "f merge=union\n", "d/f": line10(5, "mine")},
 			change: files{"d/.gitattributes": "f merge=union\n", "d/f": line10(5, "yours")},
 			want:   files{"d/.gitattributes": "f merge=union\n", "d/f": line10(5, "mine\nyours")}},
+		{name: "add_add with union", base: files{".gitattributes": "f merge=union\n"},
+			branch: files{".gitattributes": "f merge=union\n", "f": "mine\n"},
+			change: files{".gitattributes": "f merge=union\n", "f": "yours\n"},
+			want:   files{".gitattributes": "f merge=union\n", "f": "mine\nyours\n"}},
 		{name: "CRLF", base: files{"f": "1\r\n2\r\n3\r\n"}, branch: files{"f": "1\r\nmine\r\n3\r\n"},
 			change: files{"f": "1\r\nyours\r\n3\r\n"}, conflicts: map[string]PathConflict{"f": {Kind: "content"}}, hunks: 1},
 		{name: "renamed and edited", base: files{"f": ten}, branch: files{"g": ten}, change: files{"f": line10(5, "x")},
@@ -657,6 +661,19 @@ func TestRewrites(t *testing.T) {
 			t.Error(got)
 		}
 
+		// The author and the message stay, the committer is the caller, now.
+		then := time.Now().Unix() - 3600
+		earlier := in(below, text("h", "h\n"))
+		earlier.Time, earlier.Message = &then, "an old change\n\nwith a body\n"
+		was := e.create(earlier)
+		h, err := e.s.Header(ctx, e.readable("ana/shop", e.combine(was.ChangesetID, onto).Head))
+		e.must(err)
+		author := fmt.Sprintf("author Ana Example <ana@example.com> %d +0000\ncommitter Ana Example <ana@example.com> ", then)
+		if !bytes.HasPrefix(h.Tail, []byte(author)) || bytes.Count(h.Tail, []byte(fmt.Sprint(then))) != 1 ||
+			!bytes.HasSuffix(h.Tail, []byte("\n\nan old change\n\nwith a body\n")) {
+			t.Errorf("tail %q", h.Tail)
+		}
+
 		// A dropped changeset is named by the one that it went into.
 		first := e.put(below, files{"f": ten, "g": ten, "x": "x\n"})
 		second := e.put(first, files{"f": line10(2, "two"), "g": ten, "x": "x\n"})
@@ -812,6 +829,15 @@ func TestCombineRefused(t *testing.T) {
 			t.Errorf("%+v", r.Details)
 		}
 
+		// A file does not become the target of a link unchecked.
+		lb := e.put(root, files{"l": "link a", "t": "two\nlines\n"})
+		theirs := e.put(lb, files{"l": "link c", "t": "two\nlines\n"})
+		call := rebase(theirs, e.put(lb, files{"l": "link b", "t": "two\nlines\n"}),
+			Resolve{Path: "l", From: &From{Rev: lb.String(), Path: "t"}})
+		if r := e.denied(e.ana, call, format.ErrInvalid); reasonsOf(r)[0] != "l link_target" {
+			t.Error(reasonsOf(r))
+		}
+
 		// The limits.
 		func() {
 			defer func(d time.Duration) { combineTime = d }(combineTime)
@@ -840,6 +866,21 @@ func TestCombineRefused(t *testing.T) {
 		if got := reasonsOf(r); !slices.Equal(got, []string{".gitmodules git_check"}) {
 			t.Error(got)
 		}
+
+		full := int64(e.drafts())
+		limit := func(n *int64) {
+			e.tx(func(tx *sql.Tx) error {
+				return access.LimitSet(ctx, tx, e.ana, access.LimitSetInput{Principal: "ana", Name: "open_drafts", Value: n})
+			})
+		}
+		limit(&full)
+		// The merged content has its file already: the sweep takes it.
+		_, err = e.run(e.ana, rebase(source, onto))
+		var over *Error
+		if !errors.As(err, &over) || !errors.Is(err, access.ErrRateLimited) || over.Details["limit"] != "open_drafts" || int64(e.drafts()) != full {
+			t.Error(err)
+		}
+		limit(nil)
 
 		e.tx(func(tx *sql.Tx) error {
 			_, err := tx.ExecContext(ctx, `UPDATE repos SET mode = 'archived' WHERE repo_id = $1`, e.repo.ID[:])

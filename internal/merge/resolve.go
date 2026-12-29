@@ -272,26 +272,29 @@ func (x *combiner) resolveContents(ctx context.Context, st *step, tip *store.Rea
 		if branch != nil && branch.Mode <= format.ModeLink {
 			c.in.BaseContentID = branch.ID.String()
 		}
+		var link bool // the mode became link here, so the target is not yet checked
 		if h, ok := assembled[p]; ok {
 			c.old, c.data = branch, h.data
 			c.mode = defaultMode(h.of, format.ModeFile)
 			if c.in.Mode != "" {
 				c.mode = modes[c.in.Mode]
 			}
+			link = c.mode == format.ModeLink
 		} else {
 			if err := k.content(ctx, x.o.Caller, c); err != nil {
 				return nil, err
 			}
-			conflict := st.conflicts[p]
-			if conflict == nil {
-				conflict = shape[p]
+			of := st.conflicts[p]
+			if of == nil {
+				of = shape[p]
 			}
-			if !c.ok() || conflict == nil || c.in.Mode != "" || c.mode == format.ModeDeleted || c.mode == format.ModeSubmodule {
-				continue
+			if c.ok() && of != nil && c.in.Mode == "" && c.mode != format.ModeDeleted && c.mode != format.ModeSubmodule {
+				was := c.mode
+				c.mode = defaultMode(of, was)
+				link = c.mode == format.ModeLink && was != format.ModeLink
 			}
-			c.mode = defaultMode(conflict, c.mode)
 		}
-		if c.mode == format.ModeLink && c.in.From == nil {
+		if link {
 			if err := k.checkLink(ctx, c); err != nil {
 				return nil, err
 			}
