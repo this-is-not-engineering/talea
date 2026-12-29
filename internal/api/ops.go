@@ -194,6 +194,7 @@ func operations() []*operation {
 		op("token_revoke", nil, writing(tokenRevoke)),
 		op("principal_create", nil, writing(access.PrincipalCreate)),
 		op("principal_set", nil, setPrincipal),
+		op("member_set", nil, writing(memberSet)),
 		op("grant_set", nil, grantSet),
 		op("grant_list", nil, reading(grantList)),
 		op("limit_set", nil, writing(func(ctx context.Context, tx *sql.Tx, c *access.Caller, in access.LimitSetInput) (access.LimitSetInput, error) {
@@ -331,6 +332,17 @@ type stopped struct {
 func tokenRevoke(ctx context.Context, tx *sql.Tx, c *access.Caller, in access.TokenRevokeInput) (stopped, error) {
 	n, err := access.TokenRevoke(ctx, tx, c, in)
 	return stopped{n}, err
+}
+
+type memberRow struct {
+	Group     string      `json:"group"`
+	Principal string      `json:"principal"`
+	Left      []tokenInfo `json:"left,omitempty"`
+}
+
+func memberSet(ctx context.Context, tx *sql.Tx, c *access.Caller, in access.MemberSetInput) (memberRow, error) {
+	out, err := access.MemberSet(ctx, tx, c, in)
+	return memberRow{out.Group, out.Principal, tokens(out.Left)}, err
 }
 
 type principalSet struct {

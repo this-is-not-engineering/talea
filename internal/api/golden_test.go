@@ -172,6 +172,9 @@ func TestGolden(t *testing.T) {
 		v1("email_set", e.ana, "email_set", `{"principal":"ana","email":"ana@example.com","primary":true,"remove":false}`)
 		v1("grant_set", e.ana, "grant_set", `{"principal":"bob","in":"ana/app","right":"read","expires":4000000000000000}`)
 		v1("grant_list", e.ana, "grant_list", `{"principal":"bob"}`)
+		e.get(e.ana, "principal_create", obj{"kind": "group", "name": "team", "display": "Team"}, nil)
+		v1("member_set", e.ana, "member_set", `{"group":"team","principal":"bob"}`)
+		v1("member_set-remove", e.ana, "member_set", `{"group":"team","principal":"bob","remove":true}`)
 		v1("limit_set", e.ana, "limit_set", `{"principal":"bob","name":"calls_per_minute","value":5}`)
 
 		out = v1("token_create", e.ana, "token_create",

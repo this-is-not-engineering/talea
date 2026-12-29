@@ -50,6 +50,7 @@ var inputs = map[string]string{
 	"token_revoke":       `{"token_id":"00000000000000000000000000000001","only_this":false}`,
 	"principal_create":   `{"kind":"person","name":"eve","display":"Eve"}`,
 	"principal_set":      `{"name":"ana","display":"x"}`,
+	"member_set":         `{"group":"acme","principal":"ana"}`,
 	"grant_set":          `{"principal":"ana","in":"$R","right":"read"}`,
 	"grant_list":         `{"in":"$R"}`,
 	"limit_set":          `{"principal":"ana","name":"calls_per_minute","value":1}`,
