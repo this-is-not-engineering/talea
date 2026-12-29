@@ -37,7 +37,7 @@ func (a *api) mcpHandler() http.Handler {
 	return mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv }, &mcp.StreamableHTTPOptions{
 		Stateless: true, JSONResponse: true, PropagateRequestCancellation: true,
 		// A proxy on the same machine sends the public Host to a loopback address.
-		// Every call needs a token, so a rebound name gets nothing.
+		// admit checks the Origin of a call without a token.
 		DisableLocalhostProtection: true,
 	})
 }
@@ -63,7 +63,17 @@ func (a *api) aroundTool(next mcp.MethodHandler) mcp.MethodHandler {
 		ran := false
 		res, err = next(context.WithValue(ctx, ranKey{}, &ran), method, req)
 		if !ran {
-			state(ctx).log(line{operation: call.Params.Name, result: "invalid"})
+			st, result := state(ctx), "invalid"
+			// The SDK refused the arguments before invoke could count the call.
+			if o := a.ops[call.Params.Name]; o != nil && o.text != "" {
+				if release, over := a.begin(ctx, st, true); over != nil {
+					e := a.toError(st, over)
+					res, err, result = errorResult(e), nil, e.Code
+				} else {
+					release()
+				}
+			}
+			st.log(line{operation: call.Params.Name, result: result})
 		}
 		return res, err
 	}

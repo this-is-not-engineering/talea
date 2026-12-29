@@ -41,10 +41,16 @@ With TAL_SERVER and TAL_TOKEN:
 `
 
 func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
-	defer stop()
-	// A second signal ends the process at once.
-	context.AfterFunc(ctx, stop)
+	ctx := context.Background()
+	// tal mcp waits in a read of stdin, which no context ends: there a signal has
+	// its usual effect.
+	if len(os.Args) < 2 || os.Args[1] != "mcp" {
+		var stop context.CancelFunc
+		ctx, stop = signal.NotifyContext(ctx, syscall.SIGTERM, os.Interrupt)
+		defer stop()
+		// A second signal ends the process at once.
+		context.AfterFunc(ctx, stop)
+	}
 	err := run(ctx, os.Args[1:])
 	switch {
 	case err == nil:

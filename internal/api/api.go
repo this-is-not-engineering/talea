@@ -16,6 +16,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"regexp"
 	"runtime/debug"
 	"strings"
@@ -32,6 +33,10 @@ import (
 
 // maxBody is the limit of a JSON request (writing.md, "Limits").
 const maxBody = 4 << 20
+
+// sendIdle ends an answer of which the caller takes nothing. Only the tests
+// change it.
+var sendIdle = time.Minute
 
 // Config is what the handler of one server needs. access.Host and
 // access.AnonymousRead are set before the first request.
@@ -142,9 +147,18 @@ func (w *recorder) Write(b []byte) (int, error) {
 	if w.status == 0 {
 		w.status = http.StatusOK
 	}
-	n, err := w.ResponseWriter.Write(b)
-	w.bytes += int64(n)
-	return n, err
+	// In pieces, so that the deadline is for a caller that takes nothing and not
+	// for one that is slow.
+	rc := http.NewResponseController(w.ResponseWriter)
+	for n := 0; ; {
+		rc.SetWriteDeadline(time.Now().Add(sendIdle)) // no connection, no deadline
+		m, err := w.ResponseWriter.Write(b[n:min(n+32<<10, len(b))])
+		n += m
+		w.bytes += int64(m)
+		if err != nil || n == len(b) {
+			return n, err
+		}
+	}
 }
 
 func (w *recorder) Flush() { http.NewResponseController(w.ResponseWriter).Flush() }
@@ -207,6 +221,11 @@ func (a *api) admit(w http.ResponseWriter, r *http.Request, st *request) error {
 	if err := a.authenticate(r, st, via); err != nil {
 		return err
 	}
+	// A name that was rebound to this server makes Origin and Host agree, so the
+	// check above passes. Without a token the Origin has to be this server's.
+	if st.caller.Anonymous && !ownOrigin(r.Header.Get("Origin")) {
+		return coded("denied", "a request from another origin", nil)
+	}
 	if r.Method != http.MethodPost {
 		return nil
 	}
@@ -230,7 +249,27 @@ func (a *api) admit(w http.ResponseWriter, r *http.Request, st *request) error {
 			return a.refuse(r.Context(), st, err)
 		}
 	}
+	// The SDK takes a JSON-RPC batch from an old client: one request would get
+	// thousands of answers that no limit counts.
+	if mcp && bytes.HasPrefix(bytes.TrimLeft(body, " \t\r\n"), []byte("[")) {
+		return invalidError("send one message: a batch is refused")
+	}
 	return nil
+}
+
+// ownOrigin tells whether a browser may send this Origin without a token: none,
+// the host of public_url, or one that no DNS name can be rebound to.
+func ownOrigin(origin string) bool {
+	if origin == "" {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+	host := u.Hostname()
+	_, notIP := netip.ParseAddr(host)
+	return strings.EqualFold(host, access.Host) || host == "localhost" || notIP == nil
 }
 
 // authenticate sets st.caller. A call that brings no good token counts for its
@@ -517,10 +556,12 @@ func (a *api) writeLog(ctx context.Context, st *request, lines []line, w *record
 			lines[0].result = "invalid"
 		}
 	}
+	// Redacted before it is cut: a part of a token must not stay.
+	short := func(s string, n int) string { return cut(redact(s), n) }
 	for _, l := range lines {
 		a.Log.LogAttrs(ctx, slog.LevelInfo, "request",
 			slog.String("account", account), slog.String("launched_by", launcher), slog.String("token_id", token),
-			slog.String("operation", redact(cut(l.operation, 100))), slog.String("repo", redact(l.repo)), slog.String("revision", redact(l.rev)),
+			slog.String("operation", short(l.operation, 100)), slog.String("repo", short(l.repo, maxMessage)), slog.String("revision", short(l.rev, maxMessage)),
 			slog.String("result", l.result), slog.String("cause", redact(l.cause)), slog.Int64("bytes", w.bytes),
 			slog.Int64("duration_ms", took.Milliseconds()), slog.String("address", st.addr.String()))
 	}
