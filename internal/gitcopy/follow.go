@@ -264,6 +264,10 @@ func (x *importRun) followRun(ctx context.Context, repo *store.Repo) (err error)
 	if len(x.report.Skipped) > maxListed {
 		return failure("too_many_skipped", "%d refs cannot be held here", len(x.report.Skipped))
 	}
+	// Step 3 again: step 5 can find that no ref of the source can be held here.
+	if len(take) == 0 && ours > 0 {
+		return failure("source_empty", "the source has no branch and no tag that can be held here, and this repository has %d", ours)
+	}
 	// Step 6.
 	if err := x.lock(ctx); err != nil {
 		return err

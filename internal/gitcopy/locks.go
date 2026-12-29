@@ -15,7 +15,7 @@ import (
 // before this server got the lock of data_dir (servers.md, "Old git
 // processes"). No ref name ends in ".lock".
 func dropRefLocks(dir string) error {
-	for _, name := range []string{"HEAD.lock", "packed-refs.lock"} {
+	for _, name := range []string{"HEAD.lock", "packed-refs.lock", "packed-refs.new"} {
 		if err := os.Remove(filepath.Join(dir, name)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return err
 		}

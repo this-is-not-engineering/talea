@@ -268,6 +268,11 @@ func (s *Store) FollowRun(ctx context.Context, c *access.Caller, in FollowRunInp
 			return fmt.Errorf("%w: the repository is %s", access.ErrConflict, repo.Mode)
 		}
 		if f.State == "stopped" {
+			// The run that stopped it may not have ended its job yet, and would
+			// delete the run that is asked for here.
+			if _, err := tx.ExecContext(ctx, `DELETE FROM jobs WHERE job_key=$1`, FollowJobKey(id)); err != nil {
+				return err
+			}
 			if _, err := tx.ExecContext(ctx, `UPDATE follows SET state='running', problem=NULL, failures=0 WHERE repo_id=$1`, id[:]); err != nil {
 				return err
 			}

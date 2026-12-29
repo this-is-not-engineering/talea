@@ -203,9 +203,18 @@ func (c *Copies) Repack(ctx context.Context, j *store.Job) (time.Duration, error
 			return err
 		}
 		dir, _ = g.opened()
+		if err := dropRefLocks(dir); err != nil {
+			return unavailable(err)
+		}
 		return Run(ctx, Command{GitDir: dir, Args: []string{"pack-refs", "--all"}, ExtraFiles: c.held()})
 	}); err != nil {
 		return 0, err
+	}
+	// What a killed repack left. Only a repack writes these, and this one has the lock.
+	for _, name := range []string{"objects/info/commit-graph.lock", "objects/pack/multi-pack-index.lock"} {
+		if err := os.Remove(filepath.Join(dir, name)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return 0, unavailable(err)
+		}
 	}
 	start := time.Now()
 	// -l keeps the objects of the base of a pool out of a fork.
@@ -240,15 +249,17 @@ func (c *Copies) maintain(ctx context.Context, dir string, args ...string) error
 	return Run(ctx, Command{GitDir: dir, Args: args, Stdout: &out, MaxOutput: 1 << 20, ExtraFiles: c.held(), Nice: 10, Timeout: runLimit})
 }
 
-// dropTemporary deletes what a crashed program left among the packs. A young
-// file may be that of a program that runs.
+// dropTemporary deletes what a crashed program left among the packs: temporary
+// files of git, and the .keep of a killed push, which would hold its pack for
+// ever. A young file may be that of a program that runs.
 func dropTemporary(dir string) error {
 	entries, err := os.ReadDir(filepath.Join(dir, "objects", "pack"))
 	if err != nil {
 		return err
 	}
 	for _, e := range entries {
-		if info, err := e.Info(); err == nil && strings.HasPrefix(e.Name(), "tmp_") && time.Since(info.ModTime()) > staleAfter {
+		left := strings.HasPrefix(e.Name(), "tmp_") || strings.HasPrefix(e.Name(), ".tmp-") || strings.HasSuffix(e.Name(), ".keep")
+		if info, err := e.Info(); err == nil && left && time.Since(info.ModTime()) > staleAfter {
 			if err := os.Remove(filepath.Join(dir, "objects", "pack", e.Name())); err != nil && !errors.Is(err, fs.ErrNotExist) {
 				return err
 			}
