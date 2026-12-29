@@ -118,7 +118,7 @@ func TestAllFaults(t *testing.T) {
 			text("file", "aaa\nb\n"), text("wrong", "caf\n"), Change{Path: "latin", ContentID: e.upload(latin)},
 			text("dir/x", "x\n"), text("dir3/y", "y\n"), text("bin", "a\x00b"), text("Readme", "r\n"),
 			text("replace", "r1\n"), text("stale", "s\n"),
-			text(".gitattributes", "*.big filter=lfs diff=lfs merge=lfs -text\n")))
+			text(".gitattributes", "*.big filter=lfs diff=lfs merge=lfs -text\n"), text("y.big", "old")))
 		changes := []Change{
 			text("a/../b", ""),
 			text("twice", "1"), text("twice", "2"),
@@ -140,7 +140,7 @@ func TestAllFaults(t *testing.T) {
 			text("latin", "cafe\n").base(latin),
 			{Path: "up", ContentID: strings.Repeat("ab", 32)},
 			from("copy", first.ChangesetID, "no/where"),
-			text("x.big", "large"),
+			edit("y.big", "version", "v"),
 			text("pointer", pointer),
 			text(".gitmodules", "[submodule \"x\"]\n\tpath = x\n\turl = -u./payload\n"),
 			text("good", "good\n"),
@@ -152,7 +152,7 @@ func TestAllFaults(t *testing.T) {
 			"file/below file_in_the_way", "dir3 directory_in_the_way", "README case_clash",
 			"file old_empty", "file old_not_found", "file old_not_unique", "file edits_overlap",
 			"wrong replacement_character", "bin binary", "replace base_needed", "stale base_changed",
-			"latin base_not_utf8", "up not_uploaded", "copy no_source", "x.big lfs_path",
+			"latin base_not_utf8", "up not_uploaded", "copy no_source", "y.big lfs_edits",
 			"pointer lfs_object_missing", ".gitmodules git_check",
 		}
 		if got := reasonsOf(r); !slices.Equal(got, want) {

@@ -36,6 +36,10 @@ func sshClient(args []string) int {
 	}
 	port := "22"
 	for len(args) > 1 && strings.HasPrefix(args[0], "-") {
+		if args[0] == "--" { // git-lfs ends its options so
+			args = args[1:]
+			continue
+		}
 		if args[0] == "-p" {
 			port = args[1]
 		}

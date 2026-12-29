@@ -225,9 +225,17 @@ func (m *Merger) storePlan(ctx context.Context, c *access.Caller, repo *store.Re
 				contents, written[id] = append(contents, content), true
 			}
 		}
+		var objects []store.Object
+		for _, o := range n.objects {
+			stored, _, err := m.stored(ctx, repo.Access.ID, o)
+			if err != nil {
+				return nil, err
+			}
+			objects = append(objects, stored)
+		}
 		s, err := m.store.StoreChangeset(ctx, store.NewChangeset{
 			Repo: repo.Access.ID, Caller: c, Via: via, Parents: n.Body.Parents, Tail: n.Body.Tail, Changes: n.Body.Changes,
-			Contents: contents, Check: check,
+			Contents: contents, Objects: objects, Check: check,
 			Rewrite: &store.Rewrite{From: n.From, How: string(how), Onto: onto, Merged: merged[n.ID], Resolved: n.Resolved},
 		})
 		if err != nil {

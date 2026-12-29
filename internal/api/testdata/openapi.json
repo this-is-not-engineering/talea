@@ -764,6 +764,15 @@
                       "items": {
                         "type": "string"
                       }
+                    },
+                    "lfs_paths": {
+                      "type": [
+                        "null",
+                        "array"
+                      ],
+                      "items": {
+                        "type": "string"
+                      }
                     }
                   },
                   "required": [
