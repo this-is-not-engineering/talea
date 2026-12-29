@@ -47,6 +47,7 @@ func golden(t *testing.T, name, got string) {
 func scrub(s string) string {
 	for _, r := range []struct{ pattern, name string }{
 		{`tal_[a-z2-7]{58}`, "token"}, {`\b[0-9a-f]{64}\b`, "id"}, {`\b[0-9a-f]{40}\b`, "git"}, {`\b[0-9a-f]{32}\b`, "row"},
+		{`\b[k-z]{32}\b`, "change"},
 	} {
 		seen := map[string]string{}
 		s = regexp.MustCompile(r.pattern).ReplaceAllStringFunc(s, func(v string) string {
@@ -224,6 +225,10 @@ func TestGolden(t *testing.T) {
 		v1("ancestry", e.ana, "ancestry", `{"repo":"ana/app","a":"$left","b":"$right"}`)
 		v1("ref_log", e.ana, "ref_log", `{"repo":"ana/app","ref":"refs/heads/main"}`)
 		v1("events", e.ana, "events", `{"repo":"ana/app","limit":3}`)
+		// Landed changes only: how often the calls above made a version of an
+		// open one depends on the clock.
+		v1("change_get", e.ana, "change_get", `{"repo":"ana/app","changeset_id":"$left"}`)
+		v1("change_list", e.ana, "change_list", `{"repo":"ana/app","state":"landed"}`)
 		v1("ref_set", e.ana, "ref_set", `{"repo":"ana/app","ref":"topic","expect":null,"to":"$tip"}`)
 		call("ref_set", e.ana, "ref_set", `{"repo":"ana/app","ref":"refs/heads/topic2","expect":null,"to":"$tip"}`)
 		v1("ref_set-delete", e.ana, "ref_set", `{"repo":"ana/app","ref":"topic","expect":"$tip","to":null}`)

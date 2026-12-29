@@ -277,7 +277,7 @@ func (s *Store) Work(ctx context.Context, j *Job) (time.Duration, error) {
 		}
 		return 24 * time.Hour, err
 	case "events_expire":
-		return 24 * time.Hour, s.ExpireEvents(ctx)
+		return 24 * time.Hour, errors.Join(s.ExpireEvents(ctx), s.expireChanges(ctx))
 	}
 	return Once, fmt.Errorf("store: no job of the kind %q", j.Kind)
 }

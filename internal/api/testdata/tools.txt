@@ -288,6 +288,10 @@ Source control server. repo is owner/name. rev is a branch, a tag or a changeset
         },
         "description": "one for each path, with one of edits, text, content_id, from, submodule_id, delete"
       },
+      "replaces": {
+        "type": "string",
+        "description": "draft that this is a new version of"
+      },
       "time": {
         "type": [
           "null",

@@ -75,6 +75,7 @@ type ChangesetCreate struct {
 	ParentID *string  `json:"parent_id" jsonschema:"changeset at which you read the files; null for the first one of a repository"`
 	Message  string   `json:"message"`
 	Changes  []Change `json:"changes" jsonschema:"one for each path, with one of edits, text, content_id, from, submodule_id, delete"`
+	Replaces string   `json:"replaces,omitempty" jsonschema:"draft that this is a new version of"`
 	Time     *int64   `json:"time,omitempty" jsonschema:"whole seconds since 1970, default now; the same call with the same time gives the same changeset"`
 }
 
@@ -291,6 +292,14 @@ func (m *Merger) Create(ctx context.Context, c *access.Caller, in ChangesetCreat
 		}
 		parents = []format.ID{k.parent.ID()}
 	}
+	var replaces format.ID
+	if in.Replaces != "" {
+		old, err := m.store.ResolveParent(ctx, k.repo, in.Replaces)
+		if err != nil {
+			return out, revisionError(err, "replaces", "")
+		}
+		replaces = old.ID()
+	}
 	if err := k.collect(ctx, c, in.Changes); err != nil {
 		return out, err
 	}
@@ -356,7 +365,8 @@ func (m *Merger) Create(ctx context.Context, c *access.Caller, in ChangesetCreat
 	}
 	stored, err := m.store.StoreChangeset(ctx, store.NewChangeset{
 		Repo: k.repo.Access.ID, Caller: c, Via: c.Via, Parents: parents, Tail: tail, Changes: changes, Contents: contents, Objects: objects,
-		Sign: func(commit []byte) ([]byte, error) { return access.Sign(m.key, commit) },
+		Replaces: replaces,
+		Sign:     func(commit []byte) ([]byte, error) { return access.Sign(m.key, commit) },
 		Check: func(tx *sql.Tx) error {
 			_, err := writable(ctx, tx, c, k.repo.Access.ID.String())
 			return err
@@ -365,9 +375,13 @@ func (m *Merger) Create(ctx context.Context, c *access.Caller, in ChangesetCreat
 	var removed *store.RemovedError
 	var limit *store.LimitError
 	var refused *Error
+	var landed *store.LandedError
 	switch {
 	case errors.As(err, &refused): // from Check
 		return out, err
+	case errors.As(err, &landed):
+		return out, refuse(access.ErrConflict, map[string]any{"reason": "landed", "landed_id": landed.As},
+			"replaces: that change has landed: start from the branch")
 	case errors.As(err, &removed):
 		var paths []string
 		for _, p := range removed.Paths {
