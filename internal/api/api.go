@@ -26,6 +26,7 @@ import (
 	"github.com/this-is-not-engineering/talea/internal/access"
 	"github.com/this-is-not-engineering/talea/internal/db"
 	"github.com/this-is-not-engineering/talea/internal/format"
+	"github.com/this-is-not-engineering/talea/internal/gitcopy"
 	"github.com/this-is-not-engineering/talea/internal/merge"
 	"github.com/this-is-not-engineering/talea/internal/read"
 	"github.com/this-is-not-engineering/talea/internal/store"
@@ -49,6 +50,9 @@ type Config struct {
 	DataDir string
 	Log     *slog.Logger
 	Copies  merge.GitCopy // of this server; nil: land brings and shows nothing
+	// Of the imports: the key of their credentials, and who takes a bundle.
+	CredentialKey []byte
+	Importer      *gitcopy.Importer // nil: no bundle is taken
 }
 
 type api struct {
@@ -84,6 +88,7 @@ func newAPI(c Config) *api {
 		a.fail(w, state(r.Context()), invalidError("an operation is called with POST"))
 	})
 	a.mux.HandleFunc("PUT /v1/repos/{owner}/{name}/blobs", a.upload)
+	a.mux.HandleFunc("PUT /v1/repos/{owner}/{name}/import", a.uploadBundle)
 	a.mux.HandleFunc("GET /v1/repos/{owner}/{name}/raw/{rev}/{path...}", a.raw)
 	a.mux.HandleFunc("GET /v1/repos/{owner}/{name}/archive/{file}", a.archive)
 	a.mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {

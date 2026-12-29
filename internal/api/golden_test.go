@@ -280,6 +280,12 @@ func TestGolden(t *testing.T) {
 		e.get(slow.Token, "repo_get", obj{"repo": "ana/app"}, nil)
 		both("rate_limited", slow.Token, "repo_list", `{}`)
 
+		v1("repo_create-import", e.ana, "repo_create", `{"repo":"ana/imported"}`)
+		v1("import_start", e.ana, "import_start", `{"repo":"ana/imported","url":"https://example.com/team/app.git",
+			"credential":{"user":"ana","password":"not in any answer"}}`)
+		v1("import_get", e.ana, "import_get", `{"repo":"ana/imported"}`)
+		v1("import_stop", e.ana, "import_stop", `{"repo":"ana/imported"}`)
+
 		// The bytes of every file go away: nothing about the disk reaches the caller.
 		e.must(filepath.WalkDir(e.dir, func(path string, d fs.DirEntry, err error) error {
 			if err != nil || d.IsDir() {

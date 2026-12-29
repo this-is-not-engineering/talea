@@ -95,7 +95,7 @@ func each(t *testing.T, f func(t *testing.T, e *env)) {
 func newEnv(t testing.TB, d *db.DB) *env {
 	e := &env{t: t, d: d, dir: t.TempDir(), log: &syncBuffer{}}
 	e.s = store.New(d, e.dir)
-	e.a = newAPI(Config{DB: d, Store: e.s, Limiter: access.NewLimiter(), DataDir: e.dir, Server: testServer, Copies: shownCopy{e.s},
+	e.a = newAPI(Config{DB: d, Store: e.s, Limiter: access.NewLimiter(), DataDir: e.dir, Server: testServer, Copies: shownCopy{e.s}, CredentialKey: make([]byte, 32),
 		Key: ed25519.NewKeyFromSeed(bytes.Repeat([]byte{7}, ed25519.SeedSize)),
 		Log: slog.New(slog.NewJSONHandler(e.log, nil))})
 	server := httptest.NewServer(e.a)

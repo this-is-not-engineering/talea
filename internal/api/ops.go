@@ -207,7 +207,7 @@ func operations() []*operation {
 	}
 	// The tools of history stand after changeset_create.
 	i := slices.IndexFunc(table, func(o *operation) bool { return o.name == "changeset_create" }) + 1
-	return append(slices.Insert(table, i, historyTools()...), historyCalls()...)
+	return slices.Concat(slices.Insert(table, i, historyTools()...), historyCalls(), importCalls())
 }
 
 // The answers that are lists, and repo_list as text for an agent.

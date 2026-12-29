@@ -34,7 +34,7 @@ type Config struct {
 	Database       string            `json:"database"`
 	Contents       json.RawMessage   `json:"contents"`
 	InternalAddr   string            `json:"internal_addr"`
-	OutgoingHosts  []string          `json:"outgoing_hosts"` // read from step 3 on
+	OutgoingHosts  []string          `json:"outgoing_hosts"` // host:port that an import may reach on any address
 	AnonymousRead  bool              `json:"anonymous_read"`
 	Issuers        []json.RawMessage `json:"issuers"`
 

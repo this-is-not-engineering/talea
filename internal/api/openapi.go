@@ -1,6 +1,10 @@
 package api
 
-import "encoding/json"
+import (
+	"encoding/json"
+
+	"github.com/this-is-not-engineering/talea/internal/store"
+)
 
 // version is the protocol: v1beta from step 1, v1 at the end of step 5.
 const version = "v1beta"
@@ -34,6 +38,11 @@ func OpenAPI() []byte {
 		"operationId": "upload", "summary": "Keep bytes for 24 hours, for a content_id of changeset_create.",
 		"parameters": []obj{in("owner"), in("name")}, "requestBody": bytes,
 		"responses": answers(content(schemaOf[uploaded]())),
+	}}
+	paths["/v1/repos/{owner}/{name}/import"] = obj{"put": obj{
+		"operationId": "import_bundle", "summary": "Import a git bundle, with Content-Length.",
+		"parameters": []obj{in("owner"), in("name")}, "requestBody": bytes,
+		"responses": answers(content(schemaOf[store.Import]())),
 	}}
 	paths["/v1/repos/{owner}/{name}/raw/{rev}/{path}"] = obj{"get": obj{
 		"operationId": "raw", "summary": "The bytes of a file. A slash in rev is %2F; path may have slashes.",

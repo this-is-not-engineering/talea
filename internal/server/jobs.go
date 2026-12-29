@@ -16,17 +16,25 @@ import (
 // removal_* jobs, which come with step 5. None of today's kinds is long.
 const jobRunners = 4
 
+// importRunners is how many imports run at once (import.md, "Limits"). They are
+// long, so they have their own goroutines.
+const importRunners = 2
+
 // runJobs takes and runs jobs until stop ends, which ends the running ones too.
 // may says whether a job may start.
-func runJobs(stop context.Context, s *store.Store, may func() bool, log *slog.Logger) {
+func runJobs(stop context.Context, s *store.Store, imports work, may func() bool, log *slog.Logger) {
 	var wait sync.WaitGroup
-	for range jobRunners {
+	for i := range jobRunners + importRunners {
+		kinds, run := store.StoreJobs, work(s.Work)
+		if i >= jobRunners {
+			kinds, run = []string{"import"}, imports
+		}
 		wait.Go(func() {
 			for stop.Err() == nil {
 				if may() {
-					j, err := s.TakeJob(stop, store.StoreJobs...)
+					j, err := s.TakeJob(stop, kinds...)
 					if j != nil {
-						err = s.RunJob(stop, j, guarded(s.Work))
+						err = s.RunJob(stop, j, guarded(run))
 					}
 					if err != nil && stop.Err() == nil {
 						log.Error("job", "cause", err.Error())
@@ -44,8 +52,11 @@ func runJobs(stop context.Context, s *store.Store, may func() bool, log *slog.Lo
 	wait.Wait()
 }
 
+// work does one job (store.RunJob).
+type work = func(context.Context, *store.Job) (time.Duration, error)
+
 // guarded keeps a panic of one job from ending the server again and again.
-func guarded(work func(context.Context, *store.Job) (time.Duration, error)) func(context.Context, *store.Job) (time.Duration, error) {
+func guarded(run work) work {
 	return func(ctx context.Context, j *store.Job) (again time.Duration, err error) {
 		defer func() {
 			if err != nil && ctx.Err() == nil {
@@ -57,6 +68,6 @@ func guarded(work func(context.Context, *store.Job) (time.Duration, error)) func
 				err = fmt.Errorf("job %s: panic: %v\n%s", j.Key, p, debug.Stack())
 			}
 		}()
-		return work(ctx, j)
+		return run(ctx, j)
 	}
 }
