@@ -40,7 +40,9 @@ var (
 	// Connections that have logged in. The first counts for an account and, so
 	// that agents do not multiply it, for those of its agents. Guesses.
 	connectionsEach = 20
-	connections     = 500
+	// Of one agent, so that it leaves some for its owner.
+	connectionsAgent = 10
+	connections      = 500
 )
 
 // gitCommand is the whole of what a client may run; nothing goes to a shell.
@@ -105,7 +107,7 @@ func (s *sshServer) login(meta ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permis
 	ctx, cancel := context.WithTimeout(context.Background(), loginTime)
 	defer cancel()
 	print := access.Fingerprint(key)
-	if _, err := s.resolve(ctx, print); err != nil {
+	if _, err := s.resolve(ctx, print, false); err != nil {
 		if !errors.Is(err, access.ErrToken) {
 			s.log.Error("ssh login", "cause", err.Error())
 		}
@@ -114,14 +116,16 @@ func (s *sshServer) login(meta ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permis
 	return &ssh.Permissions{Extensions: map[string]string{"key": hex.EncodeToString(print)}}, nil
 }
 
-func (s *sshServer) resolve(ctx context.Context, print []byte) (caller *access.Caller, err error) {
+// resolve reads the key again. expired takes one that has expired, but not one
+// that is revoked.
+func (s *sshServer) resolve(ctx context.Context, print []byte, expired bool) (caller *access.Caller, err error) {
 	err = s.db.Retry(ctx, func() error {
 		tx, err := s.db.Read.BeginTx(ctx, nil)
 		if err != nil {
 			return err
 		}
 		defer tx.Rollback()
-		caller, err = access.Resolve(ctx, tx, access.Credential{Fingerprint: print}, "git_ssh")
+		caller, err = access.Resolve(ctx, tx, access.Credential{Fingerprint: print, NoExpiry: expired}, "git_ssh")
 		return err
 	})
 	return caller, err
@@ -187,11 +191,11 @@ func (s *sshServer) handle(c net.Conn, from netip.Addr) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	// Again: the key may have ended since it was offered.
-	caller, err := s.resolve(ctx, print)
+	caller, err := s.resolve(ctx, print, false)
 	if err != nil {
 		return
 	}
-	done, ok := s.admit(c, caller.For)
+	done, ok := s.admit(c, caller.For, caller.Principal)
 	if !ok {
 		s.log.Warn("ssh: too many connections", "account", caller.For.String(), "address", from.String())
 		return
@@ -204,15 +208,24 @@ func (s *sshServer) handle(c net.Conn, from netip.Addr) {
 }
 
 // admit counts a connection that has logged in and starts its idle time. done
-// ends both.
-func (s *sshServer) admit(c net.Conn, account format.RowID) (done func(), ok bool) {
+// ends both. account is whose grants count; an agent also counts for itself, as
+// principal.
+func (s *sshServer) admit(c net.Conn, account, principal format.RowID) (done func(), ok bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.logged >= connections || s.accounts[account] >= connectionsEach {
+	agent := principal != account
+	if s.logged >= connections || s.accounts[account] >= connectionsEach ||
+		agent && s.accounts[principal] >= connectionsAgent {
 		return nil, false
 	}
+	counted := []format.RowID{account}
+	if agent {
+		counted = append(counted, principal)
+	}
 	s.logged++
-	s.accounts[account]++
+	for _, id := range counted {
+		s.accounts[id]++
+	}
 	idle := time.AfterFunc(idleTime, func() { c.Close() })
 	s.conns[c].idle = idle
 	return func() {
@@ -220,8 +233,10 @@ func (s *sshServer) admit(c net.Conn, account format.RowID) (done func(), ok boo
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		s.logged--
-		if s.accounts[account]--; s.accounts[account] == 0 {
-			delete(s.accounts, account)
+		for _, id := range counted {
+			if s.accounts[id]--; s.accounts[id] == 0 {
+				delete(s.accounts, id)
+			}
 		}
 	}, true
 }
@@ -263,7 +278,9 @@ func (s *sshServer) channels(ctx context.Context, c net.Conn, from netip.Addr, p
 }
 
 // watch cuts a client that misses three questions, and one whose key is no
-// longer valid: revoked, expired, or of a disabled account.
+// longer valid: revoked, of a disabled account, or expired while no command
+// runs. A command was checked at its start and goes on (access.md, "When things
+// fail").
 func (s *sshServer) watch(ctx context.Context, c net.Conn, conn *ssh.ServerConn, print []byte, every time.Duration) {
 	tick := time.NewTicker(every)
 	defer tick.Stop()
@@ -274,7 +291,11 @@ func (s *sshServer) watch(ctx context.Context, c net.Conn, conn *ssh.ServerConn,
 		case <-tick.C:
 		}
 		// A database that cannot answer ends nothing.
-		if _, err := s.resolve(ctx, print); errors.Is(err, access.ErrToken) {
+		s.mu.Lock()
+		held := s.conns[c] // gone once the connection has ended
+		running := held != nil && held.running > 0
+		s.mu.Unlock()
+		if _, err := s.resolve(ctx, print, running); errors.Is(err, access.ErrToken) {
 			c.Close()
 			return
 		}
@@ -288,7 +309,7 @@ func (s *sshServer) watch(ctx context.Context, c net.Conn, conn *ssh.ServerConn,
 }
 
 func (s *sshServer) touch(ctx context.Context, print []byte) {
-	caller, err := s.resolve(ctx, print)
+	caller, err := s.resolve(ctx, print, false)
 	if err == nil {
 		err = s.db.Retry(ctx, func() error {
 			return s.db.Tx(ctx, func(tx *sql.Tx) error { return access.TouchKey(ctx, tx, caller.KeyID) })
@@ -386,7 +407,7 @@ func (s *sshServer) command(ctx context.Context, c net.Conn, from netip.Addr, pr
 }
 
 func (s *sshServer) name(ctx context.Context, print []byte) (name string, err error) {
-	caller, err := s.resolve(ctx, print)
+	caller, err := s.resolve(ctx, print, false)
 	if err != nil {
 		return "", err
 	}

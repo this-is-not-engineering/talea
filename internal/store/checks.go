@@ -442,7 +442,7 @@ func (s *Store) CheckList(ctx context.Context, c *access.Caller, in CheckListInp
 	var waited []string // the open ones of the first read
 	for first, timeUp := true, in.WaitS == 0; ; first = false {
 		// A token that was revoked during the wait sees nothing more.
-		if !first && c.TokenID != (format.RowID{}) {
+		if !first && (c.TokenID != (format.RowID{}) || c.OAuth != nil) {
 			if c, err = s.resolveAgain(ctx, c); err != nil {
 				return CheckListOutput{}, err
 			}
@@ -470,10 +470,14 @@ func (s *Store) CheckList(ctx context.Context, c *access.Caller, in CheckListInp
 	}
 }
 
-// resolveAgain reads the token of a caller that waited.
+// resolveAgain reads the credential of a caller that waited.
 func (s *Store) resolveAgain(ctx context.Context, c *access.Caller) (out *access.Caller, err error) {
+	cred := access.Credential{TokenID: c.TokenID}
+	if c.OAuth != nil {
+		cred = access.Credential{OAuth: c.OAuth}
+	}
 	err = s.view(ctx, func(tx *sql.Tx) (err error) {
-		out, err = access.Resolve(ctx, tx, access.Credential{TokenID: c.TokenID}, c.Via)
+		out, err = access.Resolve(ctx, tx, cred, c.Via)
 		return err
 	})
 	return out, err
@@ -587,7 +591,7 @@ func (s *Store) Claim(ctx context.Context, c *access.Caller, in ClaimInput) (out
 		if err := ctx.Err(); err != nil {
 			return out, err
 		}
-		if !first && c.TokenID != (format.RowID{}) {
+		if !first && (c.TokenID != (format.RowID{}) || c.OAuth != nil) {
 			if c, err = s.resolveAgain(ctx, c); err != nil {
 				return out, err
 			}

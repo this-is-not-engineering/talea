@@ -2,8 +2,11 @@ package api
 
 import (
 	"database/sql"
+	"errors"
+	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/this-is-not-engineering/talea/internal/access"
 	"github.com/this-is-not-engineering/talea/internal/taltest"
@@ -18,12 +21,13 @@ func TestMCPAccessToken(t *testing.T) {
 		const metadata = `resource_metadata="` + public + access.ResourceMetadataPath + `"`
 		tip := e.seed("private")
 		e.a.PublicURL = public
+		e.get(e.ana, "principal_create", obj{"kind": "person", "name": "eve", "display": ""}, nil)
 		e.a.Issuers = access.NewIssuers([]access.Issuer{{URL: idp.URL, MCPAudience: "tal-mcp",
 			People: &access.People{ClientID: "tal", SignUp: true}}}, public, idp.Transport())
-		// ana signed in before.
+		// ana and eve signed in before.
 		e.tx(func(tx *sql.Tx) error {
 			_, err := tx.ExecContext(ctx, `INSERT INTO identities (issuer, subject, principal_id, created_at)
-				SELECT $1, 'ana', principal_id, 1 FROM principals WHERE name = 'ana'`, idp.URL)
+				SELECT $1, name, principal_id, 1 FROM principals WHERE name IN ('ana', 'eve')`, idp.URL)
 			return err
 		})
 		token := func(subject, scope string) string {
@@ -139,5 +143,63 @@ func TestTokenExchangeLimits(t *testing.T) {
 		e.expect(e.v1(e.ana, "token_exchange", `{"token":"a.b.c"}`), 429, "rate_limited")
 		// The token of the caller was not the one that is limited.
 		e.expect(e.v1(e.ana, "repo_list", `{}`), 200, "")
+	})
+}
+
+// deaf is a provider that cannot be reached.
+type deaf struct{}
+
+func (deaf) RoundTrip(*http.Request) (*http.Response, error) { return nil, errors.New("down") }
+
+// Calls of /mcp while the provider is down count for their address.
+func TestMCPProviderDownIsLimited(t *testing.T) {
+	idp := taltest.NewIssuer(t)
+	each(t, func(t *testing.T, e *env) {
+		const public = "https://tal.example"
+		e.a.PublicURL = public
+		e.a.Issuers = access.NewIssuers([]access.Issuer{{URL: idp.URL, MCPAudience: "tal-mcp"}}, public, deaf{})
+		token := idp.Token(obj{"sub": "ana", "aud": "tal-mcp", "scope": "read"})
+		call := func() answer {
+			return e.send("POST", "/mcp", token, strings.NewReader(`{}`), "Content-Type", "application/json")
+		}
+		for range 60 {
+			e.expect(call(), 503, "unavailable")
+		}
+		e.expect(call(), 429, "rate_limited")
+		e.expect(e.v1(e.ana, "repo_list", `{}`), 200, "")
+	})
+}
+
+// A wait of an access token ends like that of our own token: the account is read
+// again.
+func TestOAuthWaitReadsAgain(t *testing.T) {
+	idp := taltest.NewIssuer(t)
+	each(t, func(t *testing.T, e *env) {
+		const public = "https://tal.example"
+		tip := e.seed("private")
+		e.a.PublicURL = public
+		e.a.Issuers = access.NewIssuers([]access.Issuer{{URL: idp.URL, MCPAudience: "tal-mcp"}}, public, idp.Transport())
+		e.tx(func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, `INSERT INTO identities (issuer, subject, principal_id, created_at)
+				SELECT $1, 'ana', principal_id, 1 FROM principals WHERE name = 'ana'`, idp.URL)
+			return err
+		})
+		e.get(e.ana, "check_set", obj{"repo": "ana/app", "changeset_id": tip, "name": "test", "state": "requested"}, nil)
+		token := idp.Token(obj{"sub": "ana", "aud": "tal-mcp", "scope": "read"})
+		disabled := time.AfterFunc(300*time.Millisecond, func() {
+			if err := e.d.Tx(ctx, func(tx *sql.Tx) error {
+				_, err := tx.ExecContext(ctx, `UPDATE principals SET disabled_at = 1 WHERE name = 'ana'`)
+				return err
+			}); err != nil {
+				t.Error(err)
+			}
+		})
+		defer disabled.Stop()
+		a := e.send("POST", "/mcp", token, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call",`+
+			`"params":{"name":"check_list","arguments":{"repo":"ana/app","rev":"main","wait_s":2}}}`),
+			"Content-Type", "application/json", "Accept", "application/json, text/event-stream")
+		if !strings.Contains(a.body, "token is not valid") {
+			t.Error(a.status, a.body)
+		}
 	})
 }

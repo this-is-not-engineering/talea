@@ -232,6 +232,8 @@ func TestAccessToken(t *testing.T) {
 		claims := func(scope string) map[string]any {
 			return map[string]any{"sub": "1", "aud": "tal-mcp", "preferred_username": "ana", "scope": scope, "client_id": "editor"}
 		}
+		// ana signed in before.
+		e.exchange(s, ExchangeInput{Token: f.Token(with(claims(""), "aud", "tal"))})
 		resolve := func(scope string) (c *Caller, err error) {
 			token, err := s.AccessToken(ctx, e.d, f.Token(claims(scope)))
 			if err != nil {
@@ -250,7 +252,7 @@ func TestAccessToken(t *testing.T) {
 				t.Errorf("%s: %v", what, err)
 			}
 		}
-		if _, err := signIn(t, f, false).AccessToken(ctx, e.d, f.Token(claims("read"))); !errors.Is(err, ErrToken) {
+		if _, err := s.AccessToken(ctx, e.d, f.Token(with(claims("read"), "sub", "2"))); !errors.Is(err, ErrToken) {
 			t.Error("no account:", err)
 		}
 

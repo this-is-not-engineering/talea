@@ -358,7 +358,8 @@ func (a *api) authenticate(r *http.Request, st *request, via string) error {
 		scheme, token, _ := strings.Cut(header[0], " ")
 		if len(header) == 1 && strings.EqualFold(scheme, "Bearer") && token != "" {
 			cred, err := access.Credential{Token: token}, error(nil)
-			if via == "mcp" && !strings.HasPrefix(token, "tal_") && len(a.Issuers.MCPServers()) > 0 {
+			outside := via == "mcp" && !strings.HasPrefix(token, "tal_") && len(a.Issuers.MCPServers()) > 0
+			if outside {
 				st.oauth, err = a.Issuers.AccessToken(ctx, a.DB, token)
 				cred = access.Credential{OAuth: st.oauth}
 			}
@@ -378,6 +379,11 @@ func (a *api) authenticate(r *http.Request, st *request, via string) error {
 			case errors.As(err, &refused):
 				reason = refused.Reason
 			case !errors.Is(err, access.ErrToken):
+				// A provider that does not answer brings no good credential either.
+				if outside {
+					st.caller = nil
+					return a.refuse(ctx, st, err)
+				}
 				return err
 			}
 		}

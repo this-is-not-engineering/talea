@@ -363,6 +363,8 @@ func TestGolden(t *testing.T) {
 		vars["jobtoken"] = idp.Token(obj{"sub": "job", "aud": "https://tal.example", "repository_id": "7"})
 		v1("token_exchange-job", "", "token_exchange", `{"token":"$jobtoken","as":"ana.deploy"}`)
 
+		v1("identity_set", e.ana, "identity_set", `{"principal":"ana","issuer":"$idp","subject":"2"}`)
+
 		v1("lfs_missing", e.ana, "lfs_missing", `{"repo":"ana/app"}`)
 
 		v1("repo_fork", e.ana, "repo_fork", `{"repo":"ana/app","to":"ana/app-fork"}`)

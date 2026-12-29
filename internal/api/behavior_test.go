@@ -80,6 +80,7 @@ var inputs = map[string]string{
 	"token_exchange":     `{"token":"a.b.c"}`,
 	"trust_set":          `{"service":"ana.none","issuer":"https://idp.example","claims":{"sub":"s"},"scope":[]}`,
 	"trust_list":         `{"service":"ana.none"}`,
+	"identity_set":       `{"principal":"ana","issuer":"https://idp.example","subject":"s"}`,
 	"ssh_key_add":        `{"public_key":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB","label":"l","seconds":60,"proof":""}`,
 	"lfs_missing":        `{"repo":"$R"}`,
 	"ssh_key_list":       `{}`,

@@ -36,13 +36,15 @@ const (
 	clockTolerance = time.Minute
 	freshIDToken   = 10 * time.Minute
 	maxOAuthLife   = 24 * time.Hour
+	// A key of identities (schema.sql).
+	maxSubject = 255
 	// Of what is fetched from an issuer.
 	fetchTime  = 10 * time.Second
 	fetchBytes = 1 << 20
 )
 
-// A repeated fetch from an issuer is answered from memory for this long. A
-// variable only for the tests.
+// A repeated fetch from an issuer is answered from memory for this long, if the
+// answer was good. A variable only for the tests.
 var fetchAgain = time.Minute
 
 // Issuer is one entry of issuers in the configuration.
@@ -181,9 +183,12 @@ func (f *fetched) RoundTrip(r *http.Request) (*http.Response, error) {
 		f.m[r.URL.String()] = a
 	}
 	f.mu.Unlock()
+	start := time.Now()
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if time.Since(a.at) >= fetchAgain {
+	// A failure is not remembered: it answers only those who waited for it.
+	failed := a.err != nil || a.status != http.StatusOK
+	if time.Since(a.at) >= fetchAgain || failed && a.at.Before(start) {
 		a.status, a.header, a.body, a.err = f.get(r)
 		a.at = time.Now()
 	}
@@ -269,16 +274,25 @@ func (s *Issuers) verify(ctx context.Context, raw string) (*outside, error) {
 	t, err := p.Verifier(&oidc.Config{SkipClientIDCheck: true, SupportedSigningAlgs: []string{oidc.RS256, oidc.ES256},
 		Now: func() time.Time { return time.Now().Add(-clockTolerance) }}).Verify(ctx, raw)
 	if err != nil {
+		// Keys that cannot be fetched say nothing about the token. The library
+		// has no error to test for, so this is its text; a test holds it.
+		if strings.HasPrefix(err.Error(), "failed to verify signature: fetching keys ") {
+			return nil, fmt.Errorf("access: the identity provider %s: %w", issuer.URL, err)
+		}
 		return refused(err.Error())
 	}
 	out := &outside{issuer: issuer, subject: t.Subject, aud: t.Audience, issued: t.IssuedAt, expires: t.Expiry}
-	if err := t.Claims(&out.claims); err != nil || out.subject == "" || !utf8.ValidString(out.subject) || strings.ContainsRune(out.subject, 0) {
+	if err := t.Claims(&out.claims); err != nil || !subjectForm(out.subject) {
 		return refused("the claims cannot be read or name no subject")
 	}
 	if time.Until(out.issued) > clockTolerance {
 		return refused("iat is in the future")
 	}
 	return out, nil
+}
+
+func subjectForm(s string) bool {
+	return s != "" && len(s) <= maxSubject && utf8.ValidString(s) && !strings.ContainsRune(s, 0)
 }
 
 // person is the account that (iss, sub) selects, made here if the issuer lets
@@ -392,6 +406,10 @@ func noteEmail(ctx context.Context, tx *sql.Tx, a *account, o *outside) error {
 	}
 	var taken, primaries int
 	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM emails WHERE email = $1`, lower).Scan(&taken); err != nil || taken > 0 {
+		return err
+	}
+	// Two identities of the account may sign in at once: one address is primary.
+	if err := lockAccount(ctx, tx, a.id); err != nil {
 		return err
 	}
 	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM emails WHERE principal_id = $1 AND is_primary = 1`,
@@ -560,6 +578,67 @@ func recordExchange(ctx context.Context, tx *sql.Tx, t NewToken, o *outside, in 
 	}{in, o.issuer.URL, o.subject})
 }
 
+// IdentitySetInput is the input of identity_set: which outside identity signs
+// in as which person.
+type IdentitySetInput struct {
+	Principal string `json:"principal"`
+	Issuer    string `json:"issuer"`
+	Subject   string `json:"subject"`
+	Remove    bool   `json:"remove,omitempty"`
+}
+
+// IdentitySet is the operation identity_set: how an account that exists gets a
+// sign-in, for an email never selects one. Who holds the identity is the
+// account, so only server_admin can, and adding needs credentials.
+func (s *Issuers) IdentitySet(ctx context.Context, tx *sql.Tx, c *Caller, in IdentitySetInput) (IdentitySetInput, error) {
+	var out IdentitySetInput
+	if err := notInRun(c); err != nil {
+		return out, err
+	}
+	if err := require(ctx, tx, c, "server_admin", serverPlaces(), "the server"); err != nil {
+		return out, err
+	}
+	if !in.Remove && !c.Credentials {
+		return out, denied("a new identity needs a token that allows credentials")
+	}
+	if !utf8.ValidString(in.Issuer) || strings.ContainsRune(in.Issuer, 0) || !subjectForm(in.Subject) {
+		return out, invalid("an identity is a configured issuer and a subject of 1 to %d bytes", maxSubject)
+	}
+	a, err := accountByName(ctx, tx, in.Principal)
+	if err != nil {
+		return out, err
+	}
+	if a.kind != "person" {
+		return out, invalid("%s is not a person", a.name)
+	}
+	var id []byte
+	err = tx.QueryRowContext(ctx, `SELECT principal_id FROM identities WHERE issuer = $1 AND subject = $2`,
+		in.Issuer, in.Subject).Scan(&id)
+	there := err == nil
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return out, err
+	}
+	switch {
+	case in.Remove && (!there || rowID(id) != a.id):
+		return out, notFound("identity")
+	case in.Remove:
+		err = exec(ctx, tx, `DELETE FROM identities WHERE issuer = $1 AND subject = $2`, in.Issuer, in.Subject)
+	case s.find(in.Issuer) == nil:
+		return out, invalid("the issuer is not one of the configured ones")
+	case there && rowID(id) != a.id:
+		return out, fmt.Errorf("%w: the identity is that of another account", ErrConflict)
+	case there:
+		return in, nil
+	default:
+		err = exec(ctx, tx, `INSERT INTO identities (issuer, subject, principal_id, created_at) VALUES ($1, $2, $3, $4)`,
+			in.Issuer, in.Subject, a.id[:], now())
+	}
+	if err != nil {
+		return out, err
+	}
+	return in, Record(ctx, tx, c, none, "identity_set", in)
+}
+
 // ResourceMetadataPath is where a server that takes access tokens on /mcp
 // publishes its protected resource metadata (RFC 9728).
 const ResourceMetadataPath = "/.well-known/oauth-protected-resource/mcp"
@@ -573,8 +652,8 @@ func OAuthAllows(scopes []string, right string) bool {
 }
 
 // AccessToken verifies an access token of an identity provider for /mcp. The
-// result goes to Resolve. It takes d because the first call of a person may
-// make the account.
+// result goes to Resolve. It selects an account and never makes one: else a
+// client that still holds a token would undo an erasure.
 func (s *Issuers) AccessToken(ctx context.Context, d *db.DB, raw string) (*OAuthToken, error) {
 	o, err := s.verify(ctx, raw)
 	if err != nil {
@@ -590,26 +669,15 @@ func (s *Issuers) AccessToken(ctx context.Context, d *db.DB, raw string) (*OAuth
 	if out.Client == "" {
 		out.Client = o.text("azp")
 	}
-	// Most calls find the person: they take no write lock.
 	err = d.Retry(ctx, func() error {
 		var id []byte
 		err := d.Read.QueryRowContext(ctx, `SELECT principal_id FROM identities WHERE issuer = $1 AND subject = $2`,
 			o.issuer.URL, o.subject).Scan(&id)
-		if !errors.Is(err, sql.ErrNoRows) {
-			out.Principal = rowID(id)
-			return err
-		}
-		return d.Tx(ctx, func(tx *sql.Tx) error {
-			a, err := person(ctx, tx, o)
-			if err != nil {
-				return err
-			}
-			out.Principal = a.id
-			return nil
-		})
+		out.Principal = rowID(id)
+		return err
 	})
-	if errors.Is(err, ErrDenied) {
-		return nil, &Refused{err.Error()}
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, &Refused{"no account: sign in first, or the operator adds the identity"}
 	}
 	if err != nil {
 		return nil, err

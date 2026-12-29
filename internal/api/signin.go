@@ -20,6 +20,7 @@ func signInCalls() []*operation {
 		exchange,
 		op("trust_set", nil, trustSet),
 		op("trust_list", nil, reading(trustList)),
+		op("identity_set", nil, identitySet),
 	}
 }
 
@@ -74,4 +75,12 @@ type trustPage struct {
 func trustList(ctx context.Context, tx *sql.Tx, c *access.Caller, in access.TrustListInput) (trustPage, error) {
 	rows, err := access.TrustList(ctx, tx, c, in)
 	return trustPage{trustRows(rows)}, err
+}
+
+func identitySet(ctx context.Context, a *api, c *access.Caller, in access.IdentitySetInput) (out access.IdentitySetInput, err error) {
+	err = a.write(ctx, func(tx *sql.Tx) error {
+		out, err = a.Issuers.IdentitySet(ctx, tx, c, in)
+		return err
+	})
+	return out, err
 }

@@ -53,7 +53,8 @@ type Caller struct {
 	TokenID     format.RowID  // the token that was sent
 	KeyID       format.RowID  // or the SSH key that was used
 	Label       string
-	Via         string // the door: "mcp", "http", "git_https" or "git_ssh"; empty in a job
+	OAuth       *OAuthToken // the access token that was sent, to read it again after a wait
+	Via         string      // the door: "mcp", "http", "git_https" or "git_ssh"; empty in a job
 }
 
 // Ask is one question to May.
@@ -86,7 +87,7 @@ type Credential struct {
 	KeyID       format.RowID // the same for an SSH key
 	OAuth       *OAuthToken  // an access token of the identity provider, already verified
 	Anonymous   bool
-	NoExpiry    bool // only in the job of an import: do not test expires_at
+	NoExpiry    bool // in the job of an import and for a command that runs: do not test expires_at
 }
 
 // OAuthToken is an access token of the identity provider.
@@ -160,6 +161,13 @@ func query[T any](ctx context.Context, tx *sql.Tx, scan func(*sql.Rows) (T, erro
 func exec(ctx context.Context, tx *sql.Tx, stmt string, args ...any) error {
 	_, err := tx.ExecContext(ctx, stmt, args...)
 	return err
+}
+
+// lockAccount makes others that lock the account wait until tx ends, so that
+// what tx reads next about it still holds when it writes. An update of nothing
+// locks the row on PostgreSQL; SQLite has one writer.
+func lockAccount(ctx context.Context, tx *sql.Tx, id format.RowID) error {
+	return exec(ctx, tx, `UPDATE principals SET created_at = created_at WHERE principal_id = $1`, id[:])
 }
 
 // signedIn refuses a nil and an anonymous caller.

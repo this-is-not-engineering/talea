@@ -266,7 +266,7 @@ func oauthCaller(ctx context.Context, tx *sql.Tx, t *OAuthToken, via string) (*C
 		_, size := utf8.DecodeLastRuneInString(label)
 		label = label[:len(label)-size]
 	}
-	return &Caller{Principal: a.id, For: a.id, Layers: [][]ScopeItem{layer}, Label: label, Via: via}, nil
+	return &Caller{Principal: a.id, For: a.id, Layers: [][]ScopeItem{layer}, Label: label, OAuth: t, Via: via}, nil
 }
 
 // active loads an account that may act. why says why it may not.

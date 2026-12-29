@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"slices"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -79,6 +80,13 @@ func (s *Issuers) TrustSet(ctx context.Context, tx *sql.Tx, c *Caller, in TrustS
 	if err != nil {
 		return out, err
 	}
+	// A new trust is access that lasts, like a token that outlives its maker.
+	if !in.Remove && !c.Credentials {
+		return out, denied("a new trust needs a token that allows credentials")
+	}
+	if !utf8.ValidString(in.Issuer) || strings.ContainsRune(in.Issuer, 0) {
+		return out, invalid("the issuer is not one of the configured ones")
+	}
 	if len(in.Claims) == 0 || len(in.Claims) > 20 {
 		return out, invalid("a trust lists 1 to 20 claims")
 	}
@@ -89,6 +97,10 @@ func (s *Issuers) TrustSet(ctx context.Context, tx *sql.Tx, c *Caller, in TrustS
 	}
 	claims, err := json.Marshal(in.Claims) // in the order of the names, so equal claims are equal text
 	if err != nil {
+		return out, err
+	}
+	// Equal calls at once must make one row.
+	if err := lockAccount(ctx, tx, a.id); err != nil {
 		return out, err
 	}
 	// Removing works also for an issuer that is no longer configured.
