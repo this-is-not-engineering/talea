@@ -13,6 +13,7 @@ import (
 	"maps"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -27,6 +28,7 @@ var ErrSplitting = fmt.Errorf("%w: a split of the pool has to clean up first", d
 // textColumn is a column with words from callers.
 type textColumn struct {
 	table, column string
+	key           string // the primary key, by which a row is written back
 	scope         string // which rows belong to the removal; $1 is its id
 	json          bool
 	whole         bool // a part of a key: the whole value is exchanged
@@ -42,27 +44,27 @@ const (
 // The two tables of removal.md, "Text columns". A test reads the schema and
 // fails when a TEXT column is in neither and not in noFreeText.
 var exchangedColumns = []textColumn{
-	{table: "access_changes", column: "input", scope: orNone, json: true},
-	{table: "changes", column: "label", scope: ofRepos, whole: true},
-	{table: "changes", column: "target", scope: ofRepos, whole: true},
-	{table: "checks", column: "output", scope: ofRepos},
-	{table: "events", column: "data", scope: ofRepos, json: true},
-	{table: "follows", column: "problem", scope: ofRepos, json: true},
-	{table: "follows", column: "skipped", scope: ofRepos, json: true},
-	{table: "imports", column: "progress", scope: ofRepos, json: true},
-	{table: "imports", column: "report", scope: ofRepos, json: true},
-	{table: "jobs", column: "last_error", scope: orNone},
-	{table: "jobs", column: "payload", scope: orNone, json: true},
-	{table: "landed", column: "ref", scope: ofRepos, whole: true},
-	{table: "origins", column: "acting_for", scope: ofPool},
-	{table: "principals", column: "display", scope: ofAll},
-	{table: "ref_moves", column: "acting_for", scope: ofRepos},
-	{table: "ref_moves", column: "ref", scope: ofRepos, whole: true},
-	{table: "ref_moves", column: "request_key", scope: ofRepos, whole: true},
-	{table: "removals", column: "last_error", scope: ofPool},
-	{table: "removals", column: "reason", scope: ofPool},
-	{table: "ssh_keys", column: "label", scope: ofAll},
-	{table: "tokens", column: "label", scope: ofAll},
+	{table: "access_changes", column: "input", key: "change_id", scope: orNone, json: true},
+	{table: "changes", column: "label", key: "repo_id, change_id", scope: ofRepos, whole: true},
+	{table: "changes", column: "target", key: "repo_id, change_id", scope: ofRepos, whole: true},
+	{table: "checks", column: "output", key: "repo_id, changeset_id, name", scope: ofRepos},
+	{table: "events", column: "data", key: "repo_id, event_no", scope: ofRepos, json: true},
+	{table: "follows", column: "problem", key: "repo_id", scope: ofRepos, json: true},
+	{table: "follows", column: "skipped", key: "repo_id", scope: ofRepos, json: true},
+	{table: "imports", column: "progress", key: "repo_id", scope: ofRepos, json: true},
+	{table: "imports", column: "report", key: "repo_id", scope: ofRepos, json: true},
+	{table: "jobs", column: "last_error", key: "job_key", scope: orNone},
+	{table: "jobs", column: "payload", key: "job_key", scope: orNone, json: true},
+	{table: "landed", column: "ref", key: "repo_id, ref, source_id", scope: ofRepos, whole: true},
+	{table: "origins", column: "acting_for", key: "pool_id, changeset_id, repo_id", scope: ofPool},
+	{table: "principals", column: "display", key: "principal_id", scope: ofAll},
+	{table: "ref_moves", column: "acting_for", key: "repo_id, move_no", scope: ofRepos},
+	{table: "ref_moves", column: "ref", key: "repo_id, move_no", scope: ofRepos, whole: true},
+	{table: "ref_moves", column: "request_key", key: "repo_id, move_no", scope: ofRepos, whole: true},
+	{table: "removals", column: "last_error", key: "removal_id", scope: ofPool},
+	{table: "removals", column: "reason", key: "removal_id", scope: ofPool},
+	{table: "ssh_keys", column: "label", key: "fingerprint", scope: ofAll},
+	{table: "tokens", column: "label", key: "token_hash", scope: ofAll},
 }
 
 // Names and rules in use: a person changes them before the start.
@@ -148,45 +150,67 @@ func (s *Store) exchangeTexts(ctx context.Context, j *job) error {
 	clean := func(v string) string { return string(old.exchange(j.ns.replace([]byte(v)))) }
 	tokens := map[string]string{}
 	for _, col := range exchangedColumns {
-		var values []string
-		err := each(ctx, s.db.Read, func(rows *sql.Rows) error {
-			var v string
-			err := rows.Scan(&v)
-			if err == nil {
-				values = append(values, v)
-			}
-			return err
-		}, `SELECT DISTINCT `+col.column+` FROM `+col.table+` WHERE `+col.column+` IS NOT NULL AND `+col.scope, j.id[:])
-		if err != nil {
+		if err := s.exchangeColumn(ctx, j, col, clean, tokens); err != nil {
+			return fmt.Errorf("%s.%s: %w", col.table, col.column, err)
+		}
+	}
+	return nil
+}
+
+// exchangeColumn writes each row that changes by its key: by the value, which
+// has no index, each write would read the whole table.
+func (s *Store) exchangeColumn(ctx context.Context, j *job, col textColumn, clean func(string) string, tokens map[string]string) error {
+	keys := strings.Split(col.key, ", ")
+	var changed [][]any // the new value and the key
+	err := each(ctx, s.db.Read, func(rows *sql.Rows) error {
+		var v string
+		key := make([]any, len(keys))
+		into := []any{&v}
+		for i := range key {
+			into = append(into, &key[i])
+		}
+		if err := rows.Scan(into...); err != nil {
 			return err
 		}
-		for _, v := range values {
-			var next string
-			switch {
-			case col.json:
-				b, changed := cleanJSON([]byte(v), clean)
-				if !changed {
-					continue
-				}
-				next = string(b)
-			case clean(v) == v:
-				continue
-			case col.whole:
-				if tokens[v] == "" {
-					tokens[v] = wholeToken(newToken())
-				}
-				next = tokens[v]
-			default:
-				next = clean(v)
+		var next string
+		switch {
+		case col.json:
+			b, ok := cleanJSON([]byte(v), clean)
+			if !ok {
+				return nil
 			}
-			err := s.update(ctx, func(tx *sql.Tx) error {
-				_, err := tx.ExecContext(ctx, `UPDATE `+col.table+` SET `+col.column+`=$2 WHERE `+col.column+`=$3 AND `+col.scope,
-					j.id[:], next, v)
-				return err
-			})
-			if err != nil {
-				return fmt.Errorf("%s.%s: %w", col.table, col.column, err)
+			next = string(b)
+		case clean(v) == v:
+			return nil
+		case col.whole:
+			if tokens[v] == "" {
+				tokens[v] = wholeToken(newToken())
 			}
+			next = tokens[v]
+		default:
+			next = clean(v)
+		}
+		changed = append(changed, append([]any{next}, key...))
+		return nil
+	}, `SELECT `+col.column+`, `+col.key+` FROM `+col.table+` WHERE `+col.column+` IS NOT NULL AND `+col.scope, j.id[:])
+	if err != nil || len(changed) == 0 {
+		return err
+	}
+	where := make([]string, len(keys))
+	for i, k := range keys {
+		where[i] = k + "=$" + strconv.Itoa(i+2)
+	}
+	stmt := `UPDATE ` + col.table + ` SET ` + col.column + `=$1 WHERE ` + strings.Join(where, " AND ")
+	for part := range slices.Chunk(changed, 1000) {
+		if err := s.update(ctx, func(tx *sql.Tx) error {
+			for _, args := range part {
+				if _, err := tx.ExecContext(ctx, stmt, args...); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
 		}
 	}
 	return nil

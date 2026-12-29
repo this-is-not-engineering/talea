@@ -1,12 +1,14 @@
 package store
 
 import (
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/this-is-not-engineering/talea/internal/access"
 	"github.com/this-is-not-engineering/talea/internal/db"
@@ -260,4 +262,35 @@ func TestMasking(t *testing.T) {
 	if got := string(m.JSON(quoted)); got != want {
 		t.Errorf("%s, want %s", got, want)
 	}
+}
+
+// The texts of many rows are exchanged in a time that grows with their number.
+func TestRemovalManyTexts(t *testing.T) {
+	eachStore(t, func(t *testing.T, s *Store) {
+		repo, pool := newRepo(t, s, "r")
+		id := format.RowID{5}
+		exec(t, s, `INSERT INTO removals (removal_id, case_id, pool_id, state, phase, whole_repo, reason, created_by, created_at)
+			VALUES ($1,$1,$2,'running','purge',0,'',$3,0)`, id[:], pool[:], ana.Principal[:])
+		exec(t, s, `INSERT INTO removal_repos (removal_id, repo_id, old_mode, state) VALUES ($1,$2,'normal','open')`, id[:], repo[:])
+		const rows = 8000
+		must(t, s.inTx(func(tx *sql.Tx) error {
+			for i := range rows {
+				if _, err := tx.ExecContext(ctx, `INSERT INTO events (repo_id, event_no, kind, data, created_at)
+					VALUES ($1,$2,'repo',$3,0)`, repo[:], i+1, fmt.Sprintf(`{"n":%d,"s":"leaked-secret %d"}`, i, i)); err != nil {
+					return err
+				}
+			}
+			return nil
+		}))
+		j := &job{removalRow: &removalRow{id: id, pool: pool}, ns: needles{{lit: []byte("leaked-secret"), mask: []byte("*")}}}
+		start := time.Now()
+		must(t, s.exchangeTexts(ctx, j))
+		// By the value each write read the whole table: 15 s on SQLite.
+		if took := time.Since(start); took > 6*time.Second {
+			t.Errorf("%d rows took %v", rows, took)
+		}
+		if n := one[int](t, s, `SELECT count(*) FROM events WHERE data LIKE '%"s":"* %'`); n != rows {
+			t.Errorf("%d of %d rows are masked", n, rows)
+		}
+	})
 }
