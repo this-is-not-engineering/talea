@@ -40,9 +40,12 @@ Source control server. repo is owner/name. rev is a branch, a tag or a changeset
       },
       "how": {
         "type": "string",
-        "description": "rebase"
+        "description": "rebase, pick, squash, merge or revert"
       },
       "source": {
+        "type": "string"
+      },
+      "source_repo": {
         "type": "string"
       },
       "since": {
@@ -505,6 +508,10 @@ Source control server. repo is owner/name. rev is a branch, a tag or a changeset
           "additionalProperties": false
         },
         "description": "1 to 20"
+      },
+      "lfs": {
+        "type": "boolean",
+        "description": "read the object behind an LFS pointer"
       },
       "max_bytes": {
         "type": "integer",

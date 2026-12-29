@@ -388,9 +388,12 @@
                   },
                   "how": {
                     "type": "string",
-                    "description": "rebase"
+                    "description": "rebase, pick, squash, merge or revert"
                   },
                   "source": {
+                    "type": "string"
+                  },
+                  "source_repo": {
                     "type": "string"
                   },
                   "since": {
@@ -578,6 +581,9 @@
                           }
                         }
                       }
+                    },
+                    "note": {
+                      "type": "string"
                     }
                   },
                   "required": [
@@ -1413,6 +1419,29 @@
                                   "integer"
                                 ],
                                 "minimum": 0
+                              },
+                              "lfs": {
+                                "type": [
+                                  "null",
+                                  "object"
+                                ],
+                                "properties": {
+                                  "oid": {
+                                    "type": "string"
+                                  },
+                                  "size": {
+                                    "type": "integer"
+                                  },
+                                  "available": {
+                                    "type": "boolean"
+                                  }
+                                },
+                                "required": [
+                                  "oid",
+                                  "size",
+                                  "available"
+                                ],
+                                "additionalProperties": false
                               }
                             },
                             "required": [
@@ -1441,6 +1470,29 @@
                                   "integer"
                                 ],
                                 "minimum": 0
+                              },
+                              "lfs": {
+                                "type": [
+                                  "null",
+                                  "object"
+                                ],
+                                "properties": {
+                                  "oid": {
+                                    "type": "string"
+                                  },
+                                  "size": {
+                                    "type": "integer"
+                                  },
+                                  "available": {
+                                    "type": "boolean"
+                                  }
+                                },
+                                "required": [
+                                  "oid",
+                                  "size",
+                                  "available"
+                                ],
+                                "additionalProperties": false
                               }
                             },
                             "required": [
@@ -1638,6 +1690,29 @@
                               "null",
                               "string"
                             ]
+                          },
+                          "lfs": {
+                            "type": [
+                              "null",
+                              "object"
+                            ],
+                            "properties": {
+                              "oid": {
+                                "type": "string"
+                              },
+                              "size": {
+                                "type": "integer"
+                              },
+                              "available": {
+                                "type": "boolean"
+                              }
+                            },
+                            "required": [
+                              "oid",
+                              "size",
+                              "available"
+                            ],
+                            "additionalProperties": false
                           }
                         },
                         "required": [
@@ -2137,6 +2212,10 @@
                     },
                     "description": "1 to 20"
                   },
+                  "lfs": {
+                    "type": "boolean",
+                    "description": "read the object behind an LFS pointer"
+                  },
                   "max_bytes": {
                     "type": "integer",
                     "description": "default 24576, up to 262144"
@@ -2217,6 +2296,29 @@
                               "null",
                               "string"
                             ]
+                          },
+                          "lfs": {
+                            "type": [
+                              "null",
+                              "object"
+                            ],
+                            "properties": {
+                              "oid": {
+                                "type": "string"
+                              },
+                              "size": {
+                                "type": "integer"
+                              },
+                              "available": {
+                                "type": "boolean"
+                              }
+                            },
+                            "required": [
+                              "oid",
+                              "size",
+                              "available"
+                            ],
+                            "additionalProperties": false
                           },
                           "error": {
                             "type": [
@@ -5219,6 +5321,14 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "Git LFS objects in place of their pointers.",
+            "in": "query",
+            "name": "lfs",
+            "schema": {
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -5442,6 +5552,14 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "Git LFS objects in place of their pointers.",
+            "in": "query",
+            "name": "lfs",
+            "schema": {
+              "type": "boolean"
             }
           }
         ],

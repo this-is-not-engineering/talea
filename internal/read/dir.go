@@ -11,6 +11,7 @@ import (
 
 	"github.com/this-is-not-engineering/talea/internal/access"
 	"github.com/this-is-not-engineering/talea/internal/format"
+	"github.com/this-is-not-engineering/talea/internal/store"
 )
 
 // DirList is the input of dir_list.
@@ -31,6 +32,7 @@ type Entry struct {
 	Size        *uint64       `json:"size,omitempty"`
 	Executable  bool          `json:"executable,omitempty"`
 	SubmoduleID *format.GitID `json:"submodule_id,omitempty"`
+	LFS         *store.LFS    `json:"lfs,omitempty"` // the file is a pointer
 }
 
 // DirListOutput is the answer of dir_list.
@@ -156,6 +158,9 @@ func (r *Reader) DirList(ctx context.Context, c *access.Caller, in DirList) (out
 		isDir := e.Mode >= format.ModeDir
 		if pattern == nil || !isDir && pattern.Match(path[below:]) {
 			item := entryOf(e)
+			if item.LFS, err = r.pointer(ctx, at, e); err != nil {
+				return err
+			}
 			item.Name = PathOut(path)
 			if pattern == nil && item.Name == string(path) {
 				item.Name = item.Name[below:]
@@ -219,6 +224,9 @@ func (e Entry) line() string {
 		s += "  link"
 	}
 	s = fmt.Sprintf("%s  %d bytes", s, *e.Size)
+	if e.LFS != nil {
+		s += "  " + lfsNote(e.LFS)
+	}
 	if e.Executable {
 		s += "  executable"
 	}

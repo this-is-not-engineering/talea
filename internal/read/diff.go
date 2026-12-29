@@ -306,6 +306,7 @@ type DiffSide struct {
 	Mode      string     `json:"mode"` // file, exec, link or submodule
 	ContentID *format.ID `json:"content_id,omitempty"`
 	Size      *uint64    `json:"size,omitempty"`
+	LFS       *store.LFS `json:"lfs,omitempty"` // the side is a pointer
 }
 
 // Hunk is one run of changes. Text has git's lines: " ", "-" or "+" first.
@@ -334,7 +335,7 @@ type DiffFile struct {
 	Added      int        `json:"added"`
 	Removed    int        `json:"removed"`
 	Hunks      []Hunk     `json:"hunks,omitempty"`
-	Omitted    string     `json:"omitted,omitempty"` // binary, too_large or blocked
+	Omitted    string     `json:"omitted,omitempty"` // binary, lfs, too_large or blocked
 	Submodule  *Submodule `json:"submodule,omitempty"`
 	Lossy      bool       `json:"lossy,omitempty"`
 }
@@ -396,6 +397,26 @@ func (r *Reader) compare(ctx context.Context, at *store.Readable, c changedFile,
 	file := func(e format.Entry) bool { return e.Mode != 0 && e.Mode != format.ModeSubmodule }
 	if file(c.old) && file(c.new) && c.old.ID == c.new.ID {
 		return nil, nil // only the mode or the name changed
+	}
+	// Two pointers, or one that comes or goes, have no lines worth showing.
+	others, pointers := 0, 0
+	for i, side := range []*DiffSide{f.Old, f.New} {
+		if !file(sides[i]) {
+			continue
+		}
+		p, err := r.pointer(ctx, at, sides[i])
+		if err != nil {
+			return nil, err
+		}
+		if side.LFS = p; p != nil {
+			pointers++
+		} else {
+			others++
+		}
+	}
+	if pointers > 0 && others == 0 {
+		f.Omitted = "lfs"
+		return nil, nil
 	}
 	for i, e := range sides {
 		if !file(e) {
