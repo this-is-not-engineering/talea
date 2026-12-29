@@ -43,6 +43,8 @@ type NewChangeset struct {
 	// written, and again on each repeat. The caller reads there what must still
 	// hold: its right, the mode of the repository. An error stores nothing.
 	Check func(*sql.Tx) error
+	// Rewrite, if set, says what the changeset was made from (merging.md).
+	Rewrite *Rewrite
 }
 
 // Stored is what StoreChangeset did.
@@ -419,7 +421,10 @@ func (s *Store) write(ctx context.Context, tx *sql.Tx, in NewChangeset, p *plan,
 			}
 		}
 	}
-	return s.show(ctx, tx, in, p.pool, out)
+	if err := s.show(ctx, tx, in, p.pool, out); err != nil {
+		return err
+	}
+	return insertRewrite(ctx, tx, in, p.pool, out.ID)
 }
 
 func parentGits(parents []parent) []format.GitID {
