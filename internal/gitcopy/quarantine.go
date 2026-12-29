@@ -163,7 +163,7 @@ func (c *Copies) takeObjects(ctx context.Context, run *pushRun, name string, kep
 	if err != nil {
 		return err
 	}
-	if err := c.oldHistory(ctx, stage, run.repo.Pool, kept, heads); err != nil {
+	if err := c.oldHistory(ctx, stage, repo, run.repo.Pool, kept, heads); err != nil {
 		return err
 	}
 	fresh, err := c.newCommits(ctx, stage, repo, heads)
@@ -635,7 +635,7 @@ func (c *Copies) checkPaths(ctx context.Context, run *pushRun, stage string, id 
 // oldHistory refuses a push of commits from before a removal, and says how to
 // keep the own work (removal.md, "What clients see"). It names the newest old
 // commit: with the oldest one, the advice would replay all the old history.
-func (c *Copies) oldHistory(ctx context.Context, stage string, pool format.RowID, kept []pushedKept,
+func (c *Copies) oldHistory(ctx context.Context, stage string, repo, pool format.RowID, kept []pushedKept,
 	heads map[format.GitID]format.GitID) error {
 	if had, err := c.Store.HasRetired(ctx, pool); err != nil || !had {
 		return err
@@ -677,7 +677,7 @@ func (c *Copies) oldHistory(ctx context.Context, stage string, pool format.RowID
 	replaced := map[format.GitID]*store.RemovedError{}
 	for _, id := range all {
 		var old *store.RemovedError
-		if err := c.Store.Retired(ctx, pool, id); errors.As(err, &old) {
+		if err := c.Store.Retired(ctx, repo, pool, id); errors.As(err, &old) {
 			replaced[id] = old
 		} else if err != nil {
 			return err

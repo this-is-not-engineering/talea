@@ -126,7 +126,7 @@ func TestPushOfManyRefsAfterRemoval(t *testing.T) {
 		}
 		took := func(n int) time.Duration {
 			start := time.Now()
-			e.must(e.c.oldHistory(bg, dir, pool, kept[:n], map[format.GitID]format.GitID{tip: tip}))
+			e.must(e.c.oldHistory(bg, dir, repo, pool, kept[:n], map[format.GitID]format.GitID{tip: tip}))
 			return time.Since(start)
 		}
 		one, many := took(1), took(100)

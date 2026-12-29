@@ -572,7 +572,7 @@ func (s *Store) RemovalOpenClean(ctx context.Context, removal, repo format.RowID
 // PlanPath is a path with versions of a text that is to be removed.
 type PlanPath struct {
 	Path     string   `json:"path"`
-	Versions int      `json:"versions"`
+	Versions int      `json:"versions"` // of the whole pool; 0 for one who is no server_admin
 	StillIn  []string `json:"still_in,omitempty"` // repo:branch where it is in the present files
 	Repos    []string `json:"repos"`
 }
@@ -625,6 +625,7 @@ func (p *RemovalPlan) only(own []string) *RemovalPlan {
 			return !mine(repo)
 		})
 		if len(x.Repos) > 0 {
+			x.Versions = 0 // counted over the pool, with what other forks hold
 			out.Paths = append(out.Paths, x)
 		}
 	}

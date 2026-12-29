@@ -48,7 +48,7 @@ func (s *Store) GitIDLookup(ctx context.Context, c *access.Caller, in GitIDLooku
 		}
 		entry := GitIDEntry{ID: id}
 		var removed *RemovedError
-		switch err := retired(ctx, s.db.Read, repo.Pool, git); {
+		switch err := retired(ctx, s.db.Read, repo.Access.ID, repo.Pool, git); {
 		case errors.As(err, &removed):
 			if removed.New != (format.GitID{}) {
 				entry.NewID = &removed.New
@@ -76,8 +76,8 @@ func (s *Store) HasRetired(ctx context.Context, pool format.RowID) (bool, error)
 }
 
 // Retired gives a *RemovedError for a git id that a removal has replaced.
-func (s *Store) Retired(ctx context.Context, pool format.RowID, git format.GitID) error {
-	return retired(ctx, s.db.Read, pool, git)
+func (s *Store) Retired(ctx context.Context, repo, pool format.RowID, git format.GitID) error {
+	return retired(ctx, s.db.Read, repo, pool, git)
 }
 
 // RemovedNames refuses a tree that has a text of an open removal in a path: what

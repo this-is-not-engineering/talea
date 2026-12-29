@@ -144,7 +144,7 @@ func (s *Store) resolve(ctx context.Context, repo *Repo, rev string) (*Readable,
 		var git format.GitID
 		if e := git.UnmarshalText([]byte(rev)); e == nil {
 			var removed *RemovedError
-			if e := retired(ctx, s.db.Read, repo.Pool, git); errors.As(e, &removed) {
+			if e := retired(ctx, s.db.Read, repo.Access.ID, repo.Pool, git); errors.As(e, &removed) {
 				return nil, false, &ReplacedError{removed.Old, removed.New}
 			} else if e != nil {
 				return nil, false, e

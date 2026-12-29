@@ -294,3 +294,53 @@ func TestRemovalManyTexts(t *testing.T) {
 		}
 	})
 }
+
+// What one fork's administrator reads says nothing about another fork.
+func TestRemovalForkLeaks(t *testing.T) {
+	eachStore(t, func(t *testing.T, s *Store) {
+		f := newForks(t, s)
+		serverAdminAccount(t, s, ana)
+		const secret = "leaked-0123456789-abcdefgh"
+		shared := commit(t, s, f.app, "shared", map[string]string{"s": "1 " + secret})
+		move(t, s, f.app, main_, shared)
+		eve := holder(t, s, 9, "eve", f.copy, "repo_admin")
+		bob := holder(t, s, 8, "bob", f.copy, "repo_admin")
+		made, err := s.RemovalCreate(ctx, bob, RemovalCreateInput{Repo: "ana/copy", Literals: []RemovalLiteral{{Find: secret}}, Reason: "why bob"})
+		must(t, err)
+		got, err := s.RemovalGet(ctx, bob, RemovalRef{made.RemovalID})
+		must(t, err)
+		if got.Reason != "why bob" {
+			t.Error("the creator does not read the reason:", got.Reason)
+		}
+		got, err = s.RemovalGet(ctx, eve, RemovalRef{made.RemovalID})
+		must(t, err)
+		list, err := s.RemovalList(ctx, eve, RemovalListInput{})
+		must(t, err)
+		if got.Reason != "" || len(list.Removals) != 1 || list.Removals[0].Reason != "" {
+			t.Errorf("another administrator reads the reason: %+v %+v", got.Removal, list.Removals)
+		}
+
+		// A removed commit whose successor only the fork has.
+		git := func(n byte) (g format.GitID) { g[0] = n; return }
+		exec(t, s, `UPDATE removals SET state='done' WHERE removal_id=$1`, made.RemovalID[:])
+		pool := poolID(t, s, f.app)
+		only := commit(t, s, f.copy, "only in the fork", map[string]string{"p": "private"}, f.first)
+		move(t, s, f.copy, "refs/heads/private", only)
+		id1, old := git(1), git(2)
+		exec(t, s, `UPDATE changesets SET git_id=$1 WHERE pool_id=$2 AND changeset_id=$3`, id1[:], pool[:], only[:])
+		exec(t, s, `INSERT INTO retired_git_ids (pool_id, git_id, kind, native_id, removal_id) VALUES ($1,$2,'commit',$3,$4)`,
+			pool[:], old[:], only[:], made.RemovalID[:])
+		for name, want := range map[string]bool{"ana/app": false, "ana/copy": true} {
+			out, err := s.GitIDLookup(ctx, ana, GitIDLookupInput{Repo: name, IDs: []string{old.String()}})
+			must(t, err)
+			if got := out.IDs[0].NewID != nil; got != want {
+				t.Errorf("%s gives a new id: %v", name, got)
+			}
+		}
+
+		p := &RemovalPlan{Paths: []PlanPath{{Path: "s", Versions: 3, Repos: []string{"ana/app", "ana/copy"}}}}
+		if n := p.only([]string{"ana/app"}).Paths[0].Versions; n != 0 {
+			t.Error("versions of the whole pool:", n)
+		}
+	})
+}

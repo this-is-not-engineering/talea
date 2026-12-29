@@ -911,6 +911,17 @@ func (r *removalRow) public() Removal {
 	return out
 }
 
+// shownTo leaves out what a server_admin or another administrator wrote, for
+// one who has only a repository of it: a fork's administrator sees the removal,
+// not why it was made.
+func (r *removalRow) shownTo(c *access.Caller, all bool) Removal {
+	out := r.public()
+	if !all && r.createdBy != c.Principal {
+		out.Reason, out.LastError = "", ""
+	}
+	return out
+}
+
 // sees says whether c may see the removal, and, when it is not as server_admin,
 // which of its repositories c administers.
 func (s *Store) sees(ctx context.Context, tx *sql.Tx, c *access.Caller, r *removalRow) (all bool, own []string, err error) {
@@ -963,7 +974,7 @@ func (s *Store) RemovalGet(ctx context.Context, c *access.Caller, in RemovalRef)
 		if err != nil {
 			return err
 		}
-		out = RemovalGetOutput{Removal: r.public()}
+		out = RemovalGetOutput{Removal: r.shownTo(c, all)}
 		var p progress
 		if r.position != nil {
 			if err := json.Unmarshal(r.position, &p); err != nil {
@@ -1040,7 +1051,7 @@ func (s *Store) RemovalList(ctx context.Context, c *access.Caller, in RemovalLis
 					continue
 				}
 			}
-			_, _, err := s.sees(ctx, tx, c, r)
+			all, _, err := s.sees(ctx, tx, c, r)
 			if errors.Is(err, access.ErrNotFound) {
 				continue
 			}
@@ -1051,7 +1062,7 @@ func (s *Store) RemovalList(ctx context.Context, c *access.Caller, in RemovalLis
 				out.Cursor = nextPage(out.Removals[limit-1].RemovalID.String())
 				return nil
 			}
-			out.Removals = append(out.Removals, r.public())
+			out.Removals = append(out.Removals, r.shownTo(c, all))
 		}
 		return nil
 	})
