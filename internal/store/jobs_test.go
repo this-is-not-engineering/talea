@@ -207,7 +207,7 @@ func TestStoreJobs(t *testing.T) {
 			must(t, s.RunJob(ctx, j, s.Work))
 		}
 		slices.Sort(ran)
-		if !slices.Equal(ran, []string{"expire", "objects_sweep", "verify_rows"}) || count(t, s, "jobs") != 3 {
+		if !slices.Equal(ran, []string{"events_expire", "expire", "objects_sweep", "verify_rows"}) || count(t, s, "jobs") != 4 {
 			t.Errorf("ran %v, %d rows", ran, count(t, s, "jobs"))
 		}
 		add(t, s, "x", "no such kind", 0)

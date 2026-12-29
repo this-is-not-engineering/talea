@@ -29,7 +29,7 @@ var renewEvery = time.Minute
 const Once time.Duration = -1
 
 // StoreJobs are the kinds that Work runs.
-var StoreJobs = []string{"expire", "collect", "unlink", "objects_sweep", "verify_rows"}
+var StoreJobs = []string{"expire", "collect", "unlink", "objects_sweep", "verify_rows", "events_expire"}
 
 var errLease = errors.New("store: another worker has the job")
 
@@ -88,7 +88,7 @@ func (s *Store) AddJob(ctx context.Context, tx *sql.Tx, key, kind string, repo f
 // StartJobs adds the jobs of the store that repeat, if they are missing.
 func (s *Store) StartJobs(ctx context.Context) error {
 	return s.update(ctx, func(tx *sql.Tx) error {
-		for _, kind := range []string{"expire", "objects_sweep", "verify_rows"} {
+		for _, kind := range []string{"expire", "objects_sweep", "verify_rows", "events_expire"} {
 			if err := s.AddJob(ctx, tx, kind, kind, format.RowID{}, struct{}{}, 0); err != nil {
 				return err
 			}
@@ -269,6 +269,8 @@ func (s *Store) Work(ctx context.Context, j *Job) (time.Duration, error) {
 			slog.ErrorContext(ctx, "a row rule failed", "rule", f.Rule, "object", f.Object)
 		}
 		return 24 * time.Hour, err
+	case "events_expire":
+		return 24 * time.Hour, s.ExpireEvents(ctx)
 	}
 	return Once, fmt.Errorf("store: no job of the kind %q", j.Kind)
 }

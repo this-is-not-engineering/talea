@@ -126,7 +126,7 @@ func TestHeaderChangesAndDrafts(t *testing.T) {
 		if h.Git != second.Git || len(h.Parents) != 1 || h.Parents[0] != (Parent{first.ID, first.Git}) ||
 			h.CommittedAt != 1_700_000_000_000_000 || h.DraftExpiresAt != second.ExpiresAt ||
 			h.Origin == nil || h.Origin.By != "ana" || h.Origin.ActingFor != "test run" || h.Origin.Via != "mcp" || h.Origin.LaunchedBy != "" ||
-			len(h.Landed) != 1 || h.Landed[0] != (Landing{"refs/heads/main", 1, first.ID}) {
+			len(h.Landed) != 1 || h.Landed[0] != (LandedOn{"refs/heads/main", 1, first.ID}) {
 			t.Errorf("header = %+v, origin %+v", h, h.Origin)
 		}
 		changes, err := s.Changes(ctx, r)

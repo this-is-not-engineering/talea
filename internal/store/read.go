@@ -134,8 +134,8 @@ type Origin struct {
 	At         int64
 }
 
-// Landing is where a changeset landed.
-type Landing struct {
+// LandedOn is where a changeset landed.
+type LandedOn struct {
 	Ref    string
 	MoveNo int64
 	Landed format.ID
@@ -148,7 +148,7 @@ type Header struct {
 	Tail        []byte
 	CommittedAt int64   // microseconds
 	Origin      *Origin // nil: an import wrote none
-	Landed      []Landing
+	Landed      []LandedOn
 	// DraftExpiresAt is set if the changeset is a draft that no ref reaches.
 	DraftExpiresAt int64
 }
@@ -194,7 +194,7 @@ func (s *Store) Header(ctx context.Context, r *Readable) (*Header, error) {
 		return nil, err
 	}
 	if err := each(ctx, s.db.Read, func(rows *sql.Rows) error {
-		var l Landing
+		var l LandedOn
 		var landed []byte
 		err := rows.Scan(&l.Ref, &l.MoveNo, &landed)
 		if err == nil {
