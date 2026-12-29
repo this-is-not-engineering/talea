@@ -5,6 +5,8 @@ package main
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/json"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
@@ -91,6 +93,52 @@ func TestLFSEndToEnd(t *testing.T) {
 		taltest.Git(t, bare, "reset", "--quiet", "--soft", "HEAD~2")
 		taltest.Git(t, bare, "commit", "--quiet", "-m", "both")
 		f.push(bare, "origin", "HEAD:side")
+
+		// changeset_create on a path that goes to LFS: a stock clone lists it
+		// and is clean.
+		written := strings.Repeat("written by a tool\n", 20_000)
+		var list struct {
+			Refs []struct {
+				ChangesetID string `json:"changeset_id"`
+			}
+		}
+		must200(t, f.p.url, f.admin, "email_set", `{"principal":"ana","email":"test@tal.invalid","primary":true,"remove":false}`, nil)
+		must200(t, f.p.url, f.admin, "ref_list", `{"repo":"ana/shop","prefix":"refs/heads/main"}`, &list)
+		change, err := json.Marshal(map[string]any{"repo": "ana/shop", "parent_id": list.Refs[0].ChangesetID, "message": "by a tool",
+			"changes": []any{map[string]any{"path": "tool.bin", "text": written}}})
+		must(t, err)
+		var draft struct {
+			ID string `json:"changeset_id"`
+		}
+		must200(t, f.p.url, f.admin, "changeset_create", string(change), &draft)
+		must200(t, f.p.url, f.admin, "ref_set", fmt.Sprintf(`{"repo":"ana/shop","ref":"refs/heads/tool","expect":null,"to":%q}`, draft.ID), nil)
+		after := f.clone(f.admin, "ana/shop")
+		run(after, "lfs", "install", "--local")
+		run(after, "checkout", "--quiet", "tool")
+		run(after, "lfs", "pull")
+		sameFiles(t, after, map[string]string{"tool.bin": written})
+		if files := run(after, "lfs", "ls-files"); !strings.Contains(files, "tool.bin") {
+			t.Error("ls-files:", files)
+		}
+		if status := run(after, "status", "--porcelain"); status != "" {
+			t.Error("status:", status)
+		}
+
+		// tal import of a directory sends the large files before the history.
+		local := filepath.Join(t.TempDir(), "local")
+		taltest.Git(t, t.TempDir(), "init", "--quiet", "--initial-branch=main", local)
+		run(local, "lfs", "install", "--local")
+		run(local, "lfs", "track", "*.bin")
+		other := strings.Repeat("\x00imported ", 50_000)
+		f.commit(local, "large", "asset.bin", other)
+		out := ok(t, []string{"TAL_SERVER=" + f.p.url, "TAL_TOKEN=" + f.admin}, "import", local, "ana/imported")
+		if !strings.Contains(out, "1 LFS pointers") {
+			t.Error(out)
+		}
+		imported := f.clone(f.admin, "ana/imported")
+		run(imported, "lfs", "install", "--local")
+		run(imported, "lfs", "pull")
+		sameFiles(t, imported, map[string]string{"asset.bin": other})
 
 		verify(t, f.in.config)
 	})

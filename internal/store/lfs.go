@@ -6,6 +6,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -326,13 +327,18 @@ type MissingObject struct {
 }
 
 // MissingObjects gives the pointers that the refs reach and whose object the
-// repository was not given, in the order of oid, from after on.
-func (s *Store) MissingObjects(ctx context.Context, repo format.RowID, after []byte, limit int) ([]MissingObject, error) {
-	const reachedPointer = ` FROM lfs_pointers p
+// repository was not given, in the order of oid, from after on. drafts: those
+// of drafts too, for an import whose refs have not moved yet.
+func (s *Store) MissingObjects(ctx context.Context, repo format.RowID, after []byte, limit int, drafts bool) ([]MissingObject, error) {
+	held := `EXISTS (SELECT 1 FROM reached r WHERE r.repo_id = $1 AND r.chain_id = c.chain_id AND r.depth >= c.depth)`
+	if drafts {
+		held = `(` + held + ` OR EXISTS (SELECT 1 FROM drafts d WHERE d.repo_id = $1 AND d.changeset_id = c.changeset_id))`
+	}
+	reachedPointer := ` FROM lfs_pointers p
 		JOIN changeset_files cf ON cf.pool_id = p.pool_id AND cf.content_id = p.content_id
 		JOIN changesets c ON c.pool_id = cf.pool_id AND c.changeset_id = cf.changeset_id
-		JOIN reached r ON r.repo_id = $1 AND r.chain_id = c.chain_id AND r.depth >= c.depth
-		JOIN repos o ON o.repo_id = r.repo_id AND o.pool_id = p.pool_id `
+		JOIN repos o ON o.repo_id = $1 AND o.pool_id = p.pool_id
+		WHERE ` + held
 	var out []MissingObject
 	err := each(ctx, s.db.Read, func(rows *sql.Rows) error {
 		var oid []byte
@@ -343,7 +349,7 @@ func (s *Store) MissingObjects(ctx context.Context, repo format.RowID, after []b
 			out = append(out, m)
 		}
 		return err
-	}, `SELECT p.oid, min(p.size)`+reachedPointer+`WHERE p.oid > $2
+	}, `SELECT p.oid, min(p.size)`+reachedPointer+` AND p.oid > $2
 		AND NOT EXISTS (SELECT 1 FROM lfs_objects l WHERE l.repo_id = $1 AND l.oid = p.oid)
 		GROUP BY p.oid ORDER BY p.oid LIMIT $3`, repo[:], append([]byte{}, after...), limit)
 	if err != nil {
@@ -351,11 +357,53 @@ func (s *Store) MissingObjects(ctx context.Context, repo format.RowID, after []b
 	}
 	for i := range out {
 		var path, id []byte
-		if err := s.db.Read.QueryRowContext(ctx, `SELECT cf.path, cf.changeset_id`+reachedPointer+`WHERE p.oid = $2
+		if err := s.db.Read.QueryRowContext(ctx, `SELECT cf.path, cf.changeset_id`+reachedPointer+` AND p.oid = $2
 			ORDER BY c.generation DESC, cf.path LIMIT 1`, repo[:], out[i].OID[:]).Scan(&path, &id); err != nil {
 			return nil, err
 		}
 		out[i].Path, out[i].ChangesetID = string(path), format.ID(id)
 	}
+	return out, nil
+}
+
+// LFSMissingInput is the input of lfs_missing.
+type LFSMissingInput struct {
+	Repo   string `json:"repo"`
+	Cursor string `json:"cursor,omitempty"`
+}
+
+// LFSMissingOutput is the output of lfs_missing.
+type LFSMissingOutput struct {
+	Objects []MissingObject `json:"objects"`
+	Cursor  string          `json:"cursor,omitempty"`
+}
+
+// LFSMissing is the operation lfs_missing.
+func (s *Store) LFSMissing(ctx context.Context, c *access.Caller, in LFSMissingInput) (out LFSMissingOutput, err error) {
+	limit, after, err := page(0, in.Cursor)
+	if err != nil {
+		return out, err
+	}
+	last, err := hex.DecodeString(after)
+	if err != nil {
+		return out, fmt.Errorf("%w: the cursor cannot be read", format.ErrInvalid)
+	}
+	var repo format.RowID
+	if err := s.view(ctx, func(tx *sql.Tx) error {
+		r, err := opened(ctx, tx, c, in.Repo)
+		repo = r.Access.ID
+		return err
+	}); err != nil {
+		return out, err
+	}
+	list, err := s.MissingObjects(ctx, repo, last, limit+1, false)
+	if err != nil {
+		return out, err
+	}
+	if len(list) > limit {
+		list = list[:limit]
+		out.Cursor = nextPage(hex.EncodeToString(list[limit-1].OID[:]))
+	}
+	out.Objects = append([]MissingObject{}, list...)
 	return out, nil
 }

@@ -36,8 +36,10 @@ type Repository struct {
 	// Of repo_get too.
 	PurgeAt int64 `json:"purge_at,omitempty" jsonschema:"microseconds since 1970; if deleted"`
 	// Only the answer of repo_rename has it.
-	RenamedFrom string       `json:"renamed_from,omitempty" jsonschema:"the old name, which works no more"`
-	Follow      *FollowState `json:"follow,omitempty"`
+	RenamedFrom string `json:"renamed_from,omitempty" jsonschema:"the old name, which works no more"`
+	// Only the answer of repo_set has it.
+	Splitting bool         `json:"splitting,omitempty" jsonschema:"the pool is being split; a repository that becomes public is public after it"`
+	Follow    *FollowState `json:"follow,omitempty"`
 }
 
 func (r repoRow) public() Repository {
