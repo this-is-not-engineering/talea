@@ -265,15 +265,8 @@ func (in *RemovalCreateInput) check() (*request, error) {
 		}
 		req.Literals = append(req.Literals, removalText{[]byte(l.Find), []byte(mask), keep})
 	}
-	for _, l := range req.Literals {
-		for _, other := range req.Literals {
-			if bytes.Contains(other.Mask, l.Find) {
-				return nil, bad("a mask holds one of the literals")
-			}
-		}
-		if strings.Contains(in.Reason, string(l.Find)) {
-			return nil, bad("the reason holds the text that is to be removed")
-		}
+	if err := checkTexts(req.Literals, in.Reason); err != nil {
+		return nil, err
 	}
 	for _, f := range in.Files {
 		if err := format.CheckPath([]byte(f.Path), format.ModeFile); err != nil {
@@ -389,12 +382,14 @@ func (s *Store) RemovalCreate(ctx context.Context, c *access.Caller, in RemovalC
 			return out, fmt.Errorf("%w: name a repository", format.ErrInvalid)
 		}
 		err := s.view(ctx, func(tx *sql.Tx) error {
-			old, err := readRemoval(ctx, tx, *in.From)
-			if err == nil && old.repo == nil {
+			// Any repository of the removal; the rights are asked for below.
+			repos, err := rowIDs(ctx, tx, `SELECT x.repo_id FROM removal_repos x JOIN repos r ON r.repo_id=x.repo_id
+				WHERE x.removal_id=$1 AND r.mode NOT IN ('deleted','purging') ORDER BY x.repo_id LIMIT 1`, in.From[:])
+			if err == nil && len(repos) == 0 {
 				err = noRemoval()
 			}
 			if err == nil {
-				in.Repo = old.repo.String()
+				in.Repo = repos[0].String()
 			}
 			return err
 		})
@@ -433,54 +428,84 @@ func (s *Store) RemovalCreate(ctx context.Context, c *access.Caller, in RemovalC
 				return err
 			}
 		}
+		whole := *req
+		var from []*removalRow
+		var fromKeep []removalTarget
+		if in.From != nil {
+			if from, err = takeOver(ctx, tx, c, *in.From, id, admin); err != nil {
+				return err
+			}
+			whole = request{Erase: whole.Erase}
+			for _, row := range from {
+				old, err := parseRequest(row.request)
+				if err != nil {
+					return err
+				}
+				whole.Literals = append(whole.Literals, old.Literals...)
+				whole.Paths = append(whole.Paths, old.Paths...)
+				whole.Erase = append(whole.Erase, old.Erase...)
+				keep, err := removalTargets(ctx, tx, row.id)
+				if err != nil {
+					return err
+				}
+				fromKeep = append(fromKeep, keep...)
+				if admin && !slices.Contains(pools, row.pool) {
+					pools = append(pools, row.pool)
+				}
+			}
+			// What the call brings comes last: its mask wins for a literal that
+			// the block has already.
+			whole.Literals = distinctTexts(append(whole.Literals, req.Literals...))
+			whole.Paths = append(whole.Paths, req.Paths...)
+			if len(whole.Literals) > maxLiterals {
+				return fmt.Errorf("%w: at most %d literals", format.ErrTooLarge, maxLiterals)
+			}
+			// A new mask must not bring back a text of the block.
+			if err := checkTexts(whole.Literals, in.Reason); err != nil {
+				return err
+			}
+		}
+		slices.SortFunc(pools, func(a, b format.RowID) int { return bytes.Compare(a[:], b[:]) })
 		for _, pool := range pools {
 			if err := s.holdPool(ctx, tx, pool); err != nil {
 				return err
 			}
 		}
-		whole := *req
-		var from *removalRow
-		var fromKeep []removalTarget
-		if in.From != nil {
-			if from, err = readRemoval(ctx, tx, *in.From); err != nil {
+		// Again, now that nobody else changes them.
+		for _, row := range from {
+			if now, err := readRemoval(ctx, tx, row.id); err != nil {
 				return err
-			}
-			if from.repo == nil || *from.repo != id {
-				return noRemoval()
-			}
-			if from.state != "blocked" {
-				return fmt.Errorf("%w: the block %s is not open", access.ErrConflict, from.id)
-			}
-			old, err := parseRequest(from.request)
-			if err != nil {
-				return err
-			}
-			whole.Literals = append(old.Literals, whole.Literals...)
-			whole.Paths = append(old.Paths, whole.Paths...)
-			whole.Erase = append(whole.Erase, old.Erase...)
-			if len(whole.Literals) > maxLiterals {
-				return fmt.Errorf("%w: at most %d literals", format.ErrTooLarge, maxLiterals)
-			}
-			if fromKeep, err = removalTargets(ctx, tx, from.id); err != nil {
-				return err
+			} else if now.state != "blocked" {
+				return fmt.Errorf("%w: the block %s is not open", access.ErrConflict, row.id)
 			}
 		}
 		whole.Erase = append(append(append(whole.Erase, k.contents...), k.changesets...), k.tags...)
+		named := fromKeep
+		for _, x := range k.contents {
+			named = append(named, removalTarget{kind: "content", id: x})
+		}
+		for _, x := range k.changesets {
+			named = append(named, removalTarget{kind: "tail", id: x})
+		}
+		for _, x := range k.tags {
+			named = append(named, removalTarget{kind: "tag", id: x})
+		}
 
 		// An open block of the same account on this repository: use from.
-		var open []byte
-		except := format.RowID{}
-		if from != nil {
-			except = from.id
-		}
-		err = tx.QueryRowContext(ctx, `SELECT r.removal_id FROM removals r JOIN removal_repos x ON x.removal_id=r.removal_id
-			WHERE r.created_by=$1 AND r.state='blocked' AND x.repo_id=$2 AND r.removal_id<>$3 LIMIT 1`,
-			c.Principal[:], id[:], except[:]).Scan(&open)
-		switch {
-		case err == nil:
-			return fmt.Errorf("%w: the block %s is open for this repository: use from", access.ErrConflict, format.RowID(open))
-		case !errors.Is(err, sql.ErrNoRows):
+		open, err := rowIDs(ctx, tx, `SELECT r.removal_id FROM removals r JOIN removal_repos x ON x.removal_id=r.removal_id
+			WHERE r.created_by=$1 AND r.state='blocked' AND x.repo_id=$2`, c.Principal[:], id[:])
+		if err != nil {
 			return err
+		}
+		for _, x := range open {
+			if !slices.ContainsFunc(from, func(r *removalRow) bool { return r.id == x }) {
+				return fmt.Errorf("%w: the block %s is open for this repository: use from", access.ErrConflict, x)
+			}
+		}
+		// The block of a repo_admin that is taken over does not count.
+		var except format.RowID
+		if len(from) > 0 {
+			except = from[0].id
 		}
 		var after int64
 		if !admin {
@@ -519,7 +544,7 @@ func (s *Store) RemovalCreate(ctx context.Context, c *access.Caller, in RemovalC
 				repos, scope = []format.RowID{id}, id[:]
 			}
 			wholeRepo := 0
-			if in.WholeRepo || from != nil && from.whole {
+			if in.WholeRepo || slices.ContainsFunc(from, func(r *removalRow) bool { return r.whole }) {
 				wholeRepo = 1
 			}
 			stored, err := json.Marshal(&whole)
@@ -535,20 +560,16 @@ func (s *Store) RemovalCreate(ctx context.Context, c *access.Caller, in RemovalC
 			if err := insertPrints(ctx, tx, removal, pool, scope, whole.Literals); err != nil {
 				return err
 			}
-			var targets []removalTarget
-			if pool == repo.Pool {
-				for _, x := range k.contents {
-					targets = append(targets, removalTarget{kind: "content", id: x})
+			// A named target blocks in every pool that has the object: a pool
+			// that was split off holds a copy of it.
+			for _, t := range named {
+				has, err := poolHas(ctx, tx, pool, t)
+				if err != nil {
+					return err
 				}
-				for _, x := range k.changesets {
-					targets = append(targets, removalTarget{kind: "tail", id: x})
+				if !has {
+					continue
 				}
-				for _, x := range k.tags {
-					targets = append(targets, removalTarget{kind: "tag", id: x})
-				}
-				targets = append(targets, fromKeep...)
-			}
-			for _, t := range targets {
 				if err := insertTarget(ctx, tx, removal, pool, t.kind, t.id); err != nil {
 					return err
 				}
@@ -566,9 +587,9 @@ func (s *Store) RemovalCreate(ctx context.Context, c *access.Caller, in RemovalC
 				out.RemovalID = removal
 			}
 		}
-		if from != nil {
-			// Nothing opens in between: the new rows hold the repository.
-			if err := s.cancel(ctx, tx, c, from); err != nil {
+		// Nothing opens in between: the new rows hold the repository.
+		for _, r := range from {
+			if err := s.cancel(ctx, tx, c, r); err != nil {
 				return err
 			}
 		}
@@ -595,6 +616,98 @@ func (s *Store) RemovalCreate(ctx context.Context, c *access.Caller, in RemovalC
 }
 
 const day = 24 * time.Hour
+
+// takeOver gives the rows that from stands for: the block of one repository, or,
+// for a server_admin, every open row of the case.
+func takeOver(ctx context.Context, tx *sql.Tx, c *access.Caller, from, repo format.RowID, admin bool) ([]*removalRow, error) {
+	first, err := readRemoval(ctx, tx, from)
+	if err != nil {
+		return nil, err
+	}
+	if !admin {
+		if first.repo == nil || *first.repo != repo {
+			return nil, noRemoval()
+		}
+		// Who takes a block over can cancel it afterwards.
+		if first.createdBy != c.Principal {
+			return nil, fmt.Errorf("%w: only who made the block or a server_admin takes it over", access.ErrDenied)
+		}
+	}
+	if first.state != "blocked" {
+		return nil, fmt.Errorf("%w: the block %s is not open", access.ErrConflict, first.id)
+	}
+	rows := []*removalRow{first}
+	if first.repo == nil {
+		others, err := rowIDs(ctx, tx, `SELECT removal_id FROM removals WHERE case_id=$1 AND removal_id<>$2 AND state='blocked'`,
+			first.caseID[:], first.id[:])
+		if err != nil {
+			return nil, err
+		}
+		for _, id := range others {
+			r, err := readRemoval(ctx, tx, id)
+			if err != nil {
+				return nil, err
+			}
+			rows = append(rows, r)
+		}
+	}
+	for _, r := range rows {
+		held, err := removalRepos(ctx, tx, r.id)
+		if err != nil {
+			return nil, err
+		}
+		if slices.ContainsFunc(held, func(x removalRepo) bool { return x.repo == repo }) {
+			return rows, nil
+		}
+	}
+	return nil, noRemoval()
+}
+
+// poolHas says whether the pool has the object of a target. A path component is
+// in no table by its hash.
+func poolHas(ctx context.Context, tx *sql.Tx, pool format.RowID, t removalTarget) (bool, error) {
+	var table, column string
+	switch t.kind {
+	case "content", "lfs":
+		table, column = "contents", "content_id"
+	case "tail":
+		table, column = "changesets", "changeset_id"
+	case "tag":
+		table, column = "tags", "tag_id"
+	default:
+		return true, nil
+	}
+	var n int
+	err := tx.QueryRowContext(ctx, `SELECT count(*) FROM `+table+` WHERE pool_id=$1 AND `+column+`=$2`, pool[:], t.id[:]).Scan(&n)
+	return n > 0, err
+}
+
+// distinctTexts keeps the last of the literals with the same text.
+func distinctTexts(in []removalText) (out []removalText) {
+	at := map[string]int{}
+	for _, l := range in {
+		if i, ok := at[string(l.Find)]; ok {
+			out[i] = l
+			continue
+		}
+		at[string(l.Find)] = len(out)
+		out = append(out, l)
+	}
+	return out
+}
+
+// checkTexts refuses a mask or a reason that holds one of the literals.
+func checkTexts(literals []removalText, reason string) error {
+	for _, l := range literals {
+		if slices.ContainsFunc(literals, func(x removalText) bool { return bytes.Contains(x.Mask, l.Find) }) {
+			return fmt.Errorf("%w: a mask holds one of the literals", format.ErrInvalid)
+		}
+		if strings.Contains(reason, string(l.Find)) {
+			return fmt.Errorf("%w: the reason holds the text that is to be removed", format.ErrInvalid)
+		}
+	}
+	return nil
+}
 
 func insertPrints(ctx context.Context, tx *sql.Tx, removal, pool format.RowID, scope []byte, literals []removalText) error {
 	var key [32]byte
