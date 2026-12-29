@@ -2,12 +2,15 @@ package merge
 
 import (
 	"crypto/rand"
+	"database/sql"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"runtime"
 	"strings"
 	"testing"
 
+	"github.com/this-is-not-engineering/talea/internal/fault"
 	"github.com/this-is-not-engineering/talea/internal/format"
 )
 
@@ -116,6 +119,37 @@ func TestCaseClashBelowNewDirectory(t *testing.T) {
 		want := "new/dir/File case_clash,new/dir/file case_clash"
 		if got := strings.Join(reasonsOf(r), ","); got != want {
 			t.Errorf("got %q, want %q", got, want)
+		}
+	})
+}
+
+// An upload that ends while the call runs is "not_uploaded", not a parent that
+// is missing.
+func TestUploadEndsDuringCall(t *testing.T) {
+	each(t, func(t *testing.T, e *env) {
+		base := e.create(in(root, text("a", "x"))).ChangesetID
+		for i, parent := range []format.ID{root, base} {
+			id := e.upload(fmt.Sprintf("upload %d", i))
+			call := in(parent, Change{Path: "b", ContentID: id}, text("c", "written after the upload was checked"))
+			// WriteContent of c runs after the upload of b was looked up.
+			fault.Hook = func(name string) {
+				if name != "content.temp_written" {
+					return
+				}
+				fault.Hook = nil
+				e.tx(func(tx *sql.Tx) error {
+					_, err := tx.ExecContext(ctx, `UPDATE uploads SET expires_at=0`)
+					return err
+				})
+				_, err := e.s.Expire(ctx)
+				e.must(err)
+			}
+			defer func() { fault.Hook = nil }()
+			_, err := e.call(e.ana, call)
+			var r *Error
+			if !errors.As(err, &r) || !errors.Is(err, format.ErrInvalid) || reasonsOf(r)[0] != "b not_uploaded" {
+				t.Fatalf("parent %d: got %v, want b not_uploaded", i, err)
+			}
 		}
 	})
 }

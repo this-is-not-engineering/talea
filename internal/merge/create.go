@@ -327,14 +327,37 @@ func (m *Merger) Create(ctx context.Context, c *access.Caller, in ChangesetCreat
 	case errors.As(err, &limit):
 		return out, refuse(access.ErrRateLimited, map[string]any{"limit": limit.Limit, "max": limit.Max},
 			"the limit %s is %d: land drafts or let them expire", limit.Limit, limit.Max)
-	case errors.Is(err, access.ErrNotFound): // the parent draft has expired
-		return out, revisionError(err, "parent_id", "")
+	case errors.Is(err, access.ErrNotFound): // the parent draft or an upload has ended
+		return out, k.ended(ctx, c, in, err)
 	case err != nil:
 		return out, err
 	}
 	out.ChangesetID, out.GitID, out.Time = stored.ID, stored.Git, seconds
 	out.Existed, out.ExpiresAt, out.cleanup = stored.Existed, stored.ExpiresAt, stored.Cleanup
 	return out, nil
+}
+
+// ended tells which of the things that the store no longer found had a life of
+// its own: an upload of this call, or else the parent.
+func (k *call) ended(ctx context.Context, c *access.Caller, in ChangesetCreate, err error) error {
+	gone := false
+	for _, ch := range k.changes {
+		if ch.in.ContentID == "" || ch.data != nil || ch.same {
+			continue
+		}
+		ok, failed := k.m.store.Uploaded(ctx, k.repo.Access.ID, c.Principal, ch.id)
+		if failed != nil {
+			return failed
+		}
+		if !ok {
+			ch.refuse("not_uploaded")
+			gone = true
+		}
+	}
+	if gone {
+		return k.refusal(ctx, in) // it looks at the parent first
+	}
+	return revisionError(err, "parent_id", "")
 }
 
 // view runs fn in a transaction that only reads. fn calls no method of the
