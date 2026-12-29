@@ -89,13 +89,20 @@ func TestGitRequestCost(t *testing.T) {
 			lines = append(lines, "have "+unknown)
 		}
 		large := fetchV2(append(lines, "done")...)
-		conn, err := net.Dial("tcp", e.web.Listener.Addr().String())
-		e.must(err)
-		defer conn.Close()
-		fmt.Fprintf(conn, "POST /ana/r.git/git-upload-pack HTTP/1.1\r\nHost: x\r\nAuthorization: Basic %s\r\nGit-Protocol: version=2\r\nContent-Length: %d\r\n\r\n%s",
-			base64.StdEncoding.EncodeToString([]byte("x:"+e.token)), len(large), large[:len(large)-100])
+		// It stays open without its last bytes. If the other one below was faster, it
+		// was refused, and a new one takes its place.
+		hold := func() net.Conn {
+			conn, err := net.Dial("tcp", e.web.Listener.Addr().String())
+			e.must(err)
+			fmt.Fprintf(conn, "POST /ana/r.git/git-upload-pack HTTP/1.1\r\nHost: x\r\nAuthorization: Basic %s\r\nGit-Protocol: version=2\r\nContent-Length: %d\r\n\r\n%s",
+				base64.StdEncoding.EncodeToString([]byte("x:"+e.token)), len(large), large[:len(large)-100])
+			return conn
+		}
 		want := pkt("ERR too many git operations at once for this account\n")
-		for start := time.Now(); ; time.Sleep(20 * time.Millisecond) {
+		for start := time.Now(); ; {
+			conn := hold()
+			defer conn.Close()
+			time.Sleep(20 * time.Millisecond)
 			if got := string(e.post("ana/r", "version=2", large, false)); got == want {
 				break
 			} else if time.Since(start) > 10*time.Second {
