@@ -237,6 +237,28 @@ func TestGitAgrees(t *testing.T) {
 			t.Errorf("%q", stored)
 		}
 
+		// New names that differ only in case from deleted ones, an empty file and
+		// a path in the percent form.
+		out = normalized
+		commit([]Change{
+			from("moved/HTTP.go", out.ChangesetID, "moved/http.go"), {Path: "moved/http.go", Delete: true},
+			{Path: "file/y", Delete: true}, text("File/y", "Y\n"),
+			text("empty", ""), text("/caf%C3%A9", "accent\n"),
+		}, map[string]string{"moved/HTTP.go": httpNew, "File/y": "Y\n", "empty": "", "café": "accent\n"},
+			"moved/http.go", "file/y")
+
+		// The name of a directory that stays counts too.
+		r := e.refused(e.ana, in(out.ChangesetID, text("MOVED/new", "")), format.ErrInvalid)
+		if f := r.Details["paths"].([]Fault)[0]; f.Reason != "case_clash" || f.Other != "moved" {
+			t.Errorf("%+v", f)
+		}
+
+		// A new name must be UTF-8. The percent form is for old ones.
+		r = e.refused(e.ana, in(out.ChangesetID, text("/caf%E9", "x")), format.ErrInvalid)
+		if got := reasonsOf(r); !slices.Equal(got, []string{"/caf%E9 path"}) {
+			t.Errorf("%q", got)
+		}
+
 		clone := g.clone()
 		if b, err := os.ReadFile(filepath.Join(clone.dir, "x.bat")); err != nil || string(b) != "a\r\nb\r\n" {
 			t.Errorf("%q %v", b, err)

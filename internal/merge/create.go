@@ -312,8 +312,10 @@ func (m *Merger) Create(ctx context.Context, c *access.Caller, in ChangesetCreat
 	case errors.As(err, &limit):
 		return out, refuse(access.ErrRateLimited, map[string]any{"limit": limit.Limit, "max": limit.Max},
 			"the limit %s is %d: land drafts or let them expire", limit.Limit, limit.Max)
-	case err != nil:
+	case errors.Is(err, access.ErrNotFound): // the parent draft has expired
 		return out, revisionError(err, "parent_id", "")
+	case err != nil:
+		return out, err
 	}
 	out.ChangesetID, out.GitID, out.Time = stored.ID, stored.Git, seconds
 	out.Existed, out.ExpiresAt, out.cleanup = stored.Existed, stored.ExpiresAt, stored.Cleanup
@@ -732,7 +734,8 @@ func (k *call) convert(ctx context.Context) (slow bool, err error) {
 		}
 	}
 	files, err := k.attributeFiles(ctx, paths)
-	if err != nil {
+	// Without such a file nothing is converted, and git need not run.
+	if err != nil || len(files) == 0 {
 		return false, err
 	}
 	attributes, err := gitcopy.Attributes(ctx, files, paths, attributeNames...)
@@ -873,12 +876,16 @@ func (k *call) walk(ctx context.Context, dir string, deep bool, visit func(p []b
 // and no new name that differs from another one only in case.
 func (k *call) names(ctx context.Context) error {
 	deleted := map[string]bool{}
+	deletedIn := map[string]bool{}        // directories with a deleted file below
 	added := map[string]map[string]bool{} // directory to the names that the call adds in it
 	for _, c := range k.changes {
 		switch {
 		case c.path == nil:
 		case c.in.Delete:
 			deleted[string(c.path)] = true
+			for dir := path.Dir(string(c.path)); dir != "."; dir = path.Dir(dir) {
+				deletedIn[dir] = true
+			}
 		case c.in.Edits == nil: // edits add no name
 			for dir, rest := "", string(c.path); ; {
 				name, below, deeper := strings.Cut(rest, "/")
@@ -924,7 +931,9 @@ func (k *call) names(ctx context.Context) error {
 		if e != nil && e.Mode >= format.ModeDir {
 			if err := k.walk(ctx, dir, false, func(p []byte, e format.Entry) error {
 				gone := deleted[string(p)]
-				if e.Mode >= format.ModeDir {
+				// Without the first test every new name would cost a walk
+				// into each directory beside it.
+				if e.Mode >= format.ModeDir && deletedIn[string(p)] {
 					var err error
 					if gone, err = emptied(string(p)); err != nil {
 						return err

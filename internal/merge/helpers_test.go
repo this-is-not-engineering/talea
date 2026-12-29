@@ -63,6 +63,9 @@ func each(t *testing.T, f func(t *testing.T, e *env)) {
 		})
 		e.repo = e.newRepo("ana/shop")
 		f(t, e)
+		// Whatever the test made, the rows and files still agree.
+		_, err := e.s.Verify(ctx, false, func(fault store.Fault) { t.Errorf("verify: %+v", fault) })
+		e.must(err)
 	})
 }
 
