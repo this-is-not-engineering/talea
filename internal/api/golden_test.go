@@ -398,6 +398,9 @@ func TestGolden(t *testing.T) {
 		v1("follow_run", e.ana, "follow_run", `{"repo":"ana/followed"}`)
 		v1("follow_stop", e.ana, "follow_stop", `{"repo":"ana/followed"}`)
 		v1("follow_get-not_found", e.ana, "follow_get", `{"repo":"ana/followed"}`)
+		v1("follow_start-out", e.ana, "follow_start", strings.Replace(followed, `"in"`, `"out"`, 1))
+		v1("follow_switch", e.ana, "follow_switch", `{"repo":"ana/followed","direction":"in"}`)
+		v1("follow_switch-conflict", e.ana, "follow_switch", `{"repo":"ana/followed","direction":"in"}`)
 
 		v1("repo_create-removal", e.ana, "repo_create", `{"repo":"ana/leaked"}`)
 		leak := e.commit(e.ana, "ana/leaked", "", "keys", map[string]string{"key.txt": "key = not-a-real-text\n"})

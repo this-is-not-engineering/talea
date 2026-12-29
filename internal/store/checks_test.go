@@ -178,6 +178,24 @@ func TestCheckStates(t *testing.T) {
 		endLeases(t, s)
 		step("late report", set(t, s, run, "ana/shop", c, "test", "pass"), "pass", 1)
 
+		// Nobody lost the job: a fail is replaced by any token with the right.
+		f := commit(t, s, repo, "f", map[string]string{"f": "1"})
+		step("ask f", set(t, s, dev, "ana/shop", f, "test", "requested"), "requested", 1)
+		claim(t, s, run, "test")
+		step("fail of the only runner", set(t, s, run, "ana/shop", f, "test", "fail"), "fail", 1)
+		step("pass of another token", set(t, s, other, "ana/shop", f, "test", "pass"), "pass", 1)
+
+		// The fail of the server after two losses is not a runner's.
+		g := commit(t, s, repo, "g", map[string]string{"g": "1"})
+		step("ask g", set(t, s, dev, "ana/shop", g, "test", "requested"), "requested", 1)
+		claim(t, s, run, "test")
+		endLeases(t, s)
+		claim(t, s, other, "test")
+		endLeases(t, s)
+		must(t, s.LoseChecks(ctx))
+		step("g lost twice", "fail", "fail", 1)
+		step("pass of the first runner", set(t, s, run, "ana/shop", g, "test", "pass"), "pass", 1)
+
 		// A runner that lost its job does not turn the next one's fail into a pass.
 		d := commit(t, s, repo, "d", map[string]string{"d": "1"})
 		step("ask d", set(t, s, dev, "ana/shop", d, "test", "requested"), "requested", 1)

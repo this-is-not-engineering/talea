@@ -3000,8 +3000,7 @@
                     "last_try_at",
                     "last_ok_at",
                     "created_at",
-                    "principal_id",
-                    "hook_url"
+                    "principal_id"
                   ],
                   "additionalProperties": false
                 }
@@ -3050,6 +3049,122 @@
               "application/json": {
                 "schema": {
                   "type": "object",
+                  "additionalProperties": false
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error object. 401 without a valid credential."
+          }
+        }
+      }
+    },
+    "/v1/follow_switch": {
+      "post": {
+        "operationId": "follow_switch",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "repo": {
+                    "type": "string"
+                  },
+                  "direction": {
+                    "type": "string"
+                  },
+                  "credential": {
+                    "type": [
+                      "null",
+                      "object"
+                    ],
+                    "properties": {
+                      "user": {
+                        "type": "string"
+                      },
+                      "password": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "user",
+                      "password"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "required": [
+                  "repo",
+                  "direction"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "direction": {
+                      "type": "string"
+                    },
+                    "url": {
+                      "type": "string"
+                    },
+                    "state": {
+                      "type": "string"
+                    },
+                    "problem": true,
+                    "skipped": true,
+                    "failures": {
+                      "type": "integer"
+                    },
+                    "last_try_at": {
+                      "type": "integer"
+                    },
+                    "last_ok_at": {
+                      "type": [
+                        "null",
+                        "integer"
+                      ]
+                    },
+                    "created_at": {
+                      "type": "integer"
+                    },
+                    "principal_id": {
+                      "type": "string"
+                    },
+                    "hook_url": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "direction",
+                    "url",
+                    "state",
+                    "problem",
+                    "skipped",
+                    "failures",
+                    "last_try_at",
+                    "last_ok_at",
+                    "created_at",
+                    "principal_id"
+                  ],
                   "additionalProperties": false
                 }
               }

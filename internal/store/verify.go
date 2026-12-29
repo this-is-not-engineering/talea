@@ -14,8 +14,7 @@ import (
 )
 
 // tal verify: the row rules, and the rules that read the bytes (quality.md,
-// "The rules"). The rules about git copies and removed text come with the parts
-// that write those.
+// "The rules"). no_retired reads the git copies, so it is in gitcopy.
 
 // Summary is what tal verify prints after the faults.
 type Summary struct {
@@ -149,6 +148,10 @@ func (s *Store) Verify(ctx context.Context, rebuildReached bool, report func(Fau
 				return sum, err
 			}
 		}
+	}
+
+	if err := s.noErasedText(ctx, &sum, report); err != nil {
+		return sum, err
 	}
 
 	found, err := s.strays(ctx)

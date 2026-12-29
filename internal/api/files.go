@@ -170,6 +170,15 @@ func (a *api) raw(w http.ResponseWriter, r *http.Request) {
 		writeError(w, e)
 		return
 	}
+	_, w, _, done, err := a.cutting(ctx, w, name)
+	defer done()
+	if err != nil {
+		e := a.toError(st, err)
+		l.result, l.cause = e.Code, e.cause
+		st.log(l)
+		writeError(w, e)
+		return
+	}
 	st.log(l)
 	// A stored HTML file must not run on the address of the server.
 	h := w.Header()

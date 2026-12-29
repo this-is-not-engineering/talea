@@ -330,8 +330,13 @@ func (x *mover) checkCall() error {
 		return noMove(access.ErrDenied, map[string]any{"reason": mode}, "the repository is %s", mode)
 	case mode != "following" && via == "follow":
 		return noMove(access.ErrDenied, map[string]any{"reason": mode}, "the repository does not follow another one now")
-	case mode == "removing" && via != "land" && via != "ref_set":
-		return fmt.Errorf("%w: a removal is running", db.ErrUnavailable)
+	case mode == "removing":
+		if err := x.landsInRemoval(); err != nil {
+			return err
+		}
+		if x.m.Still != nil {
+			return x.m.Still(x.tx)
+		}
 	case x.m.Still != nil:
 		return x.m.Still(x.tx)
 	}
@@ -379,6 +384,14 @@ func (x *mover) run() error {
 				return err
 			}
 			continue
+		}
+		if x.repo.Mode == "removing" && next != nil {
+			if err := x.holdsRemoved(next.changeset); err != nil {
+				if err := x.refuse(i, err); err != nil {
+					return err
+				}
+				continue
+			}
 		}
 		// The LFS objects of what lands from a fork with its own ids: after the
 		// path rules, before the ref makes it readable here.
@@ -1083,4 +1096,58 @@ func (x *mover) defaultBranch(hadBranch bool) error {
 	_, err := x.s.AppendEvent(ctx, tx, repo, "repo", nil, &x.m.Caller.Principal,
 		map[string]any{"change": "default_branch", "from": old, "to": name})
 	return err
+}
+
+// landsInRemoval: while a removal is open only land and ref_set move, and not in
+// a repository that followed or was archived before.
+func (x *mover) landsInRemoval() error {
+	var n int
+	if x.m.Via == "land" || x.m.Via == "ref_set" {
+		if err := x.tx.QueryRowContext(x.ctx, `SELECT count(*) FROM removal_repos p CROSS JOIN removals r
+			WHERE r.removal_id=p.removal_id AND p.repo_id=$1 AND r.state IN ('blocked','running')
+			AND p.old_mode IN ('following','archived')`, x.m.Repo[:]).Scan(&n); err != nil || n == 0 {
+			return err
+		}
+	}
+	return fmt.Errorf("%w: a removal is running", db.ErrUnavailable)
+}
+
+// holdsRemoved looks at the changesets that are new on a branch: one of them may
+// name what is being removed (removal.md, "When things fail").
+func (x *mover) holdsRemoved(tip format.ID) error {
+	for todo, seen := []format.ID{tip}, map[format.ID]bool{tip: true}; len(todo) > 0; {
+		at := todo[len(todo)-1]
+		todo = todo[:len(todo)-1]
+		var old, named int
+		if err := x.tx.QueryRowContext(x.ctx, `SELECT count(*) FROM reached h CROSS JOIN changesets c
+			WHERE h.repo_id=$1 AND c.pool_id=$2 AND c.changeset_id=$3 AND h.chain_id=c.chain_id AND h.depth>=c.depth`,
+			x.m.Repo[:], x.pool[:], at[:]).Scan(&old); err != nil {
+			return err
+		}
+		if old > 0 {
+			continue
+		}
+		if err := x.tx.QueryRowContext(x.ctx, `SELECT count(*) FROM removal_targets t CROSS JOIN removals r
+			WHERE r.removal_id=t.removal_id AND r.state IN ('blocked','running') AND t.pool_id=$1
+			AND (t.kind IN ('changeset','tail') AND t.target_id=$2 OR t.kind IN ('content','lfs') AND t.target_id IN
+			  (SELECT content_id FROM changeset_files WHERE pool_id=$1 AND changeset_id=$2 AND content_id IS NOT NULL))`,
+			x.pool[:], at[:]).Scan(&named); err != nil {
+			return err
+		}
+		if named > 0 {
+			return fmt.Errorf("%w: this names data that is being removed", db.ErrUnavailable)
+		}
+		if err := each(x.ctx, x.tx, func(rows *sql.Rows) error {
+			var b []byte
+			err := rows.Scan(&b)
+			if err == nil && !seen[format.ID(b)] {
+				seen[format.ID(b)] = true
+				todo = append(todo, format.ID(b))
+			}
+			return err
+		}, `SELECT parent_id FROM changeset_parents WHERE pool_id=$1 AND changeset_id=$2`, x.pool[:], at[:]); err != nil {
+			return err
+		}
+	}
+	return nil
 }

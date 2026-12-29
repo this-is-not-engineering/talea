@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 
 	"github.com/this-is-not-engineering/talea/internal/access"
 	"github.com/this-is-not-engineering/talea/internal/store"
@@ -73,4 +74,18 @@ func removalCalls() []*operation {
 				return out, a.countUnknown(budgets, out.Unknown)
 			}).read(),
 	}
+}
+
+// cutting gives the context and the writer of a long download of a repository
+// that the caller may read: a removal that begins ends it. blocked says that one
+// is open already, so no earlier copy of the answer may be confirmed.
+func (a *api) cutting(ctx context.Context, w http.ResponseWriter, name string) (_ context.Context, _ http.ResponseWriter, blocked bool, done func(), err error) {
+	repo, err := a.Store.OpenRepo(ctx, state(ctx).caller, name, "read")
+	if err != nil {
+		return ctx, w, false, func() {}, err
+	}
+	serving, ended := a.Store.Serving(ctx, repo.Access.ID)
+	out, stop := store.Cuttable(serving, w)
+	blocked, err = a.Store.HasOpenRemoval(ctx, repo.Access.ID, repo.Pool)
+	return serving, out, blocked, func() { stop(); ended() }, err
 }

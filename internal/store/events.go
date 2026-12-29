@@ -453,10 +453,19 @@ func (s *Store) ShowEvents(ctx context.Context, repo format.RowID, epoch, last i
 		if has != epoch {
 			return fmt.Errorf("%w: this server is not the home of the repository", db.ErrUnavailable)
 		}
-		_, err := tx.ExecContext(ctx, `UPDATE repos SET event_shown = COALESCE(
+		n, err := affected(ctx, tx, `UPDATE repos SET event_shown = COALESCE(
 			  (SELECT MIN(event_no) - 1 FROM events WHERE repo_id = $1 AND event_no > $2 AND move_no IS NOT NULL), event_no)
 			WHERE repo_id = $1 AND event_shown < $2`, repo[:], last)
-		return err
+		if err != nil || n == 0 {
+			return err
+		}
+		// A mirror sends what the copy has now (events.md, "Phase B: one run").
+		var mirrors int
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM follows
+			WHERE repo_id=$1 AND direction='out' AND state IN ('running','failing')`, repo[:]).Scan(&mirrors); err != nil || mirrors == 0 {
+			return err
+		}
+		return s.due(ctx, tx, MirrorJobKey(repo), "mirror", repo, 0)
 	})
 	if err != nil {
 		return err

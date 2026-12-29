@@ -1,0 +1,25 @@
+POST /v1/follow_start
+{
+  "repo": "ana/followed",
+  "direction": "out",
+  "url": "https://example.com/team/app",
+  "credential": {
+    "user": "ana",
+    "password": "not in any answer"
+  }
+}
+
+200
+Content-Type: application/json
+{
+  "direction": "out",
+  "url": "https://example.com/team/app.git",
+  "state": "running",
+  "problem": null,
+  "skipped": [],
+  "failures": 0,
+  "last_try_at": 0,
+  "last_ok_at": null,
+  "created_at": <micros>,
+  "principal_id": "<row1>"
+}

@@ -46,6 +46,7 @@ var inputs = map[string]string{
 	"follow_start":       `{"repo":"$R","direction":"in","url":"https://example.com/a.git"}`,
 	"follow_get":         `{"repo":"$R"}`,
 	"follow_run":         `{"repo":"$R"}`,
+	"follow_switch":      `{"repo":"$R","direction":"out"}`,
 	"follow_stop":        `{"repo":"$R"}`,
 	"check_set":          `{"repo":"$R","changeset_id":"0000000000000000000000000000000000000000000000000000000000000000","name":"test","state":"requested"}`,
 	"check_list":         `{"repo":"$R","rev":"main"}`,

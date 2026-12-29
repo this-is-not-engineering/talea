@@ -222,11 +222,11 @@ func (c *Copies) lfsOne(ctx context.Context, repo *store.Repo, o lfsObject, uplo
 	if oid.UnmarshalText([]byte(o.OID)) != nil || o.Size < 0 {
 		return fault(http.StatusUnprocessableEntity, "the oid is 64 hex digits and the size is 0 or more")
 	}
-	removed, err := c.Store.ObjectRemoved(ctx, repo.Access.ID, repo.Pool, oid)
+	removal, removed, err := c.Store.ObjectRemoved(ctx, repo.Access.ID, repo.Pool, oid)
 	if err != nil {
 		return a, err
 	}
-	const gone = "removed by the operator"
+	gone := goneText(removal)
 	if !upload {
 		if removed {
 			return fault(http.StatusGone, gone)
@@ -281,18 +281,17 @@ func (c *Copies) lfsGet(w http.ResponseWriter, r *http.Request) {
 	}
 	refuse := func(no *refusal) { c.lfsRefuse(w, r, op, caller, no) }
 	notFound := &refusal{status: http.StatusNotFound, text: "the object is not in this repository"}
-	gone := &refusal{status: http.StatusGone, text: "removed by the operator"}
 	var oid format.ID
 	if oid.UnmarshalText([]byte(r.PathValue("oid"))) != nil {
 		refuse(notFound)
 		return
 	}
-	switch removed, err := c.Store.ObjectRemoved(ctx, repo.Access.ID, repo.Pool, oid); {
+	switch removal, removed, err := c.Store.ObjectRemoved(ctx, repo.Access.ID, repo.Pool, oid); {
 	case err != nil:
 		refuse(busyRefusal(err))
 		return
 	case removed:
-		refuse(gone)
+		refuse(&refusal{status: http.StatusGone, text: goneText(removal)})
 		return
 	}
 	switch _, ok, err := c.Store.ObjectReadable(ctx, repo.Access.ID, oid); {
@@ -325,7 +324,11 @@ func (c *Copies) lfsGet(w http.ResponseWriter, r *http.Request) {
 		r.Header.Del("Range")
 	}
 	c.log(ctx, op, caller, r, nil)
-	http.ServeContent(moving{w}, r, "", time.Time{}, file)
+	serving, finished := c.Store.Serving(ctx, repo.Access.ID)
+	defer finished()
+	out, stop := store.Cuttable(serving, moving{w})
+	defer stop()
+	http.ServeContent(out, r, "", time.Time{}, file)
 }
 
 // sent keeps the error that the client's side gave.
@@ -371,12 +374,12 @@ func (c *Copies) lfsPut(w http.ResponseWriter, r *http.Request) {
 		refuse(&refusal{status: http.StatusRequestEntityTooLarge, text: "an object has at most 5 GiB"})
 		return
 	}
-	switch removed, err := c.Store.ObjectRemoved(ctx, repo.Access.ID, repo.Pool, oid); {
+	switch removal, removed, err := c.Store.ObjectRemoved(ctx, repo.Access.ID, repo.Pool, oid); {
 	case err != nil:
 		refuse(busyRefusal(err))
 		return
 	case removed:
-		refuse(&refusal{status: http.StatusGone, text: "removed by the operator"})
+		refuse(&refusal{status: http.StatusGone, text: goneText(removal)})
 		return
 	}
 	switch full, err := c.full(); {
@@ -666,4 +669,8 @@ func (c *Copies) pushPointers(ctx context.Context, repo format.RowID, stage stri
 		}
 	}
 	return nil
+}
+
+func goneText(removal format.RowID) string {
+	return "removed by the operator (removal " + removal.String() + ")"
 }

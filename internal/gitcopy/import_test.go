@@ -265,6 +265,8 @@ type remote struct {
 	password string // "": open
 	block    chan struct{}
 	asked    chan struct{}
+	// onlyPush: block holds pushes only, not the list of refs before them.
+	onlyPush bool
 }
 
 func newRemote(t *testing.T) *remote {
@@ -286,7 +288,7 @@ func newRemote(t *testing.T) *remote {
 			http.Redirect(w, q, r.URL+"/moved.git/"+rest+"?"+q.URL.RawQuery, http.StatusMovedPermanently)
 			return
 		}
-		if r.block != nil && q.Method == http.MethodPost {
+		if r.block != nil && q.Method == http.MethodPost && (!r.onlyPush || strings.HasSuffix(q.URL.Path, "/git-receive-pack")) {
 			r.asked <- struct{}{}
 			select {
 			case <-r.block:
@@ -317,6 +319,7 @@ func (r *remote) add(t *testing.T, name, source string) string {
 	t.Helper()
 	dir := filepath.Join(r.root, name)
 	taltest.Git(t, ".", "clone", "-q", "--mirror", source, dir)
+	taltest.Git(t, dir, "config", "http.receivepack", "true")
 	return dir
 }
 
@@ -778,5 +781,13 @@ func TestPrepareStaging(t *testing.T) {
 	prepare(false)
 	prepare(true)
 	x.row.StartedAt = 2
+	prepare(false)
+
+	// The row of a follow has no start: follow_stop and follow_start of another
+	// source must not find the pack of the old one.
+	x.row.StartedAt, x.follow = 0, &store.FollowRow{CreatedAt: 3}
+	prepare(false)
+	prepare(true)
+	x.follow.CreatedAt = 4
 	prepare(false)
 }

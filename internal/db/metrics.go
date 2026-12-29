@@ -47,8 +47,9 @@ func histogram(name string, labels ...string) *Metric {
 	return metric(name, "histogram", []float64{0.001, 0.005, 0.02, 0.1, 0.5, 2, 10, 60}, labels...)
 }
 
-// The metrics of step 2. Not here: tal_scanned_rows, and those of follows,
-// checks, removals, object storage and several servers, which come later.
+// The metrics of step 2 and of follows; those of checks are in
+// metrics_checks.go. Not here: tal_scanned_rows, object storage and several
+// servers.
 var (
 	Requests          = counter("tal_requests_total", "op", "via", "code")
 	RequestSeconds    = histogram("tal_request_seconds", "op", "via")
@@ -58,6 +59,7 @@ var (
 	MoveSeconds       = histogram("tal_move_seconds", "phase")
 	Changesets        = counter("tal_changesets_total", "event")
 	EventOldestHeld   = gauge("tal_event_oldest_held_seconds")
+	RemovalOldest     = gauge("tal_removal_oldest_seconds")
 	EventHeldRepos    = gauge("tal_event_held_repos")
 	WaitingCalls      = gauge("tal_waiting_calls", "op")
 	GitProcesses      = gauge("tal_git_processes", "service")
@@ -73,6 +75,8 @@ var (
 	HeapBytes         = gauge("tal_heap_bytes")
 	Goroutines        = gauge("tal_goroutines")
 	BuildInfo         = gauge("tal_build_info", "version", "git_version")
+	Follows           = gauge("tal_follows", "direction", "state")
+	FollowOldest      = gauge("tal_follow_oldest_seconds", "direction")
 )
 
 // at gives the series of these label values. m.mu is held.

@@ -1,8 +1,7 @@
 package api
 
 // The operations of a follow (events.md, "Branch, tag and repository
-// operations"). The run itself is a job of the server (gitcopy.Importer).
-// follow_switch is not built.
+// operations"). The runs are jobs of the server (gitcopy.Importer).
 
 import (
 	"context"
@@ -21,6 +20,14 @@ func followCalls() []*operation {
 		op("follow_run", func(in store.FollowRunInput) (string, []string) { return in.Repo, nil },
 			func(ctx context.Context, a *api, c *access.Caller, in store.FollowRunInput) (store.Follow, error) {
 				return a.Store.FollowRun(ctx, c, in)
+			}),
+		op("follow_switch", func(in store.FollowSwitchInput) (string, []string) { return in.Repo, nil },
+			func(ctx context.Context, a *api, c *access.Caller, in store.FollowSwitchInput) (store.FollowStarted, error) {
+				follow, token, err := a.Store.FollowSwitch(ctx, c, in, a.CredentialKey)
+				if err != nil {
+					return store.FollowStarted{}, err
+				}
+				return a.started(follow, token), nil
 			}),
 		op("follow_stop", at, func(ctx context.Context, a *api, c *access.Caller, in store.FollowInput) (struct{}, error) {
 			return struct{}{}, a.Store.FollowStop(ctx, c, in)
@@ -47,5 +54,14 @@ func followStart(ctx context.Context, a *api, c *access.Caller, in store.FollowS
 	if err != nil {
 		return none, err
 	}
-	return store.FollowStarted{Follow: follow, HookURL: a.PublicURL + "/hooks/follow/" + token}, nil
+	return a.started(follow, token), nil
+}
+
+// started adds the address of the hook, which only the direction in has.
+func (a *api) started(f store.Follow, token string) store.FollowStarted {
+	out := store.FollowStarted{Follow: f}
+	if token != "" {
+		out.HookURL = a.PublicURL + "/hooks/follow/" + token
+	}
+	return out
 }

@@ -155,7 +155,11 @@ type problem struct {
 	Reason string   `json:"reason"`
 	Text   string   `json:"text"`
 	Object string   `json:"object,omitempty"`
-	Refs   []string `json:"refs,omitempty"` // of a follow that found commits which exist only here
+	Refs   []string `json:"refs,omitempty"`
+	// Only for a mirror: what the forge has that was not expected, and what it
+	// refused.
+	Diverged []divergedRef `json:"diverged,omitempty"`
+	Refused  []refusedRef  `json:"refused,omitempty"` // of a follow that found commits which exist only here
 }
 
 func (p *problem) Error() string { return p.Reason + ": " + p.Text }
@@ -265,14 +269,25 @@ type importRun struct {
 	follow  *store.FollowRow // nil: an import
 }
 
+// busyPause is the pause of a job whose repository has another one running.
+const busyPause = 5 * time.Second
+
 // Run is the work of the job of one import or follow (store.RunJob). An error
 // puts the job back; every other end is written into the row.
 func (im *Importer) Run(ctx context.Context, j *store.Job) (time.Duration, error) {
 	mu, _ := im.runs.LoadOrStore(j.Repo, &sync.Mutex{})
-	mu.(*sync.Mutex).Lock()
+	// A job that waited here would hold a worker: it goes back.
+	if !mu.(*sync.Mutex).TryLock() {
+		return busyPause, nil
+	}
 	defer mu.(*sync.Mutex).Unlock()
-	if j.Kind == "follow" {
+	switch j.Kind {
+	case "follow":
 		return im.followJob(ctx, j)
+	case "mirror":
+		return im.mirrorJob(ctx, j)
+	case "follow_switch":
+		return im.switchJob(ctx, j)
 	}
 	row, err := im.Store.ImportRun(ctx, j.Repo)
 	if err != nil {
@@ -412,7 +427,9 @@ func (x *importRun) watch(ctx context.Context, end context.CancelCauseFunc) {
 		}
 		err = x.check(tx, ctx)
 		tx.Rollback()
-		if errors.Is(err, store.ErrImportStopped) {
+		// A push must not go on while a removal closes the repository.
+		pushes := x.j.Kind == "mirror" || x.j.Kind == "follow_switch"
+		if errors.Is(err, store.ErrImportStopped) || pushes && errors.Is(err, store.ErrImportMode) {
 			end(err)
 			return
 		}
@@ -816,7 +833,11 @@ func (x *importRun) prepare(ctx context.Context) error {
 	}
 	// What another import or follow left is not of this source: its objects would
 	// count as sent to this repository.
-	mark, run := filepath.Join(x.staging, "tal-run"), strconv.FormatInt(x.row.StartedAt, 10)
+	at := x.row.StartedAt
+	if x.follow != nil {
+		at = x.follow.CreatedAt // the row of a follow has no start
+	}
+	mark, run := filepath.Join(x.staging, "tal-run"), strconv.FormatInt(at, 10)
 	if had, err := os.ReadFile(mark); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return unavailable(err)
 	} else if string(had) != run {

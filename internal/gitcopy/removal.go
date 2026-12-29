@@ -43,7 +43,7 @@ func (c *Copies) Removal(ctx context.Context, j *store.Job) (time.Duration, erro
 		err = c.removalRun(ctx, w.Removal)
 	}
 	switch {
-	case errors.Is(err, store.ErrSplitting):
+	case errors.Is(err, store.ErrSplitting), errors.Is(err, store.ErrEarlier):
 		return 10 * time.Second, nil
 	case err != nil && ctx.Err() == nil:
 		// removal_get and the log show the cause, without what is removed.
@@ -195,7 +195,7 @@ func (c *Copies) removalNewBase(ctx context.Context, id, pool format.RowID) (*st
 		to, ok := view.Map(tip)
 		changes = changes || to != tip || !ok
 		if ok {
-			refs["refs/heads/tip"+strconv.Itoa(i)] = to
+			refs["refs/tags/tip"+strconv.Itoa(i)] = to // a tip may be an annotated tag
 		}
 	}
 	oldDir := filepath.Join(c.baseDir(old.ID), "r.git")
@@ -458,6 +458,42 @@ func (c *Copies) checkCopy(ctx context.Context, id format.RowID, view *store.Rem
 	return nil
 }
 
+// NoRetired is the rule no_retired of tal verify: no copy or base of a pool on
+// this disk has an id that a removal replaced.
+func NoRetired(ctx context.Context, s *store.Store, dataDir string, report func(store.Fault)) (faults int, err error) {
+	pools, err := s.RetiredPools(ctx)
+	if err != nil {
+		return 0, err
+	}
+	for _, p := range pools {
+		var dirs []string
+		for _, repo := range p.Repos {
+			found, err := filepath.Glob(filepath.Join(dataDir, "git", repo.String(), "*", "r.git"))
+			if err != nil {
+				return faults, err
+			}
+			dirs = append(dirs, found...)
+		}
+		if p.Base != nil {
+			dir := filepath.Join(dataDir, "git", "base", p.Base.String(), "r.git")
+			if _, err := os.Stat(dir); err == nil {
+				dirs = append(dirs, dir)
+			}
+		}
+		for _, dir := range dirs {
+			have, err := present(ctx, dir, p.IDs)
+			if err != nil {
+				return faults, err
+			}
+			for git := range have {
+				faults++
+				report(store.Fault{Rule: "no_retired", Object: [2]string{p.Pool.String(), git.String()}})
+			}
+		}
+	}
+	return faults, nil
+}
+
 // removalOpen puts each new copy in the place of the old one.
 func (c *Copies) removalOpen(ctx context.Context, id format.RowID, st store.RemovalState) error {
 	for _, x := range st.Repos {
@@ -484,6 +520,10 @@ func (c *Copies) removalSwap(ctx context.Context, id, repo format.RowID) error {
 		return err
 	}
 	defer release()
+	// A land that began before the switch writes objects of the old history.
+	if err := c.earlierRuns(ctx, repo); err != nil {
+		return busy("%w", err)
+	}
 	return c.with(ctx, repo, func(ctx context.Context, g *gitCopy) error {
 		ctx = context.WithValue(ctx, heldKey{}, true)
 		epoch, err := c.Store.Epoch(ctx, repo, c.Server)
@@ -511,8 +551,13 @@ func (c *Copies) removalSwap(ctx context.Context, id, repo format.RowID) error {
 		}
 		g.set("", 0)
 		g.head = ""
-		final := c.path(repo, epoch)
-		if err := os.RemoveAll(final); err != nil {
+		// Moved aside, not deleted: a land may write into it now. The purge
+		// deletes it.
+		final, aside := c.path(repo, epoch), c.path(repo, epoch)+".old"
+		if err := os.RemoveAll(aside); err != nil {
+			return busy("%w", err)
+		}
+		if err := os.Rename(final, aside); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return busy("%w", err)
 		}
 		if err := os.Rename(work, final); err != nil {

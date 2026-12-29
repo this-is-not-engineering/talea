@@ -34,12 +34,22 @@ func (a *api) archive(w http.ResponseWriter, r *http.Request) {
 			return err
 		})
 	}
+	var blocked bool
+	done := func() {}
+	if err == nil {
+		ctx, w, blocked, done, err = a.cutting(ctx, w, name)
+	}
+	defer done()
 	if err != nil {
 		e := a.toError(st, err)
 		l.result, l.cause = e.Code, e.cause
 		st.log(l)
 		writeError(w, e)
 		return
+	}
+	// While a removal is open no earlier copy is confirmed by its ETag.
+	if blocked {
+		tree.ETag = ""
 	}
 	etag := `"` + tree.ETag + `"`
 	h := w.Header()

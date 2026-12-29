@@ -66,3 +66,24 @@ func (s *Store) GitIDLookup(ctx context.Context, c *access.Caller, in GitIDLooku
 	}
 	return out, nil
 }
+
+// HasRetired says whether a removal has replaced git ids of the pool.
+func (s *Store) HasRetired(ctx context.Context, pool format.RowID) (bool, error) {
+	var n int
+	err := s.db.Read.QueryRowContext(ctx, `SELECT count(*) FROM (SELECT 1 FROM retired_git_ids WHERE pool_id=$1 LIMIT 1) r`,
+		pool[:]).Scan(&n)
+	return n > 0, err
+}
+
+// Retired gives a *RemovedError for a git id that a removal has replaced.
+func (s *Store) Retired(ctx context.Context, pool format.RowID, git format.GitID) error {
+	return retired(ctx, s.db.Read, pool, git)
+}
+
+// HasOpenRemoval says whether a removal blocks something in the repository.
+func (s *Store) HasOpenRemoval(ctx context.Context, repo, pool format.RowID) (bool, error) {
+	var n int
+	err := s.db.Read.QueryRowContext(ctx, `SELECT count(*) FROM removals
+		WHERE pool_id=$1 AND state IN ('blocked','running') AND (repo_id IS NULL OR repo_id=$2)`, pool[:], repo[:]).Scan(&n)
+	return n > 0, err
+}
