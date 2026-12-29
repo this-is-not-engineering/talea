@@ -2,10 +2,12 @@ package main
 
 import (
 	"archive/tar"
+	"bytes"
 	"encoding/json"
 	"io"
 	"net/http"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -201,6 +203,56 @@ func TestChecksEndToEnd(t *testing.T) {
 		if status != 200 || !strings.Contains(answer, `"name":"test","state":"requested","ref":"refs/heads/main"`) ||
 			!strings.Contains(answer, `"name":"test","state":"pass"`) {
 			t.Errorf("events: %d %s", status, answer)
+		}
+	})
+}
+
+// tal runner against a server: it claims, unpacks the files, reports, and ends
+// with 0 on SIGTERM.
+func TestRunnerEndToEnd(t *testing.T) {
+	taltest.EachDB(t, func(t *testing.T, dsn string) {
+		database := "sqlite"
+		if strings.HasPrefix(dsn, "postgres") {
+			database = dsn
+		}
+		in := install(t, database)
+		admin := strings.TrimSpace(ok(t, nil, "admin", "init", "--config", in.config, "--name", "ana"))
+		server := serve(t, in.config).url
+		call := func(token, op, body string) map[string]any {
+			t.Helper()
+			var out map[string]any
+			must200(t, server, token, op, body, &out)
+			return out
+		}
+		call(admin, "repo_create", `{"repo":"ana/app"}`)
+		id := call(admin, "changeset_create",
+			`{"repo":"ana/app","parent_id":null,"message":"base","changes":[{"path":"sum.txt","text":"1+1=2\n"}]}`)["changeset_id"].(string)
+		call(admin, "principal_create", `{"kind":"service","name":"ci","display":"CI"}`)
+		call(admin, "grant_set", `{"principal":"ci","in":"ana/app","right":"read"}`)
+		call(admin, "grant_set", `{"principal":"ci","in":"ana/app","right":"check_report","pattern":"test"}`)
+		token := call(admin, "token_create", `{"for":"ci","label":"runner","seconds":600,
+			"scope":[{"in":["ana/app"],"rights":["read","check_report"],"checks":["test"]}]}`)["token"].(string)
+		call(admin, "check_set", `{"repo":"ana/app","changeset_id":"`+id+`","name":"test","state":"requested"}`)
+
+		run := program([]string{"TAL_SERVER=" + server, "TAL_TOKEN=" + token}, "runner", "test", "1",
+			"sh", "-c", `d=$(mktemp -d) && cd "$d" && tar x && cat sum.txt; s=$?; rm -rf "$d"; exit $s`)
+		var log bytes.Buffer
+		run.Stderr = &log
+		must(t, run.Start())
+		t.Cleanup(func() { run.Process.Kill() })
+		var check map[string]any
+		for end := time.Now().Add(20 * time.Second); ; time.Sleep(100 * time.Millisecond) {
+			check = call(admin, "check_list", `{"repo":"ana/app","rev":"`+id+`"}`)["checks"].([]any)[0].(map[string]any)
+			if check["state"] == "pass" || check["state"] == "fail" || time.Now().After(end) {
+				break
+			}
+		}
+		if check["state"] != "pass" || check["output"] != "1+1=2\n" {
+			t.Errorf("check: %v", check)
+		}
+		must(t, run.Process.Signal(syscall.SIGTERM))
+		if err := run.Wait(); err != nil {
+			t.Errorf("the runner ended with %v: %s", err, log.String())
 		}
 	})
 }
