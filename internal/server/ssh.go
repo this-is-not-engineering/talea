@@ -26,8 +26,9 @@ import (
 
 const (
 	unfinishedLogins = 100
-	unfinishedEach   = 10 // from one address
-	openChannels     = 10 // of one connection
+	unfinishedEach   = 10               // from one address
+	openChannels     = 10               // of one connection
+	cutTime          = 10 * time.Second // for git to end once its client is cut
 )
 
 // Variables only for the tests.
@@ -172,6 +173,13 @@ func (s *sshServer) handle(c net.Conn, from netip.Addr) {
 	s.touch(ctx, print)
 	go ssh.DiscardRequests(requests) // no port forwarding
 	go keepAlive(ctx, conn)
+	s.channels(ctx, c, from, print, channels)
+}
+
+// channels runs the sessions of one connection until the client is gone.
+func (s *sshServer) channels(ctx context.Context, c net.Conn, from netip.Addr, print []byte, channels <-chan ssh.NewChannel) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	var open sync.WaitGroup
 	slots := make(chan struct{}, openChannels)
 	for n := range channels {
@@ -194,8 +202,10 @@ func (s *sshServer) handle(c net.Conn, from netip.Addr) {
 		go func() {
 			defer open.Done()
 			defer func() { <-slots }()
-			defer channel.Close()
 			s.session(ctx, c, from, print, channel, asks)
+			channel.Close()
+			// It is open, and holds memory, until the client closes it too.
+			ssh.DiscardRequests(asks)
 		}()
 	}
 	cancel() // the client is gone: what runs for it stops
@@ -336,8 +346,14 @@ func (s *sshServer) close(ctx context.Context) {
 		s.log.Warn("SSH sessions did not end")
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	for c := range s.conns {
 		c.Close()
+	}
+	s.mu.Unlock()
+	// A command whose connection is closed still has its git to end.
+	select {
+	case <-done:
+	case <-time.After(cutTime):
+		s.log.Warn("SSH sessions did not end after the cut")
 	}
 }
