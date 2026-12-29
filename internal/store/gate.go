@@ -209,6 +209,15 @@ func (x *mover) testTip(cur, next *refTarget, source format.ID) error {
 		if err != nil {
 			return err
 		}
+		// A row that the new tip has stays: only check_set and a refused move
+		// ask again after a fail.
+		was, err := checkState(ctx, tx, repo, next.changeset, name, t)
+		if err != nil {
+			return err
+		}
+		if was != "" {
+			continue
+		}
 		asked, err := x.s.ask(ctx, tx, repo, x.pool, next.changeset, name, "", nil, t)
 		if err != nil {
 			return err

@@ -570,6 +570,25 @@ func TestTipAfterCheck(t *testing.T) {
 	})
 }
 
+// Only check_set and a refused move ask again after a fail. The land that the
+// source allows leaves a failed result of the new tip and its log.
+func TestTipKeepsFail(t *testing.T) {
+	eachStore(t, func(t *testing.T, s *Store) {
+		g := newGated(t, s)
+		source := commit(t, s, g.repo, "x", map[string]string{"x": "1"}, g.base)
+		set(t, s, g.dev, "ana/shop", source, "test", "requested")
+		claim(t, s, g.run, "test")
+		g.pass(source, "test")
+		next := commit(t, s, g.repo, "x on the tip", map[string]string{"x": "1"}, g.base)
+		set(t, s, g.run, "ana/shop", next, "test", "fail")
+		moveAll(t, s, g.land(g.base, source, next))
+		if got := rowsOf(t, s, g.repo, next); !slices.Equal(got, []string{"test fail server"}) {
+			t.Error(got)
+		}
+		noFaults(t, s)
+	})
+}
+
 // A change cannot approve itself: not its author, not a run under an identity
 // that may approve, and an approval does not go to a changed change.
 func TestSelfApproval(t *testing.T) {
