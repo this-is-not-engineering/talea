@@ -177,11 +177,17 @@ func (x *importRun) mirrorRun(ctx context.Context, repo *store.Repo, overwrite [
 		for _, m := range refs {
 			f := found[m.Ref]
 			ours, ok := allowed[m.Ref]
+			// Made and deleted here since pushed_move.
+			gone := m.Want == "" && m.Known && m.Expect == ""
 			switch {
 			case f == m.Want:
-			case m.Want == "" && m.Known && m.Expect == "" && !slices.Contains(m.Given, f):
-				// Made and deleted here since: what is there is not from here.
-			case m.Known && f == m.Expect, slices.Contains(m.Given, f), ok && ours == f:
+			case ok && ours == f:
+				list = append(list, pushRef{m, f})
+			case gone && x.follow.PushedMove > 0 && !m.Given[f]:
+				// What is there is not from here.
+			// At 0, after a removal too, the forge can have an id that no move
+			// here names: a person decides.
+			case m.Known && f == m.Expect, m.Given[f] && !(gone && x.follow.PushedMove == 0):
 				list = append(list, pushRef{m, f})
 			default:
 				diverged = append(diverged, divergedRef{m.Ref, m.Expect, f})
@@ -327,6 +333,9 @@ func (x *importRun) sendObjects(ctx context.Context, repo *store.Repo, refs []*s
 	if len(no) == 0 {
 		return refs, nil, nil
 	}
+	// shortcut: a held ref ends no later walk, so each walks all that was not
+	// on the forge (after a removal: all history); share the walks if a mirror
+	// with many refused refs is slow.
 	for _, m := range refs {
 		if m.Want == "" {
 			push = append(push, m)
@@ -388,6 +397,10 @@ func refusedBy(status int) error {
 		return nil
 	case status == http.StatusUnauthorized || status == http.StatusForbidden:
 		return failure("credential", "the LFS server of the forge answered %d", status)
+	// Not implemented, storage full, over a quota: another try ends the same, and
+	// the refs without LFS objects can go.
+	case status == http.StatusNotImplemented || status == http.StatusInsufficientStorage || status == 509:
+		return failure("refused", "the LFS server of the forge answered %d", status)
 	case status == 0 || status >= 500 || status == http.StatusTooManyRequests:
 		return failure("unreachable", "the LFS server of the forge gave no answer, or %d", status)
 	}
@@ -426,7 +439,8 @@ func (s *lfsSource) send(ctx context.Context, list []store.MissingObject, no map
 		case !ok:
 			no[o.OID] = "the forge did not answer for it"
 		case a.Error != nil:
-			no[o.OID] = s.x.safe(a.Error.Message)
+			// The code: a message can be empty, and "" in no means taken.
+			no[o.OID] = fmt.Sprintf("%d %s", a.Error.Code, s.x.safe(a.Error.Message))
 		default:
 			if err := s.put(ctx, o, a); err != nil {
 				p, ok := isRefused(err)
