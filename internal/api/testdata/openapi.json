@@ -388,9 +388,12 @@
                   },
                   "how": {
                     "type": "string",
-                    "description": "rebase"
+                    "description": "rebase, pick, squash, merge or revert"
                   },
                   "source": {
+                    "type": "string"
+                  },
+                  "source_repo": {
                     "type": "string"
                   },
                   "since": {
@@ -578,6 +581,9 @@
                           }
                         }
                       }
+                    },
+                    "note": {
+                      "type": "string"
                     }
                   },
                   "required": [
@@ -3244,9 +3250,13 @@
                     "type": "string",
                     "description": "changeset id"
                   },
+                  "source_repo": {
+                    "type": "string",
+                    "description": "the fork that holds source"
+                  },
                   "how": {
                     "type": "string",
-                    "description": "rebase (default) or exact"
+                    "description": "rebase (default), merge, squash or exact"
                   },
                   "message": {
                     "type": "string"

@@ -1,6 +1,7 @@
 package merge
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"database/sql"
@@ -60,7 +61,8 @@ type Land struct {
 	Repo       string `json:"repo"`
 	Ref        string `json:"ref"`
 	Source     string `json:"source" jsonschema:"changeset id"`
-	How        string `json:"how,omitempty" jsonschema:"rebase (default) or exact"`
+	SourceRepo string `json:"source_repo,omitempty" jsonschema:"the fork that holds source"`
+	How        string `json:"how,omitempty" jsonschema:"rebase (default), merge, squash or exact"`
 	Message    string `json:"message,omitempty"`
 	DryRun     bool   `json:"dry_run,omitempty"`
 	RequestKey string `json:"request_key,omitempty"`
@@ -143,6 +145,7 @@ type lander struct {
 	in     Land // Ref is the full name
 	how    How
 	repo   *store.Repo
+	from   *store.Repo // of source
 	source *store.Readable
 	o      Options
 	left   time.Duration // of combineTime, for all plans together
@@ -164,14 +167,19 @@ func (m *Merger) Land(ctx context.Context, c *access.Caller, in Land) (out LandO
 		return out, badField("ref", "ref", "ref is the name of a branch")
 	case in.Source == "":
 		return out, badField("source", "required", "source is required")
-	case how != Rebase && how != Exact:
-		return out, badField("how", "how", "how is rebase or exact; for pick and revert, make a draft with changeset_combine")
-	case in.Message != "":
+	case how != Rebase && how != Merge && how != Squash && how != Exact:
+		return out, badField("how", "how", "how is rebase, merge, squash or exact; for pick and revert, make a draft with changeset_combine")
+	case in.Message != "" && (how == Rebase || how == Exact):
 		return out, badField("message", "message", "rebase and exact keep the message of each changeset")
+	case in.Message == "" && how == Squash:
+		return out, badField("message", "required", "a squash needs a message")
+	case in.Message != "" && format.CheckMessage(in.Message) != nil:
+		return out, badField("message", "message", "a message is at most 64 KiB of UTF-8 without NUL")
 	case len(in.RequestKey) > maxKey || !utf8.ValidString(in.RequestKey) || strings.ContainsRune(in.RequestKey, 0):
 		return out, badField("request_key", "request_key", "request_key is at most 255 bytes of text")
 	}
-	l := &lander{m: m, c: c, in: in, how: how, left: combineTime, o: Options{Caller: c, Key: m.key, Into: in.Ref}}
+	l := &lander{m: m, c: c, in: in, how: how, left: combineTime,
+		o: Options{Caller: c, Key: m.key, Into: in.Ref, Message: in.Message}}
 	if err := m.view(ctx, func(tx *sql.Tx) (err error) {
 		if l.repo, err = landable(ctx, tx, c, in.Repo, in.Ref); err != nil {
 			return err
@@ -181,7 +189,14 @@ func (m *Merger) Land(ctx context.Context, c *access.Caller, in Land) (out LandO
 	}); err != nil {
 		return out, err
 	}
-	if l.source, err = m.store.ResolveParent(ctx, l.repo, in.Source); err != nil {
+	l.from = l.repo
+	if in.SourceRepo != "" {
+		if l.from, err = m.forkOf(ctx, c, l.repo, in.SourceRepo); err != nil {
+			return out, err
+		}
+		l.o.From = l.from
+	}
+	if l.source, err = m.store.ResolveParent(ctx, l.from, in.Source); err != nil {
 		return out, revisionError(err, "source", "")
 	}
 	defer func() {
@@ -312,6 +327,8 @@ func (l *lander) attempt(ctx context.Context) error {
 	var plan *Plan
 	exists := false // the new changesets of the plan are stored already
 	switch {
+	case tip == nil && (l.how == Merge || l.how == Squash):
+		return badField("how", "how", "the first land of a repository is rebase or exact")
 	case tip == nil:
 		if ref != repo.DefaultBranch {
 			return refuse(access.ErrNotFound, map[string]any{"field": "ref"},
@@ -338,6 +355,9 @@ func (l *lander) attempt(ctx context.Context) error {
 		move.JustStored = append(move.JustStored, n.ID)
 	}
 	made := map[format.ID]bool{} // changesets that only this plan knows
+	if l.from != repo {
+		move.Moves[0].Land.SourceRepo = &l.from.Access.ID
+	}
 	if l.in.DryRun {
 		var planned []access.Step
 		if len(plan.New) > 0 && !exists {
@@ -367,8 +387,14 @@ func (l *lander) attempt(ctx context.Context) error {
 			}
 		}
 	} else {
+		if l.from != repo {
+			// A merge has source as a parent, so source must be of repo too.
+			if err := l.m.store.BringFork(ctx, l.c, repo.Pool, repo.Access.ID, l.from.Access.ID, l.source.ID(), l.how == Merge); err != nil {
+				return err
+			}
+		}
 		if len(plan.New) > 0 {
-			cleanup, err := l.m.storePlan(ctx, l.c, repo, Rebase, onto, plan, "land", func(tx *sql.Tx) error {
+			cleanup, err := l.m.storePlan(ctx, l.c, repo, l.how, onto, plan, "land", func(tx *sql.Tx) error {
 				_, err := landable(ctx, tx, l.c, repo.Access.ID.String(), ref)
 				return err
 			})
@@ -442,9 +468,26 @@ func (l *lander) attempt(ctx context.Context) error {
 // time gives the same ids again.
 func (l *lander) plan(ctx context.Context, onto format.ID) (plan *Plan, exists bool, err error) {
 	repo := l.repo
-	candidates, err := l.m.store.LandCandidates(ctx, repo.Access.ID, l.c, l.source.ID(), onto, string(Rebase))
+	candidates, err := l.m.store.LandCandidates(ctx, repo.Access.ID, l.c, l.source.ID(), onto, string(l.how))
 	if err != nil {
 		return nil, false, err
+	}
+	// With a message, only a candidate that has it counts.
+	if l.in.Message != "" {
+		var with []format.ID
+		for _, id := range candidates {
+			h, err := l.header(ctx, id)
+			if errors.Is(err, access.ErrNotFound) {
+				continue
+			}
+			if err != nil {
+				return nil, false, err
+			}
+			if _, text, _ := bytes.Cut(h.Tail, []byte("\n\n")); strings.TrimRight(string(text), "\n") == strings.TrimRight(l.in.Message, "\n") {
+				with = append(with, id)
+			}
+		}
+		candidates = with
 	}
 	o := l.o
 	o.Time = clock().Unix()
@@ -463,7 +506,7 @@ func (l *lander) plan(ctx context.Context, onto format.ID) (plan *Plan, exists b
 	start := time.Now()
 	limited, cancel := context.WithTimeout(ctx, l.left)
 	defer cancel()
-	plan, conflict, err := l.m.combine(limited, repo.Access.ID, repo.Pool, Rebase, l.source.ID(), format.ID{}, onto, o)
+	plan, conflict, err := l.m.combine(limited, repo.Access.ID, repo.Pool, l.how, l.source.ID(), format.ID{}, onto, o)
 	l.left -= time.Since(start)
 	if err != nil {
 		if errors.Is(limited.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
@@ -481,10 +524,16 @@ func (l *lander) plan(ctx context.Context, onto format.ID) (plan *Plan, exists b
 // conflict stores what is done below the conflict, unless this is a dry run,
 // and gives the answer with the call that goes on.
 func (l *lander) conflict(ctx context.Context, plan *Plan, conflict *Conflict, onto format.ID) error {
-	next := Combine{Repo: l.in.Repo, How: string(Rebase), Source: l.in.Source, Onto: onto.String()}
+	next := Combine{Repo: l.in.Repo, How: string(l.how), Source: l.in.Source, SourceRepo: l.in.SourceRepo,
+		Onto: onto.String(), Message: l.in.Message}
 	var done []store.Pair
 	if !l.in.DryRun {
-		cleanup, err := l.m.storePlan(ctx, l.c, l.repo, Rebase, onto, plan, "land", func(tx *sql.Tx) error {
+		if l.from != l.repo && len(plan.New) > 0 {
+			if err := l.m.store.BringFork(ctx, l.c, l.repo.Pool, l.repo.Access.ID, l.from.Access.ID, l.source.ID(), false); err != nil {
+				return err
+			}
+		}
+		cleanup, err := l.m.storePlan(ctx, l.c, l.repo, l.how, onto, plan, "land", func(tx *sql.Tx) error {
 			_, err := landable(ctx, tx, l.c, l.repo.Access.ID.String(), l.in.Ref)
 			return err
 		})
@@ -498,7 +547,11 @@ func (l *lander) conflict(ctx context.Context, plan *Plan, conflict *Conflict, o
 	// Nothing is stored: next is the whole range, and it cannot be paged.
 	next = nextAfter(next, conflict, &Plan{}, onto)
 	if len(plan.Mapping) > 0 {
-		h, err := l.header(ctx, plan.Mapping[0].From)
+		at, err := l.m.store.Resolve(ctx, l.from, plan.Mapping[0].From.String())
+		if err != nil {
+			return err
+		}
+		h, err := l.m.store.Header(ctx, at)
 		if err != nil {
 			return err
 		}
