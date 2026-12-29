@@ -539,13 +539,13 @@ func (c *Copies) removalSwap(ctx context.Context, id, repo format.RowID) error {
 			return busy("%w", err)
 		}
 		// What was landed since the copies were built.
-		if err := c.repair(ctx, dir, epoch, repo); err != nil {
-			return err
-		}
-		tips, err := c.Store.RefTips(ctx, repo)
+		// The check is against the refs that the copy got: a land moves the rows
+		// meanwhile, and its move reaches the copy afterwards.
+		tips, err := c.repair(ctx, dir, epoch, repo)
 		if err != nil {
 			return err
 		}
+		fault.Point("removal.open_repaired")
 		if err := c.checkCopy(ctx, id, nil, dir, tips); err != nil {
 			return err
 		}
