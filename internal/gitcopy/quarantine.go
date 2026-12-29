@@ -640,27 +640,64 @@ func (c *Copies) oldHistory(ctx context.Context, stage string, pool format.RowID
 	if had, err := c.Store.HasRetired(ctx, pool); err != nil || !had {
 		return err
 	}
+	list := func(tips ...format.GitID) (out []format.GitID, err error) {
+		var in strings.Builder
+		for _, tip := range tips {
+			in.WriteString(tip.String() + "\n")
+		}
+		var said bytes.Buffer
+		if err := Run(ctx, Command{GitDir: stage, Args: []string{"rev-list", "--topo-order", "--ignore-missing", "--stdin", "--not", "--all"},
+			Env: []string{"GIT_NO_REPLACE_OBJECTS=1"}, Stdin: strings.NewReader(in.String()), Stdout: &said}); err != nil {
+			return nil, err
+		}
+		for line := range strings.Lines(said.String()) {
+			var id format.GitID
+			if err := id.UnmarshalText([]byte(strings.TrimSuffix(line, "\n"))); err != nil {
+				return nil, unavailable(err)
+			}
+			out = append(out, id)
+		}
+		return out, nil
+	}
+	// One run for all refs: a push of a hundred of them asks about each commit
+	// once. Which ref it is matters only when the push is refused.
+	var tips []format.GitID
+	for _, k := range kept {
+		if tip, ok := heads[k.new]; ok && k.fault == "" {
+			tips = append(tips, tip)
+		}
+	}
+	if len(tips) == 0 {
+		return nil
+	}
+	all, err := list(tips...)
+	if err != nil {
+		return err
+	}
+	replaced := map[format.GitID]*store.RemovedError{}
+	for _, id := range all {
+		var old *store.RemovedError
+		if err := c.Store.Retired(ctx, pool, id); errors.As(err, &old) {
+			replaced[id] = old
+		} else if err != nil {
+			return err
+		}
+	}
+	if len(replaced) == 0 {
+		return nil
+	}
 	for _, k := range kept {
 		tip, ok := heads[k.new]
 		if !ok || k.fault != "" {
 			continue
 		}
-		var out bytes.Buffer
-		if err := Run(ctx, Command{GitDir: stage, Args: []string{"rev-list", "--topo-order", "--ignore-missing", tip.String(), "--not", "--all"},
-			Env: []string{"GIT_NO_REPLACE_OBJECTS=1"}, Stdout: &out}); err != nil {
+		mine, err := list(tip)
+		if err != nil {
 			return err
 		}
-		for line := range strings.Lines(out.String()) {
-			var id format.GitID
-			if err := id.UnmarshalText([]byte(strings.TrimSuffix(line, "\n"))); err != nil {
-				return unavailable(err)
-			}
-			var old *store.RemovedError
-			err := c.Store.Retired(ctx, pool, id)
-			if !errors.As(err, &old) {
-				if err != nil {
-					return err
-				}
+		for _, id := range mine {
+			old := replaced[id]
+			if old == nil {
 				continue
 			}
 			no := refused("Commit %s was replaced when data was removed from this repository.", id.String()[:12])
