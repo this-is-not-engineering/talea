@@ -206,10 +206,10 @@ func TestStartStopHealth(t *testing.T) {
 		}
 		// The jobs of the store are there and run.
 		deadline := time.Now().Add(10 * time.Second)
-		for query[int](t, w.cfg, `SELECT count(*) FROM jobs WHERE lease_until = 0 AND run_after > 0 AND attempts = 0 AND last_error IS NULL`) != 3 ||
-			query[int](t, w.cfg, `SELECT count(*) FROM jobs WHERE run_after > (SELECT max(started_at) FROM servers)`) != 3 {
+		for query[int](t, w.cfg, `SELECT count(*) FROM jobs WHERE lease_until = 0 AND run_after > 0 AND attempts = 0 AND last_error IS NULL`) != 4 ||
+			query[int](t, w.cfg, `SELECT count(*) FROM jobs WHERE run_after > (SELECT max(started_at) FROM servers)`) != 4 {
 			if time.Now().After(deadline) {
-				t.Fatal("the three repeating jobs did not run")
+				t.Fatal("the four repeating jobs did not run")
 			}
 			time.Sleep(50 * time.Millisecond)
 		}

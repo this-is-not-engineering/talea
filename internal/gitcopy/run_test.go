@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -124,16 +126,37 @@ func TestOutputLimit(t *testing.T) {
 }
 
 func TestLimitsAreSetBeforeInput(t *testing.T) {
-	// cat returns only when the input was given, so the limits are set by then.
-	c := sh("cat >/dev/null; grep 'data size' /proc/self/limits; cat /proc/self/oom_score_adj")
-	c.Stdin = strings.NewReader("x")
-	c.DataLimit = 1 << 30
-	f := strings.Fields(output(t, c))
 	want := strconv.Itoa(1 << 30)
-	if len(f) != 7 || f[3] != want || f[4] != want || f[6] != "500" {
-		t.Fatalf("%q", f)
+	seen := 0
+	c := Command{Args: []string{"hash-object", "--stdin"}, DataLimit: 1 << 30}
+	c.Stdin = readerFunc(func([]byte) (int, error) { // the first byte is asked for: look at git itself
+		stats, _ := filepath.Glob("/proc/[0-9]*/stat")
+		for _, name := range stats {
+			b, _ := os.ReadFile(name)
+			_, rest, _ := strings.Cut(string(b), "(git) ")
+			if f := strings.Fields(rest); len(f) < 2 || f[1] != strconv.Itoa(os.Getpid()) {
+				continue
+			}
+			seen++
+			limits, _ := os.ReadFile(filepath.Join(filepath.Dir(name), "limits"))
+			_, line, _ := strings.Cut(string(limits), "Max data size")
+			if f := strings.Fields(line); len(f) < 2 || f[0] != want || f[1] != want {
+				t.Errorf("limits: %q", f)
+			}
+			if b, _ := os.ReadFile(filepath.Join(filepath.Dir(name), "oom_score_adj")); strings.TrimSpace(string(b)) != "500" {
+				t.Errorf("oom_score_adj: %q", b)
+			}
+		}
+		return 0, io.EOF
+	})
+	if err := Run(t.Context(), c); err != nil || seen != 1 {
+		t.Fatal(seen, err)
 	}
 }
+
+type readerFunc func([]byte) (int, error)
+
+func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
 
 func TestVersion(t *testing.T) {
 	v, err := Version(t.Context())
