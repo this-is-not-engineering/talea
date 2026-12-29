@@ -126,3 +126,18 @@ func TestToolScopes(t *testing.T) {
 		}
 	}
 }
+
+// token_exchange needs no credential, ignores one that is sent, takes 16 KiB
+// and counts for the address (access.md).
+func TestTokenExchangeLimits(t *testing.T) {
+	each(t, func(t *testing.T, e *env) {
+		e.expect(e.v1("", "token_exchange", `{"token":"`+strings.Repeat("a", 16<<10)+`"}`), 413, "too_large")
+		e.a.Limiter = access.NewLimiter()
+		for range 60 {
+			e.expect(e.v1(e.ana, "token_exchange", `{"token":"a.b.c"}`), 401, "denied")
+		}
+		e.expect(e.v1(e.ana, "token_exchange", `{"token":"a.b.c"}`), 429, "rate_limited")
+		// The token of the caller was not the one that is limited.
+		e.expect(e.v1(e.ana, "repo_list", `{}`), 200, "")
+	})
+}
