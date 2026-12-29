@@ -60,6 +60,7 @@ type Land struct {
 	Repo       string `json:"repo"`
 	Ref        string `json:"ref"`
 	Source     string `json:"source" jsonschema:"changeset id"`
+	SourceRepo string `json:"source_repo,omitempty" jsonschema:"the fork that holds source"`
 	How        string `json:"how,omitempty" jsonschema:"rebase (default) or exact"`
 	Message    string `json:"message,omitempty"`
 	DryRun     bool   `json:"dry_run,omitempty"`
@@ -144,6 +145,7 @@ type lander struct {
 	how    How
 	repo   *store.Repo
 	source *store.Readable
+	from   *store.Repo // where source is read; repo, unless source_repo names another
 	o      Options
 	left   time.Duration // of combineTime, for all plans together
 	out    LandOutput
@@ -181,7 +183,13 @@ func (m *Merger) Land(ctx context.Context, c *access.Caller, in Land) (out LandO
 	}); err != nil {
 		return out, err
 	}
-	if l.source, err = m.store.ResolveParent(ctx, l.repo, in.Source); err != nil {
+	l.from = l.repo
+	if in.SourceRepo != "" {
+		if l.from, err = m.forkOf(ctx, c, l.repo, in.SourceRepo); err != nil {
+			return out, err
+		}
+	}
+	if l.source, err = m.store.ResolveParent(ctx, l.from, in.Source); err != nil {
 		return out, revisionError(err, "source", "")
 	}
 	defer func() {
@@ -308,6 +316,17 @@ func (l *lander) attempt(ctx context.Context) error {
 		return err
 	}
 
+	var fork *format.RowID
+	if l.from != repo {
+		l.o.From, fork = l.from, &l.from.Access.ID
+		// The LFS objects go first: every changeset stored or landed below needs them.
+		if !l.in.DryRun {
+			if err := l.m.store.BringFork(ctx, l.c, repo.Pool, repo.Access.ID, *fork, l.source.ID(), false); err != nil {
+				return err
+			}
+		}
+	}
+
 	var onto format.ID // zero: the branch is created
 	var plan *Plan
 	exists := false // the new changesets of the plan are stored already
@@ -333,7 +352,7 @@ func (l *lander) attempt(ctx context.Context) error {
 	move := store.MoveCall{Repo: repo.Access.ID, Caller: l.c, Epoch: epoch, Via: "land",
 		RequestKey: l.in.RequestKey, Atomic: true,
 		Moves: []store.Move{{Ref: ref, Old: tip, New: &head, Land: &store.Landing{
-			Source: l.source.ID(), How: string(l.how), MergedFiles: len(plan.Merged), Pairs: plan.Mapping}}}}
+			Source: l.source.ID(), SourceRepo: fork, How: string(l.how), MergedFiles: len(plan.Merged), Pairs: plan.Mapping}}}}
 	for _, n := range plan.New {
 		move.JustStored = append(move.JustStored, n.ID)
 	}
@@ -481,7 +500,7 @@ func (l *lander) plan(ctx context.Context, onto format.ID) (plan *Plan, exists b
 // conflict stores what is done below the conflict, unless this is a dry run,
 // and gives the answer with the call that goes on.
 func (l *lander) conflict(ctx context.Context, plan *Plan, conflict *Conflict, onto format.ID) error {
-	next := Combine{Repo: l.in.Repo, How: string(Rebase), Source: l.in.Source, Onto: onto.String()}
+	next := Combine{Repo: l.in.Repo, How: string(Rebase), Source: l.in.Source, SourceRepo: l.in.SourceRepo, Onto: onto.String()}
 	var done []store.Pair
 	if !l.in.DryRun {
 		cleanup, err := l.m.storePlan(ctx, l.c, l.repo, Rebase, onto, plan, "land", func(tx *sql.Tx) error {
@@ -655,6 +674,9 @@ func (l *lander) newIs(ctx context.Context, id format.ID) error {
 
 func (l *lander) header(ctx context.Context, id format.ID) (*store.Header, error) {
 	at, err := l.m.store.Resolve(ctx, l.repo, id.String())
+	if errors.Is(err, access.ErrNotFound) && l.from != l.repo {
+		at, err = l.m.store.Resolve(ctx, l.from, id.String())
+	}
 	if err != nil {
 		return nil, err
 	}
