@@ -64,6 +64,9 @@ type Importer struct {
 
 	files sync.Mutex // guards a bundle and staging against a newer import
 	runs  sync.Map   // RowID to the *sync.Mutex of one run
+	// Objects whose download was counted and not kept, by rejected.
+	// shortcut: in memory, a restart tries each once more.
+	bad sync.Map
 }
 
 // NewImporter asks git once which messages of the strict check it knows. hosts

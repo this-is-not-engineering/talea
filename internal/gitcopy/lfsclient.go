@@ -33,11 +33,18 @@ const (
 	lfsAnswerMax = 4 << 20
 )
 
+// rejected is the key of Importer.bad; the value is the time.
+type rejected struct {
+	repo format.RowID
+	oid  format.ID
+}
+
 // lfsSource is the LFS server of one import.
 type lfsSource struct {
 	x     *importRun
 	batch string // the address of the batch API
 	host  string // of the import URL: only it gets the credential
+	pool  format.RowID
 	http  http.Client
 }
 
@@ -88,7 +95,7 @@ func (x *importRun) lfsSource(ctx context.Context, take []sourceRef) (*lfsSource
 			if err != nil {
 				return nil, err
 			}
-			if other, err := url.Parse(there); there != "" && (err != nil || !strings.EqualFold(other.Host, u.Host)) {
+			if other, err := lfsAddress(there); there != "" && (err != nil || !strings.EqualFold(other.Host, u.Host)) {
 				return nil, nil
 			}
 		} else if ctx.Err() != nil {
@@ -108,7 +115,11 @@ func (x *importRun) lfsSource(ctx context.Context, take []sourceRef) (*lfsSource
 		roots = x509.NewCertPool()
 		roots.AppendCertsFromPEM(pem)
 	}
-	s := &lfsSource{x: x, batch: base + "/info/lfs/objects/batch", host: u.Host}
+	repo, err := x.Store.RepoByID(ctx, x.j.Repo)
+	if err != nil {
+		return nil, err
+	}
+	s := &lfsSource{x: x, batch: base + "/info/lfs/objects/batch", host: u.Host, pool: repo.Pool}
 	s.http = http.Client{
 		Transport: &http.Transport{
 			DialContext: func(ctx context.Context, _, address string) (net.Conn, error) {
@@ -226,6 +237,15 @@ func (s *lfsSource) download(ctx context.Context, o store.MissingObject, link lf
 	x := s.x
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	// Before the body, which is counted: a follow asks again every minute.
+	if removed, err := x.Store.ObjectRemoved(ctx, x.j.Repo, s.pool, o.OID); err != nil || removed {
+		return false, err
+	}
+	// A repeated import tries all of them; a follow waits after a bad body.
+	key := rejected{x.j.Repo, o.OID}
+	if at, ok := x.bad.Load(key); ok && x.follow != nil && time.Since(at.(time.Time)) < longestWait {
+		return false, nil
+	}
 	r, err := http.NewRequestWithContext(ctx, "GET", link.Href, nil)
 	if err != nil || r.URL.Scheme != "https" {
 		return false, nil
@@ -257,7 +277,10 @@ func (s *lfsSource) download(ctx context.Context, o store.MissingObject, link lf
 	body := &sent{r: &alive{res.Body, quietly}}
 	cleanup, err := x.Store.PutObject(ctx, x.j.Repo, x.row.Principal, o.OID, body, o.Size)
 	switch {
-	case body.err != nil || errors.Is(err, format.ErrInvalid) || errors.Is(err, access.ErrDenied): // removed here
+	case body.err != nil || errors.Is(err, format.ErrInvalid):
+		x.bad.Store(key, time.Now())
+		return false, nil
+	case errors.Is(err, access.ErrDenied): // a removal that began meanwhile
 		return false, nil
 	case err != nil:
 		return false, fmt.Errorf("lfs: %w", err)

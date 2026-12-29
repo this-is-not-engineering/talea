@@ -218,7 +218,8 @@ func TestLFSElsewhere(t *testing.T) {
 	for url, want := range map[string]bool{
 		"": false, "https://lfs.example.org/a": true, "git@lfs.example.org:a": true,
 		"https://tal.example.com/ana/r.git/info/lfs": false, "https://TAL.example.com:443/x": false,
-		"ssh://git@tal.example.com/ana/r": false,
+		"ssh://git@tal.example.com/ana/r": false, "git@tal.example.com:ana/r": false,
+		"TAL.example.com:ana/r": false,
 	} {
 		config := ""
 		if url != "" {
