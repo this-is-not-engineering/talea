@@ -82,3 +82,21 @@ func trustList(ctx context.Context, args []string) error {
 	}
 	return nil
 }
+
+// identitySet is tal identity set: which outside identity signs in as a person.
+func identitySet(ctx context.Context, args []string) error {
+	f := newCommand("identity set")
+	var in access.IdentitySetInput
+	f.StringVar(&in.Issuer, "issuer", "", "")
+	f.StringVar(&in.Subject, "subject", "", "")
+	f.BoolVar(&in.Remove, "remove", false, "")
+	if err := f.parse(args, 1, 1); err != nil {
+		return err
+	}
+	if in.Issuer == "" || in.Subject == "" {
+		return fmt.Errorf("%w: identity set wants --issuer and --subject", errUsage)
+	}
+	in.Principal = f.arg(0)
+	var out access.IdentitySetInput
+	return send(ctx, "identity_set", in, &out)
+}

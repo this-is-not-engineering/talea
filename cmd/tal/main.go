@@ -67,6 +67,7 @@ With TAL_SERVER, and TAL_TOKEN or a sign-in:
       [--ref <pattern>]... [--path <path>]... [--check <pattern>]...
   trust remove <service> --issuer <url> --claim <name=value>...
   trust list <service> [--json]
+  identity set <account> --issuer <url> --subject <sub> [--remove]
   principal create <person|agent|service|group> <name> [--display <text>]
   grant set <account> --in <place> --right <right> [--ref <pattern>|--check <pattern>]
       [--expires <time>] [--remove]
@@ -148,7 +149,7 @@ func run(ctx context.Context, args []string) error {
 		return errUsage
 	}
 	name, rest := args[0], args[1:]
-	if (name == "admin" || name == "db" || name == "changeset" || name == "ssh-key" || name == "check" || name == "repo" || name == "member" || name == "principal" || name == "grant" || name == "agent" || name == "trust") && len(rest) > 0 {
+	if (name == "admin" || name == "db" || name == "changeset" || name == "ssh-key" || name == "check" || name == "repo" || name == "member" || name == "principal" || name == "grant" || name == "agent" || name == "trust" || name == "identity") && len(rest) > 0 {
 		name, rest = name+" "+rest[0], rest[1:]
 	}
 	switch name {
@@ -202,6 +203,8 @@ func run(ctx context.Context, args []string) error {
 		return trustSet(ctx, name, rest)
 	case "trust list":
 		return trustList(ctx, rest)
+	case "identity set":
+		return identitySet(ctx, rest)
 	case "repo fork":
 		return repoFork(ctx, rest)
 	case "repo rename":

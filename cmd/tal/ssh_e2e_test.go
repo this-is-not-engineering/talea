@@ -321,7 +321,13 @@ func TestSSHEndToEnd(t *testing.T) {
 
 		f.refusals(reader, main, secret)
 		// An idle connection does not hold up the stop.
+		// The silent connections of refusals count against the limit for this
+		// address until the server has seen them end.
 		idle, err := dialSSH(f.addr, "git", reader, f.host)
+		for deadline := time.Now().Add(10 * time.Second); err != nil && time.Now().Before(deadline); {
+			time.Sleep(50 * time.Millisecond)
+			idle, err = dialSSH(f.addr, "git", reader, f.host)
+		}
 		must(t, err)
 		defer idle.Close()
 		f.stop()

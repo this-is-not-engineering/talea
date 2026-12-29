@@ -39,7 +39,7 @@ func newClient() (*client, error) {
 	c.token = k.Token
 	if terminal(os.Stdin) && terminal(os.Stderr) {
 		c.signInAgain = func(ctx context.Context) error {
-			_, err := c.signIn(ctx, "", false)
+			_, err := c.signIn(ctx, k.Issuer, false)
 			return err
 		}
 	}

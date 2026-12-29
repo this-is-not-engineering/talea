@@ -20,6 +20,7 @@ import (
 
 	"github.com/coreos/go-oidc/v3/oidc"
 	"golang.org/x/oauth2"
+	"golang.org/x/sys/unix"
 
 	"github.com/this-is-not-engineering/talea/internal/access"
 )
@@ -33,15 +34,17 @@ type kept struct {
 	Token   string `json:"token"`
 	ID      string `json:"id"`
 	Account string `json:"account"`
+	Issuer  string `json:"issuer"` // to sign in there again
 }
 
-// origin is scheme://host of a URL: the keychain and git know a server by it.
+// origin is scheme://host of a URL in lower case: the keychain and git know a
+// server by it.
 func origin(server string) string {
 	u, err := url.Parse(server)
 	if err != nil {
 		return server
 	}
-	return u.Scheme + "://" + u.Host
+	return u.Scheme + "://" + strings.ToLower(u.Host)
 }
 
 // keychain runs the program of the system for its keychain. The secret goes in
@@ -194,7 +197,7 @@ func (c *client) signIn(ctx context.Context, issuer string, device bool) (kept, 
 	if _, err := c.call(ctx, "token_exchange", access.ExchangeInput{Token: idToken, Label: "tal login"}, &made); err != nil {
 		return k, err
 	}
-	k = kept{made.Token, made.ID, made.Account}
+	k = kept{made.Token, made.ID, made.Account, chosen.URL}
 	b, err := json.Marshal(k)
 	if err != nil {
 		return k, err
@@ -378,8 +381,9 @@ func logout(ctx context.Context, args []string) error {
 	return nil
 }
 
-// terminal tells whether a person can answer.
+// terminal tells whether a person can answer. /dev/null is a character device
+// too, so only the question for a window size tells.
 func terminal(f *os.File) bool {
-	info, err := f.Stat()
-	return err == nil && info.Mode()&os.ModeCharDevice != 0
+	_, err := unix.IoctlGetWinsize(int(f.Fd()), unix.TIOCGWINSZ)
+	return err == nil
 }

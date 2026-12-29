@@ -2,9 +2,17 @@ package main
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"io"
+	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,6 +21,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/this-is-not-engineering/talea/internal/taltest"
 )
@@ -38,9 +47,10 @@ type signInSetup struct {
 	keys   string // the entries of the fake keychain
 	env    []string
 	gitEnv []string
+	admin  string // the token of admin init, of the person ana
 }
 
-func signInServer(t *testing.T, dsn string) *signInSetup {
+func signInServer(t *testing.T, dsn string, secure bool) *signInSetup {
 	t.Helper()
 	database := "sqlite"
 	if strings.HasPrefix(dsn, "postgres") {
@@ -49,13 +59,23 @@ func signInServer(t *testing.T, dsn string) *signInSetup {
 	s := &signInSetup{t: t, idp: taltest.NewIssuer(t), in: install(t, database), keys: t.TempDir()}
 	dir, bin := t.TempDir(), t.TempDir()
 	cert := filepath.Join(dir, "idp.pem")
-	must(t, os.WriteFile(cert, s.idp.Certificate(), 0o600))
-	config, err := json.Marshal(map[string]any{"data_dir": s.in.dataDir, "public_url": "https://tal.example",
+	trusted := s.idp.Certificate()
+	settings := map[string]any{"data_dir": s.in.dataDir, "public_url": "https://tal.example",
 		"http_addr": "127.0.0.1:0", "database": database, "anonymous_read": true,
 		"issuers": []any{
 			map[string]any{"url": s.idp.URL, "mcp_audience": "https://tal.example/mcp",
 				"people": map[string]any{"client_id": "tal", "web_clients": []string{"forge"}, "sign_up": true}},
-		}})
+		}}
+	if secure {
+		own, key := selfSigned(t)
+		trusted = append(trusted, own...)
+		files := map[string]any{"cert": filepath.Join(dir, "server.pem"), "key": filepath.Join(dir, "server.key")}
+		must(t, os.WriteFile(files["cert"].(string), own, 0o600))
+		must(t, os.WriteFile(files["key"].(string), key, 0o600))
+		settings["tls"] = files
+	}
+	must(t, os.WriteFile(cert, trusted, 0o600))
+	config, err := json.Marshal(settings)
 	must(t, err)
 	must(t, os.WriteFile(s.in.config, config, 0o600))
 	// secret-tool keeps each entry in a file named by the last argument.
@@ -74,13 +94,20 @@ esac
 	} {
 		must(t, os.WriteFile(filepath.Join(bin, name), []byte(script), 0o700))
 	}
-	ok(t, nil, "admin", "init", "--config", s.in.config, "--name", "ana")
+	s.admin = strings.TrimSpace(ok(t, nil, "admin", "init", "--config", s.in.config, "--name", "ana"))
 	s.p = serve(t, s.in.config, "SSL_CERT_FILE="+cert)
+	if secure {
+		// The name in capitals: tal keeps the sign-in for the server, however it
+		// is written, and git asks with the name of its remote.
+		_, port, err := net.SplitHostPort(strings.TrimPrefix(s.p.url, "http://"))
+		must(t, err)
+		s.p.url = "https://LOCALHOST:" + port
+	}
 	s.env = []string{"PATH=" + bin + string(os.PathListSeparator) + os.Getenv("PATH"), "HOME=" + dir,
 		"GIT_CONFIG_GLOBAL=" + filepath.Join(dir, "gitconfig"), "GIT_CONFIG_NOSYSTEM=1", "TAL_TEST_KEYS=" + s.keys,
 		"SSL_CERT_FILE=" + cert, "TAL_SERVER=" + s.p.url, "TAL_TOKEN=", "DISPLAY=:0"}
 	// git starts tal as its credential helper: the test program, as tal.
-	s.gitEnv = append(append(os.Environ(), s.env...), "TAL_TEST_AS=tal", "GIT_TERMINAL_PROMPT=0",
+	s.gitEnv = append(append(os.Environ(), s.env...), "TAL_TEST_AS=tal", "GIT_TERMINAL_PROMPT=0", "GIT_SSL_CAINFO="+cert,
 		"GIT_AUTHOR_NAME=Eve", "GIT_AUTHOR_EMAIL=eve@users.tal.example",
 		"GIT_COMMITTER_NAME=Eve", "GIT_COMMITTER_EMAIL=eve@users.tal.example")
 	return s
@@ -128,7 +155,7 @@ func TestLoginEndToEnd(t *testing.T) {
 		t.Skip("the fake keychain and browser are shell scripts")
 	}
 	taltest.EachDB(t, func(t *testing.T, dsn string) {
-		s := signInServer(t, dsn)
+		s := signInServer(t, dsn, false)
 		s.idp.SetPerson(map[string]any{"sub": "1", "preferred_username": "eve", "email": "eve@example.com", "email_verified": true})
 
 		// The verifier of PKCE has to fit the challenge of the request.
@@ -225,6 +252,14 @@ func TestLoginEndToEnd(t *testing.T) {
 		if s.entry() != "" {
 			t.Error("the entry stays")
 		}
+		// The operator links an identity to the first account: it signs in as
+		// ana, not as ana-2.
+		ok(t, append(s.env, "TAL_TOKEN="+s.admin), "identity", "set", "ana", "--issuer", s.idp.URL, "--subject", "2")
+		s.idp.SetPerson(map[string]any{"sub": "2", "preferred_username": "ana"})
+		if _, errs, code := tal(t, s.env, "", "", "login"); code != 0 || !strings.Contains(errs, "as ana.") {
+			t.Error("the linked identity:", code, errs)
+		}
+		ok(t, s.env, "logout")
 		if status, _, err := post(s.p.url, k.Token, "repo_list", `{}`, nil); err != nil || status != 401 {
 			t.Error("the token lives:", status, err)
 		}
@@ -239,6 +274,51 @@ func TestLoginEndToEnd(t *testing.T) {
 		s.p.cmd.Process.Kill()
 		<-s.p.ended
 		verify(t, s.in.config)
+	})
+}
+
+// selfSigned makes a certificate for localhost and its key.
+func selfSigned(t *testing.T) (cert, key []byte) {
+	t.Helper()
+	private, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	must(t, err)
+	template := &x509.Certificate{SerialNumber: big.NewInt(1), DNSNames: []string{"localhost"},
+		Subject:   pkix.Name{CommonName: "test"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		IsCA: true, BasicConstraintsValid: true, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &private.PublicKey, private)
+	must(t, err)
+	b, err := x509.MarshalPKCS8PrivateKey(private)
+	must(t, err)
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
+		pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: b})
+}
+
+// Test 10 of access.md, over HTTPS.
+func TestPushOverHTTPS(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("the fake keychain and browser are shell scripts")
+	}
+	taltest.EachDB(t, func(t *testing.T, dsn string) {
+		s := signInServer(t, dsn, true)
+		s.idp.SetPerson(map[string]any{"sub": "1", "preferred_username": "eve"})
+		if _, errs, code := tal(t, s.env, "", "", "login"); code != 0 {
+			t.Fatal(code, errs)
+		}
+		ok(t, s.env, "repo", "create", "eve/app", "--public")
+		url := strings.ToLower(s.p.url) + "/eve/app.git"
+		work := filepath.Join(t.TempDir(), "app")
+		s.mustGit(".", "clone", "--quiet", url, work)
+		must(t, os.WriteFile(filepath.Join(work, "a.txt"), []byte("a\n"), 0o600))
+		s.mustGit(work, "add", "a.txt")
+		s.mustGit(work, "commit", "--quiet", "-m", "one")
+		s.mustGit(work, "push", "--quiet", "origin", "HEAD:main")
+		if out := ok(t, s.env, "cat", "eve/app", "a.txt"); out != "a\n" {
+			t.Errorf("the push did not land: %q", out)
+		}
+		// Without a sign-in a clone still asks for nothing.
+		ok(t, s.env, "logout")
+		s.mustGit(".", "clone", "--quiet", url, filepath.Join(t.TempDir(), "again"))
 	})
 }
 
