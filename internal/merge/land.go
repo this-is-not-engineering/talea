@@ -211,12 +211,14 @@ func (m *Merger) Land(ctx context.Context, c *access.Caller, in Land) (out LandO
 			if !errors.Is(err, store.ErrMoved) {
 				return err
 			}
+			db.Moves.Add(1, c.Via, "lost_race")
 			if try == landRepeats {
 				return fmt.Errorf("%w: %s keeps moving: call land again", db.ErrUnavailable, in.Ref)
 			}
 		}
 	}()
 	if err != nil {
+		countRefused(c.Via, in.DryRun, err)
 		return out, err
 	}
 	if in.DryRun {
@@ -226,6 +228,7 @@ func (m *Merger) Land(ctx context.Context, c *access.Caller, in Land) (out LandO
 	if l.out.EventNo > 0 {
 		l.out.CopyBehind = !m.show(ctx, l.repo.Access.ID, l.out.EventNo)
 	}
+	countLanded(c.Via, l.out)
 	return l.out, nil
 }
 
@@ -372,11 +375,16 @@ func (l *lander) attempt(ctx context.Context) error {
 		}
 		// git refuses a branch whose commit is not in the copy.
 		if l.m.copies != nil && (tip == nil || head != *tip) {
-			if err := l.m.copies.Bring(ctx, repo.Access.ID, head); err != nil {
+			start := time.Now()
+			err := l.m.copies.Bring(ctx, repo.Access.ID, head)
+			db.MoveSeconds.Since(start, "objects")
+			if err != nil {
 				return err
 			}
 		}
+		start := time.Now()
 		moved, err := l.m.store.MoveRefs(ctx, move)
+		db.MoveSeconds.Since(start, "commit")
 		if err != nil {
 			candidate := head
 			if head == l.source.ID() {

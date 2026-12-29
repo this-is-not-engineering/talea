@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/this-is-not-engineering/talea/internal/db"
 	"github.com/this-is-not-engineering/talea/internal/store"
 )
 
@@ -46,6 +47,11 @@ func runJobs(stop context.Context, s *store.Store, may func() bool, log *slog.Lo
 // guarded keeps a panic of one job from ending the server again and again.
 func guarded(work func(context.Context, *store.Job) (time.Duration, error)) func(context.Context, *store.Job) (time.Duration, error) {
 	return func(ctx context.Context, j *store.Job) (again time.Duration, err error) {
+		defer func() {
+			if err != nil && ctx.Err() == nil {
+				db.JobFailures.Add(1, j.Kind)
+			}
+		}()
 		defer func() {
 			if p := recover(); p != nil {
 				err = fmt.Errorf("job %s: panic: %v\n%s", j.Key, p, debug.Stack())

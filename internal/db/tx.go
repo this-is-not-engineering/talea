@@ -49,7 +49,9 @@ func (d *DB) Retry(ctx context.Context, op func() error) error {
 // Tx runs fn in one write transaction and commits it. An error of fn rolls back.
 // On SQLite the transaction is BEGIN IMMEDIATE.
 func (d *DB) Tx(ctx context.Context, fn func(tx *sql.Tx) error) error {
-	tx, err := d.Write.BeginTx(ctx, nil)
+	start := time.Now()
+	tx, err := d.Write.BeginTx(ctx, nil) // waits for a connection, or for SQLite's write lock
+	DBWaitSeconds.Since(start)
 	if err != nil {
 		return err
 	}

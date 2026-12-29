@@ -1,0 +1,11 @@
+tools/call land
+{
+  "repo": "ana/app",
+  "ref": "main",
+  "source": "<id1>",
+  "how": "exact"
+}
+
+200 isError=true
+== behind: refs/heads/main is not on the first-parent chain of source: land with how rebase
+{"current":"<id2>"}

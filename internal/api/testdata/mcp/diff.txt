@@ -1,0 +1,15 @@
+tools/call diff
+{
+  "repo": "ana/app",
+  "rev": "main"
+}
+
+200 isError=false
+== repo ana/app  changeset <id1>  refs/heads/main
+== compared with <id2>
+== 1 files changed
+== M a.txt +1 -1
+@@ -1,1 +1,1 @@
+-hello
++left
+== end of results

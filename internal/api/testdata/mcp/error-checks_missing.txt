@@ -1,0 +1,10 @@
+tools/call land
+{
+  "repo": "ana/app",
+  "ref": "main",
+  "source": "<id1>"
+}
+
+200 isError=false
+== checks_missing: refs/heads/main requires the checks test; wait for them with check_list, then call land again with the same source
+{"candidate":"<id2>","missing":["test"],"on_source":[]}

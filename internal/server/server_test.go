@@ -124,7 +124,7 @@ type world struct {
 
 func each(t *testing.T, f func(t *testing.T, w world)) {
 	taltest.EachDB(t, func(t *testing.T, dsn string) {
-		cfg, err := load(t, `{"data_dir":"`+t.TempDir()+`","public_url":"https://tal.example","http_addr":"127.0.0.1:0"}`)
+		cfg, err := load(t, `{"data_dir":"`+t.TempDir()+`","public_url":"https://tal.example","http_addr":"127.0.0.1:0","metrics_addr":"127.0.0.1:0"}`)
 		must(t, err)
 		if strings.HasPrefix(dsn, "postgres") {
 			cfg.Database = dsn

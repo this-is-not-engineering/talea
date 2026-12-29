@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/this-is-not-engineering/talea/internal/access"
+	"github.com/this-is-not-engineering/talea/internal/db"
 	"github.com/this-is-not-engineering/talea/internal/format"
 	"github.com/this-is-not-engineering/talea/internal/store"
 )
@@ -52,8 +53,54 @@ var uploadSettings = []string{
 // access.AnonymousRead are set before the first request, and r.RemoteAddr is
 // the address of the caller.
 func (c *Copies) Register(mux *http.ServeMux) {
-	mux.HandleFunc("GET /{owner}/{name}/info/refs", c.infoRefs)
-	mux.HandleFunc("POST /{owner}/{name}/git-upload-pack", c.uploadPack)
+	mux.HandleFunc("GET /{owner}/{name}/info/refs", measured("git_refs", c.infoRefs))
+	mux.HandleFunc("POST /{owner}/{name}/git-upload-pack", measured("git_upload_pack", c.uploadPack))
+}
+
+// measured counts the time and the bytes of one git request; log counts its
+// result.
+func measured(op string, serve http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		out := &counted{ResponseWriter: w}
+		defer func(start time.Time) {
+			db.RequestSeconds.Since(start, op, "git_https")
+			db.RequestBytes.Add(float64(max(r.ContentLength, 0)), "git_https", "in")
+			db.RequestBytes.Add(float64(out.bytes), "git_https", "out")
+		}(time.Now())
+		serve(out, r)
+	}
+}
+
+type counted struct {
+	http.ResponseWriter
+	bytes int64
+}
+
+func (w *counted) Write(p []byte) (int, error) {
+	n, err := w.ResponseWriter.Write(p)
+	w.bytes += int64(n)
+	return n, err
+}
+
+// Unwrap is for http.ResponseController.
+func (w *counted) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// codeOf is the code of a refusal for tal_requests_total. A refusal within a
+// git answer has no status.
+func codeOf(no *refusal) string {
+	switch {
+	case no == nil:
+		return "ok"
+	case no.status == http.StatusUnauthorized || no.status == http.StatusForbidden:
+		return "denied"
+	case no.status == http.StatusNotFound:
+		return "not_found"
+	case no.status == http.StatusTooManyRequests:
+		return "rate_limited"
+	case no.status == http.StatusServiceUnavailable:
+		return "unavailable"
+	}
+	return "invalid"
 }
 
 // refusal is an answer without git (git-side.md, "What a person sees").
@@ -87,6 +134,7 @@ func (c *Copies) door(r *http.Request) (*access.Caller, *store.Repo, *refusal) {
 			})
 		}
 		if errors.Is(err, access.ErrToken) {
+			db.AuthFailures.Add(1, "git_https")
 			// A bad credential counts for its address (access.md, "Limits").
 			bad.cause = err
 			if no := c.count(ctx, &access.Caller{Anonymous: true}, r); no != nil {
@@ -115,6 +163,7 @@ func (c *Copies) door(r *http.Request) (*access.Caller, *store.Repo, *refusal) {
 		return caller, nil, &refusal{status: http.StatusForbidden, text: err.Error()}
 	}
 	if repo.Mode == "removing" {
+		db.GitRefused.Add(1, "removal")
 		return caller, nil, &refusal{status: http.StatusServiceUnavailable, after: 600,
 			text: "data is being removed from this repository; try again in 10 minutes"}
 	}
@@ -212,6 +261,7 @@ func (c *Copies) log(ctx context.Context, operation string, caller *access.Calle
 		}
 	}
 	c.Log.InfoContext(ctx, "git", attrs...)
+	db.Requests.Add(1, operation, "git_https", codeOf(no))
 }
 
 // infoRefs is GET info/refs: the abilities of the server, or the list of refs.
@@ -334,6 +384,7 @@ func (c *Copies) uploadPack(w http.ResponseWriter, r *http.Request) {
 		}
 		done, ok := c.Limiter.Hold("git_at_once", budgets)
 		if !ok {
+			db.GitRefused.Add(1, "limit")
 			refuse(&refusal{text: "too many git operations at once for this account"})
 			return
 		}
@@ -484,6 +535,7 @@ func (c *Copies) check(ctx context.Context, caller *access.Caller, r *http.Reque
 	for _, b := range budgets {
 		if time.Now().Before(c.blocked[b.Key]) {
 			c.mu.Unlock()
+			db.GitRefused.Add(1, "limit")
 			return nil, limited
 		}
 	}
@@ -520,8 +572,10 @@ func (c *Copies) check(ctx context.Context, caller *access.Caller, r *http.Reque
 			c.blocked[b.Key] = time.Now().Add(wait)
 		}
 		c.mu.Unlock()
+		db.GitRefused.Add(1, "limit")
 		return nil, limited
 	}
+	db.GitRefused.Add(1, "unreachable_id")
 	// These are git's own words, the same for an id that does not exist.
 	return nil, &refusal{text: "upload-pack: not our ref " + unknown[0].String()}
 }

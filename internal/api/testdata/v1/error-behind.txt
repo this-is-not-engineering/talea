@@ -1,0 +1,20 @@
+POST /v1/land
+{
+  "repo": "ana/app",
+  "ref": "main",
+  "source": "<id1>",
+  "how": "exact"
+}
+
+409
+Content-Type: application/json
+{
+  "error": {
+    "code": "behind",
+    "message": "refs/heads/main is not on the first-parent chain of source: land with how rebase",
+    "retry": false,
+    "details": {
+      "current": "<id2>"
+    }
+  }
+}

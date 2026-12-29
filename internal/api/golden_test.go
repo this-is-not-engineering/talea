@@ -1,14 +1,17 @@
 package api
 
 import (
+	"archive/tar"
 	"bytes"
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -51,6 +54,8 @@ func scrub(s string) string {
 	}
 	for _, r := range []struct{ pattern, with string }{
 		{`\b\d{16}\b`, "<micros>"},
+		{`\b[0-9a-f]{16}  `, "<short>  "},
+		{`(changeset )[0-9a-f]{12}\b`, "${1}<short>"},
 		{`\b1[6-9]\d{8}\b`, "<seconds>"},
 		{`\d{4}-\d{2}-\d{2}T[0-9:.]+(Z|[+-]\d\d:\d\d)`, "<time>"},
 		{`\d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC`, "<minute>"},
@@ -142,7 +147,7 @@ func TestGolden(t *testing.T) {
 		out := v1("changeset_create", e.ana, "changeset_create", `{"repo":"ana/app","parent_id":null,"message":"Add files",
 			"changes":[{"path":"a.txt","content_id":"$content"},{"path":"docs/b.txt","text":"one\r\ntwo\r\n"}]}`)
 		vars["tip"] = text(out, "changeset_id")
-		e.branch("ana/app", "refs/heads/main", vars["tip"])
+		v1("land", e.ana, "land", `{"repo":"ana/app","ref":"main","source":"$tip","request_key":"first"}`)
 
 		v1("whoami", e.ana, "whoami", `{}`)
 		v1("repo_get", e.ana, "repo_get", `{"repo":"ana/app"}`)
@@ -177,6 +182,76 @@ func TestGolden(t *testing.T) {
 		call("changeset_get", e.ana, "changeset_get", `{"repo":"ana/app","rev":"$tip"}`)
 		call("changeset_create", e.ana, "changeset_create", `{"repo":"ana/app","parent_id":"$tip","message":"Change a line",
 			"changes":[{"path":"docs/b.txt","edits":[{"old":"two","new":"2"}]}]}`)
+
+		// History and branches. left and right change the same line of a.txt.
+		draft := func(text string) string {
+			t.Helper()
+			var out struct {
+				ID string `json:"changeset_id"`
+			}
+			e.get(e.ana, "changeset_create", obj{"repo": "ana/app", "parent_id": vars["tip"], "message": text,
+				"changes": []obj{{"path": "a.txt", "edits": []obj{{"old": "hello", "new": text}}}}}, &out)
+			return out.ID
+		}
+		vars["left"], vars["right"], vars["base"] = draft("left"), draft("right"), vars["tip"]
+		call("land", e.ana, "land", `{"repo":"ana/app","ref":"main","source":"$left","dry_run":true}`)
+		e.get(e.ana, "land", obj{"repo": "ana/app", "ref": "main", "source": vars["left"]}, nil)
+		for _, door := range []func(string, string, string, string){
+			func(n, token, op, body string) { v1(n, token, op, body) }, call,
+		} {
+			door("history", e.ana, "history", `{"repo":"ana/app","path":"a.txt"}`)
+			door("diff", e.ana, "diff", `{"repo":"ana/app","rev":"main"}`)
+			door("blame", e.ana, "blame", `{"repo":"ana/app","path":"a.txt"}`)
+			door("search", e.ana, "search", `{"repo":"ana/app","pattern":"o.e"}`)
+			door("ref_list", e.ana, "ref_list", `{"repo":"ana/app","contains":"$base"}`)
+			door("changeset_combine", e.ana, "changeset_combine",
+				`{"repo":"ana/app","how":"rebase","source":"$right","onto":"main","resolve":[{"path":"a.txt","take":"change"}]}`)
+			door("error-land-conflict", e.ana, "land", `{"repo":"ana/app","ref":"main","source":"$right"}`)
+			door("error-behind", e.ana, "land", `{"repo":"ana/app","ref":"main","source":"$right","how":"exact"}`)
+		}
+		v1("ancestry", e.ana, "ancestry", `{"repo":"ana/app","a":"$left","b":"$right"}`)
+		v1("ref_log", e.ana, "ref_log", `{"repo":"ana/app","ref":"refs/heads/main"}`)
+		v1("events", e.ana, "events", `{"repo":"ana/app","limit":3}`)
+		v1("rule_set", e.ana, "rule_set", `{"repo":"ana/app","ref":"refs/heads/main","check":"test"}`)
+		v1("rule_list", e.ana, "rule_list", `{"repo":"ana/app"}`)
+		var next struct {
+			ID string `json:"changeset_id"`
+		}
+		e.get(e.ana, "changeset_create", obj{"repo": "ana/app", "parent_id": vars["tip"], "message": "next",
+			"changes": []obj{{"path": "n.txt", "text": "next\n"}}}, &next)
+		vars["next"] = next.ID
+		v1("error-checks_missing", e.ana, "land", `{"repo":"ana/app","ref":"main","source":"$next"}`)
+		call("error-checks_missing", e.ana, "land", `{"repo":"ana/app","ref":"main","source":"$next"}`)
+
+		archive := e.send("GET", "/v1/repos/ana/app/archive/main.tar", e.ana, nil)
+		used["v1/archive.txt"] = true
+		var names []string
+		for r := tar.NewReader(strings.NewReader(archive.body)); ; {
+			h, err := r.Next()
+			if err == io.EOF {
+				break
+			}
+			e.must(err)
+			content, err := io.ReadAll(r)
+			e.must(err)
+			names = append(names, h.Name+" "+strconv.Quote(string(content)))
+		}
+		archive.body = strings.Join(names, "\n")
+		golden(t, "v1/archive.txt", scrub("GET /v1/repos/ana/app/archive/main.tar\n\n"+record(archive, "Cache-Control", "ETag",
+			"Talea-Changeset", "X-Content-Type-Options")))
+		again := e.send("GET", "/v1/repos/ana/app/archive/main.tar", e.ana, nil, "If-None-Match", archive.header.Get("ETag"))
+		if again.status != 304 || again.body != "" {
+			t.Error("archive with its ETag:", again.status, again.body)
+		}
+		for path, want := range map[string]int{"archive/main.tar": 401, "archive/main": 404} {
+			token := ""
+			if want == 404 {
+				token = e.ana
+			}
+			if a := e.send("GET", "/v1/repos/ana/app/"+path, token, nil); a.status != want {
+				t.Error(path, a.status, a.body)
+			}
+		}
 
 		// The errors. Both doors get the same input.
 		both := func(name, token, op, body string) {

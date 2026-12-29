@@ -1,0 +1,41 @@
+POST /v1/diff
+{
+  "repo": "ana/app",
+  "rev": "main"
+}
+
+200
+Content-Type: application/json
+{
+  "base_id": "<id1>",
+  "changeset_id": "<id2>",
+  "ref": "refs/heads/main",
+  "files_changed": 1,
+  "files": [
+    {
+      "path": "a.txt",
+      "status": "modified",
+      "old": {
+        "mode": "file",
+        "content_id": "<id3>",
+        "size": 6
+      },
+      "new": {
+        "mode": "file",
+        "content_id": "<id4>",
+        "size": 5
+      },
+      "added": 1,
+      "removed": 1,
+      "hunks": [
+        {
+          "old_start": 1,
+          "old_lines": 1,
+          "new_start": 1,
+          "new_lines": 1,
+          "text": "-hello\n+left\n"
+        }
+      ]
+    }
+  ]
+}

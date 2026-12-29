@@ -1,0 +1,10 @@
+tools/call blame
+{
+  "repo": "ana/app",
+  "path": "a.txt"
+}
+
+200 isError=false
+== repo ana/app  changeset <id1>  refs/heads/main
+== a.txt
+1-1	<short>  <day>  Ana Example  left

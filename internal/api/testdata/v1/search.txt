@@ -1,0 +1,24 @@
+POST /v1/search
+{
+  "repo": "ana/app",
+  "pattern": "o.e"
+}
+
+200
+Content-Type: application/json
+{
+  "changeset_id": "<id1>",
+  "ref": "refs/heads/main",
+  "files": [
+    {
+      "path": "docs/b.txt",
+      "lines": [
+        {
+          "line": 1,
+          "text": "one\r"
+        }
+      ]
+    }
+  ],
+  "scanned_files": 2
+}

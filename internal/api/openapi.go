@@ -40,6 +40,11 @@ func OpenAPI() []byte {
 		"parameters": []obj{in("owner"), in("name"), in("rev"), in("path")},
 		"responses":  answers(obj{"content": bytes["content"]}),
 	}}
+	paths["/v1/repos/{owner}/{name}/archive/{rev}.tar"] = obj{"get": obj{
+		"operationId": "archive", "summary": "A tar of all files of a revision. A slash in rev is %2F.",
+		"parameters": []obj{in("owner"), in("name"), in("rev")},
+		"responses":  answers(obj{"content": obj{"application/x-tar": obj{"schema": obj{"type": "string", "format": "binary"}}}}),
+	}}
 	str := obj{"type": "string"}
 	failure := obj{"type": "object", "required": []string{"code", "message", "retry"}, "properties": obj{
 		"code": str, "message": str, "retry": obj{"type": "boolean"},

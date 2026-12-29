@@ -167,7 +167,7 @@ func install(t *testing.T, database string) installation {
 	dir := t.TempDir()
 	in := installation{filepath.Join(dir, "tal.json"), filepath.Join(dir, "data")}
 	b, err := json.Marshal(map[string]string{"data_dir": in.dataDir, "public_url": "https://tal.example",
-		"http_addr": "127.0.0.1:0", "database": database})
+		"http_addr": "127.0.0.1:0", "metrics_addr": "127.0.0.1:0", "database": database})
 	must(t, err)
 	must(t, os.WriteFile(in.config, b, 0o600))
 	return in

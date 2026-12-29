@@ -1,0 +1,19 @@
+POST /v1/rule_list
+{
+  "repo": "ana/app"
+}
+
+200
+Content-Type: application/json
+{
+  "rules": [
+    {
+      "ref": "refs/heads/main",
+      "protect": true
+    },
+    {
+      "ref": "refs/heads/main",
+      "check": "test"
+    }
+  ]
+}

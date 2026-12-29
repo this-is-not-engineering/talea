@@ -30,7 +30,7 @@ type Config struct {
 	} `json:"tls"`
 	TrustedProxies []string          `json:"trusted_proxies"`
 	SSHAddr        string            `json:"ssh_addr"`
-	MetricsAddr    string            `json:"metrics_addr"` // nothing listens there before step 2
+	MetricsAddr    string            `json:"metrics_addr"` // "": no metrics
 	Database       string            `json:"database"`
 	Contents       json.RawMessage   `json:"contents"`
 	InternalAddr   string            `json:"internal_addr"`

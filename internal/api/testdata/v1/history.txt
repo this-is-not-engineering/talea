@@ -1,0 +1,38 @@
+POST /v1/history
+{
+  "repo": "ana/app",
+  "path": "a.txt"
+}
+
+200
+Content-Type: application/json
+{
+  "changeset_id": "<id1>",
+  "ref": "refs/heads/main",
+  "items": [
+    {
+      "changeset_id": "<id1>",
+      "git_id": "<git1>",
+      "parents": [
+        "<id2>"
+      ],
+      "author": "Ana Example \u003cana@example.com\u003e",
+      "authored_at": <micros>,
+      "committer": "Ana Example \u003cana@example.com\u003e",
+      "committed_at": <micros>,
+      "subject": "left",
+      "by": "ana"
+    },
+    {
+      "changeset_id": "<id2>",
+      "git_id": "<git2>",
+      "parents": [],
+      "author": "Ana Example \u003cana@users.tal.example\u003e",
+      "authored_at": <micros>,
+      "committer": "Ana Example \u003cana@users.tal.example\u003e",
+      "committed_at": <micros>,
+      "subject": "Add files",
+      "by": "ana"
+    }
+  ]
+}

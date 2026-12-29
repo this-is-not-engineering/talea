@@ -1,0 +1,17 @@
+POST /v1/ancestry
+{
+  "repo": "ana/app",
+  "a": "<id1>",
+  "b": "<id2>"
+}
+
+200
+Content-Type: application/json
+{
+  "relation": "diverged",
+  "merge_bases": [
+    "<id3>"
+  ],
+  "only_a": 1,
+  "only_b": 1
+}

@@ -129,6 +129,8 @@ func Run(ctx context.Context, c Command) error {
 		}
 		return &Error{Args: c.Args, Err: err}
 	}
+	service := serviceOf(c.Args)
+	db.GitProcesses.Add(1, service)
 	// git gets no byte of input before its limits are set.
 	limitErr := limit(cmd.Process.Pid, c.DataLimit)
 	if limitErr != nil {
@@ -139,6 +141,10 @@ func Run(ctx context.Context, c Command) error {
 		close(in.open)
 	}
 	err := cmd.Wait()
+	db.GitProcesses.Add(-1, service)
+	if s := cmd.ProcessState; s != nil {
+		db.GitCPUSeconds.Add((s.UserTime() + s.SystemTime()).Seconds(), service)
+	}
 	if kill != nil {
 		kill.Stop()
 	}
@@ -152,6 +158,18 @@ func Run(ctx context.Context, c Command) error {
 	// Nothing that git started may stay behind.
 	syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 	return &Error{Args: c.Args, Stderr: stderr.b, Err: err}
+}
+
+// serviceOf is the git program of a command line, without the settings before it.
+func serviceOf(args []string) string {
+	for i := 0; i < len(args); i++ {
+		if args[i] == "-c" {
+			i++
+		} else {
+			return args[i]
+		}
+	}
+	return ""
 }
 
 // gate holds back the input until open is closed.

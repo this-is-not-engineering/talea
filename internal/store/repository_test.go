@@ -17,7 +17,7 @@ func TestRepoCreateAndGet(t *testing.T) {
 		server := format.RowID{7}
 		made, err := s.RepoCreate(ctx, ana, server, RepoCreateInput{Repo: "Ana/App"})
 		must(t, err)
-		if made.Repo != "ana/app" || made.Visibility != "private" || made.DefaultBranch != "refs/heads/main" || made.Mode != "normal" || made.EventNo != 0 || made.CreatedAt == 0 {
+		if made.Repo != "ana/app" || made.Visibility != "private" || made.DefaultBranch != "refs/heads/main" || made.Mode != "normal" || made.EventNo != 1 || made.CreatedAt == 0 {
 			t.Errorf("made = %+v", made)
 		}
 		if got := one[string](t, s, `SELECT pattern || ':' || check_name FROM ref_rules WHERE repo_id=$1`, made.ID[:]); got != "refs/heads/main:" {
@@ -26,8 +26,9 @@ func TestRepoCreateAndGet(t *testing.T) {
 		if got := one[[]byte](t, s, `SELECT server_id FROM homes WHERE repo_id=$1 AND epoch=1`, made.ID[:]); format.RowID(got) != server {
 			t.Errorf("home = %x", got)
 		}
-		if n := count(t, s, "events"); n != 0 {
-			t.Errorf("%d events: step 1 writes none", n)
+		if got := one[string](t, s, `SELECT kind || ' ' || data FROM events WHERE repo_id=$1 AND event_no=1`, made.ID[:]); got !=
+			`repo {"change":"created","default_branch":"refs/heads/main","forked":false,"visibility":"private"}` {
+			t.Errorf("event = %q", got)
 		}
 
 		refuse := func(want error, c *access.Caller, in RepoCreateInput) {

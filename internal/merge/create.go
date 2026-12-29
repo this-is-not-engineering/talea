@@ -340,6 +340,7 @@ func (m *Merger) Create(ctx context.Context, c *access.Caller, in ChangesetCreat
 	}
 	out.ChangesetID, out.GitID, out.Time = stored.ID, stored.Git, seconds
 	out.Existed, out.ExpiresAt, out.cleanup = stored.Existed, stored.ExpiresAt, stored.Cleanup
+	countCreated(stored)
 	return out, nil
 }
 

@@ -1,0 +1,26 @@
+POST /v1/changeset_combine
+{
+  "repo": "ana/app",
+  "how": "rebase",
+  "source": "<id1>",
+  "onto": "main",
+  "resolve": [
+    {
+      "path": "a.txt",
+      "take": "change"
+    }
+  ]
+}
+
+200
+Content-Type: application/json
+{
+  "head": "<id2>",
+  "mapping": [
+    {
+      "from": "<id1>",
+      "to": "<id2>"
+    }
+  ],
+  "merged_files": []
+}

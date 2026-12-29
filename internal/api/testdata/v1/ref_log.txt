@@ -1,0 +1,43 @@
+POST /v1/ref_log
+{
+  "repo": "ana/app",
+  "ref": "refs/heads/main"
+}
+
+200
+Content-Type: application/json
+{
+  "moves": [
+    {
+      "move_no": 2,
+      "ref": "refs/heads/main",
+      "old": {
+        "changeset_id": "<id1>",
+        "git_id": "<git1>"
+      },
+      "new": {
+        "changeset_id": "<id2>",
+        "git_id": "<git2>"
+      },
+      "forced": false,
+      "via": "land",
+      "by": "ana",
+      "acting_for": "admin init",
+      "at": <micros>
+    },
+    {
+      "move_no": 1,
+      "ref": "refs/heads/main",
+      "old": null,
+      "new": {
+        "changeset_id": "<id1>",
+        "git_id": "<git1>"
+      },
+      "forced": false,
+      "via": "land",
+      "by": "ana",
+      "acting_for": "admin init",
+      "at": <micros>
+    }
+  ]
+}

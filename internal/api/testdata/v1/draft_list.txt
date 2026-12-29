@@ -6,18 +6,5 @@ POST /v1/draft_list
 200
 Content-Type: application/json
 {
-  "items": [
-    {
-      "changeset_id": "<id1>",
-      "git_id": "<git1>",
-      "parents": [],
-      "author": "Ana Example \u003cana@users.tal.example\u003e",
-      "authored_at": <micros>,
-      "committer": "Ana Example \u003cana@users.tal.example\u003e",
-      "committed_at": <micros>,
-      "subject": "Add files",
-      "by": "ana",
-      "expires_at": <micros>
-    }
-  ]
+  "items": []
 }

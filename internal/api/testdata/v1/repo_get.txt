@@ -12,6 +12,6 @@ Content-Type: application/json
   "default_branch": "refs/heads/main",
   "mode": "normal",
   "created_at": <micros>,
-  "event_no": 0,
+  "event_no": 2,
   "stored_bytes": 16
 }

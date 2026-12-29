@@ -38,6 +38,9 @@ var schemaTypes = map[reflect.Type]*jsonschema.Schema{
 	reflect.TypeFor[format.GitID]():    {Type: "string"},
 	reflect.TypeFor[format.RowID]():    {Type: "string"},
 	reflect.TypeFor[json.RawMessage](): {},
+	// It writes itself, without json tags.
+	reflect.TypeFor[merge.MergedFile](): {Type: "object", Properties: map[string]*jsonschema.Schema{
+		"changeset": {Type: "string"}, "path": {Type: "string"}}},
 }
 
 func schemaOf[T any]() *jsonschema.Schema {
@@ -139,7 +142,7 @@ func writing[In, Out any](f func(context.Context, *sql.Tx, *access.Caller, In) (
 
 // operations is the table. The order is that of the tools and of the OpenAPI text.
 func operations() []*operation {
-	return []*operation{
+	table := []*operation{
 		op("repo_list", nil, func(ctx context.Context, a *api, c *access.Caller, in store.RepoListInput) (repoList, error) {
 			rows, next, err := a.Store.RepoList(ctx, c, in)
 			return repoList{rows, next}, err
@@ -202,6 +205,9 @@ func operations() []*operation {
 			return emails{append([]access.Email{}, rows...)}, err
 		})),
 	}
+	// The tools of history stand after changeset_create.
+	i := slices.IndexFunc(table, func(o *operation) bool { return o.name == "changeset_create" }) + 1
+	return append(slices.Insert(table, i, historyTools()...), historyCalls()...)
 }
 
 // The answers that are lists, and repo_list as text for an agent.

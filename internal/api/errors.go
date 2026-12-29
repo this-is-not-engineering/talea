@@ -34,7 +34,7 @@ type apiError struct {
 
 func (e *apiError) Error() string { return e.Code + ": " + e.Message }
 
-// The codes and their statuses. checks_missing and behind come with land.
+// The codes and their statuses.
 var statuses = map[string]int{
 	"invalid": 400, "denied": 403, "not_found": 404, "conflict": 409, "checks_missing": 409, "behind": 409,
 	"too_large": 413, "rate_limited": 429, "unavailable": 503,
@@ -85,6 +85,7 @@ var codes = []struct {
 }{
 	{access.ErrNotFound, "not_found"}, {access.ErrDenied, "denied"}, {access.ErrConflict, "conflict"},
 	{access.ErrRateLimited, "rate_limited"}, {format.ErrInvalid, "invalid"}, {format.ErrTooLarge, "too_large"},
+	{store.ErrChecksMissing, "checks_missing"}, {merge.ErrBehind, "behind"},
 }
 
 func codeOf(err error) string {
@@ -110,6 +111,7 @@ func (a *api) toError(st *request, err error) *apiError {
 		count   *store.LimitError
 		removed *store.RemovedError
 		short   *store.NotFullID
+		moved   *store.MoveError
 		git     *gitcopy.Error
 		path    *fs.PathError
 		link    *os.LinkError
@@ -125,6 +127,8 @@ func (a *api) toError(st *request, err error) *apiError {
 	case errors.Is(err, store.ErrBlocked):
 		return (&apiError{Code: "unavailable", Message: "a removal blocks this", status: 503}).wait(unavailableWait)
 	case internal:
+	case errors.As(err, &moved) && codeOf(moved.Code) != "": // of MoveRefs and events
+		return coded(codeOf(moved.Code), moved.Message, moved.Details)
 	case errors.Is(err, access.ErrToken):
 		return unauthorized(access.ErrToken.Error())
 	case errors.As(err, &count):

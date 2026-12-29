@@ -437,14 +437,18 @@ func (c *Copies) sync(ctx context.Context, g *gitCopy, repo format.RowID, want i
 		}
 	}
 	// Two transactions: one fails when feat goes and feat/x comes.
+	start := time.Now()
 	err = c.updateRefs(ctx, dir, deletions.Bytes())
 	if err == nil {
 		fault.Point("copy.deletes_done")
 		err = c.updateRefs(ctx, dir, rest.Bytes())
 	}
 	if err == nil {
+		db.MoveSeconds.Since(start, "copy")
 		fault.Point("copy.refs_set")
+		shown := time.Now()
 		err = c.Store.ShowEvents(ctx, repo, epoch, last)
+		db.MoveSeconds.Since(shown, "show")
 	}
 	if err != nil && ctx.Err() == nil {
 		// The copy may hold a part of the moves, or lack an object.

@@ -238,6 +238,7 @@ func (m *Merger) storePlan(ctx context.Context, c *access.Caller, repo *store.Re
 			return nil, fmt.Errorf("merge: the commit of %s is there already as %s", n.ID, s.ID)
 		}
 		stored = append(stored, s)
+		countCreated(s)
 	}
 	return cleanup, nil
 }

@@ -45,6 +45,18 @@ var inputs = map[string]string{
 	"limit_set":          `{"principal":"ana","name":"calls_per_minute","value":1}`,
 	"access_change_list": `{"repo":"$R"}`,
 	"email_set":          `{"principal":"ana","email":"eve@example.com","primary":false,"remove":false}`,
+	"search":             `{"repo":"$R","pattern":"one"}`,
+	"history":            `{"repo":"$R"}`,
+	"diff":               `{"repo":"$R","rev":"main"}`,
+	"blame":              `{"repo":"$R","path":"a.txt"}`,
+	"land":               `{"repo":"$R","ref":"main","source":"0000000000000000000000000000000000000000000000000000000000000000"}`,
+	"changeset_combine":  `{"repo":"$R","how":"rebase","source":"0000000000000000000000000000000000000000000000000000000000000000","onto":"main"}`,
+	"ref_list":           `{"repo":"$R"}`,
+	"ancestry":           `{"repo":"$R","a":"main","b":"main"}`,
+	"ref_log":            `{"repo":"$R"}`,
+	"rule_set":           `{"repo":"$R","ref":"refs/heads/main","protect":true}`,
+	"rule_list":          `{"repo":"$R"}`,
+	"events":             `{"repo":"$R"}`,
 }
 
 func input(t testing.TB, o *operation, repo string) string {
@@ -546,7 +558,7 @@ func TestAgent(t *testing.T) {
 		}
 		tools, err := session.ListTools(ctx, nil)
 		e.must(err)
-		if len(tools.Tools) != 5 {
+		if len(tools.Tools) != 12 {
 			t.Errorf("%d tools", len(tools.Tools))
 		}
 		call := func(name string, arguments obj) (string, bool) {

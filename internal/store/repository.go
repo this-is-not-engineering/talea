@@ -141,6 +141,10 @@ func (s *Store) repoCreate(ctx context.Context, tx *sql.Tx, c *access.Caller, se
 		VALUES ($1,$2,'',0,$3,$4)`, repo[:], in.DefaultBranch, c.Principal[:], now()); err != nil {
 		return none, err
 	}
+	if _, err := s.AppendEvent(ctx, tx, repo, "repo", nil, &c.Principal, map[string]any{"change": "created",
+		"visibility": in.Visibility, "default_branch": in.DefaultBranch, "forked": false}); err != nil {
+		return none, err
+	}
 	r, err := findRepo(ctx, tx, repo.String())
 	return r.public(), err
 }
