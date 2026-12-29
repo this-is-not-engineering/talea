@@ -1027,3 +1027,49 @@ func TestConvertThenStore(t *testing.T) {
 		}
 	})
 }
+
+// The git copy that is built from the imported rows has every object of the
+// source, also the directories without files that received trees name.
+func TestConvertThenCopy(t *testing.T) {
+	eachWorld(t, func(t *testing.T, newWorld func(*testing.T) *world) {
+		w := newWorld(t)
+		w.exec(`INSERT INTO grants (principal_id, scope, right_name, pattern, created_by, created_at) VALUES ($1,$2,'repo_admin','',$1,0)`,
+			owner.Principal[:], "owner:"+owner.Principal.String())
+		server := format.RowID{9}
+		var repo format.RowID
+		ok(t, w.db.Tx(bg, func(tx *sql.Tx) error {
+			pool, err := store.InsertPool(bg, tx)
+			if err != nil {
+				return err
+			}
+			repo, err = store.InsertRepo(bg, tx, store.RepoRow{Pool: pool, Owner: "ana", Name: "c", Visibility: "private",
+				DefaultBranch: "refs/heads/b00", Server: server})
+			return err
+		}))
+		src := newSource(t)
+		generate(t, src, 1, 90)
+		ids, _, err := convert(w, repo, src, 13, 0)
+		ok(t, err)
+		var moves []store.Move
+		for i, tip := range src.good() {
+			id := ids[tip]
+			name := fmt.Sprintf("refs/heads/b%02d", i)
+			if i >= 8 { // the two tags
+				name = fmt.Sprintf("refs/tags/t%d", i)
+			}
+			moves = append(moves, store.Move{Ref: name, New: &id})
+		}
+		_, err = w.s.MoveRefs(bg, store.MoveCall{Repo: repo, Caller: owner, Epoch: 1, Via: "import", Moves: moves,
+			JustStored: slices.Collect(maps.Values(ids))})
+		ok(t, err)
+		c := gitcopy.New(bg, gitcopy.Config{DB: w.db, Store: w.s, Limiter: access.NewLimiter(), DataDir: w.dir, Server: server})
+		defer c.Close()
+		dir, err := c.Open(bg, repo)
+		ok(t, err)
+		got := strings.Fields(taltest.Git(t, dir, "rev-list", "--objects", "--no-object-names", "--all"))
+		slices.Sort(got)
+		if want := src.reachable(t, src.good()); !slices.Equal(slices.Compact(got), want) {
+			t.Errorf("the copy has %d objects, the source %d", len(got), len(want))
+		}
+	})
+}

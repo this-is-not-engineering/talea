@@ -298,9 +298,6 @@ func (d *deriver) node(id format.ID) (*format.Node, error) {
 
 // tree writes the directory and what it holds that base does not. base is the
 // directory at the same path in the first parent, or nil.
-//
-// shortcut: a received git tree can name empty directories that our entries do
-// not have. Only an import or a push brings such trees: it must write them here.
 func (d *deriver) tree(id format.ID, git format.GitID, base *format.Node) error {
 	if d.done[git] {
 		return nil
@@ -340,11 +337,47 @@ func (d *deriver) tree(id format.ID, git format.GitID, base *format.Node) error 
 		if body, err = d.c.Store.GitTreeBytes(d.ctx, d.pool, git); err != nil {
 			return err
 		}
+		if err := d.hollow(n, body); err != nil {
+			return err
+		}
 	}
 	if err := d.put("tree", git, body); err != nil {
 		return err
 	}
 	d.done[git] = true
+	return nil
+}
+
+// hollow writes the directories without a file at any depth that a received tree
+// names. They are no entries of n; git_trees has their bytes.
+func (d *deriver) hollow(n *format.Node, received []byte) error {
+	entries, err := format.ParseTree(received)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if e.Mode != format.ModeDir || d.done[e.Git] {
+			continue
+		}
+		if _, found := slices.BinarySearchFunc(n.Entries, e.Name, func(o format.Entry, name []byte) int {
+			return bytes.Compare(o.Name, name)
+		}); found {
+			continue
+		}
+		var body []byte
+		if e.Git != format.GitHash("tree", nil) {
+			if body, err = d.c.Store.GitTreeBytes(d.ctx, d.pool, e.Git); err != nil {
+				return err
+			}
+		}
+		if err := d.hollow(&format.Node{}, body); err != nil {
+			return err
+		}
+		if err := d.put("tree", e.Git, body); err != nil {
+			return err
+		}
+		d.done[e.Git] = true
+	}
 	return nil
 }
 
