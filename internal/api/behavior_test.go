@@ -34,6 +34,7 @@ var inputs = map[string]string{
 	"draft_list":         `{"repo":"$R"}`,
 	"repo_create":        `{"repo":"$R"}`,
 	"repo_get":           `{"repo":"$R"}`,
+	"repo_fork":          `{"repo":"$R","to":"ana/forked"}`,
 	"repo_rename":        `{"repo":"$R","to":"ana/moved"}`,
 	"repo_set":           `{"repo":"$R","archived":true}`,
 	"repo_delete":        `{"repo":"$R"}`,
