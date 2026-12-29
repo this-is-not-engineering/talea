@@ -112,7 +112,9 @@ func (s *Store) OpenContent(ctx context.Context, repo, pool format.RowID, conten
 	// scan, which makes it a target if it has the text.
 	found := scanning != format.RowID{}
 	if c.Size <= MaxContent {
-		if found, err = ns.inReader(r); err == nil {
+		var at int
+		at, err = ns.inReader(r)
+		if found = at >= 0; err == nil {
 			_, err = r.Seek(0, io.SeekStart)
 		}
 	}

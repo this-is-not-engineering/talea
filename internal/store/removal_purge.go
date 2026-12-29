@@ -365,7 +365,8 @@ func (s *Store) dropStrays(ctx context.Context, j *job, targets targetSet) error
 			if err != nil {
 				removed = true
 			} else {
-				removed, err = j.ns.inReader(r)
+				at, err := j.ns.inReader(r)
+				removed = at >= 0
 				r.Close()
 				if err != nil {
 					return disk(err)

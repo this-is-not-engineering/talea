@@ -140,17 +140,19 @@ func refuseText(ctx context.Context, q querier, pool, repo format.RowID, tail []
 		return err
 	}
 	var refused *RemovedError
-	for i := range ns {
-		if ns[i].find(tail) >= 0 {
-			refused = &RemovedError{Removal: from[i]}
+	m := ns.matcher()
+	if i := m.find(tail); i >= 0 {
+		refused = &RemovedError{Removal: from[i]}
+	}
+	for _, c := range changes {
+		if c.Mode == format.ModeDeleted {
+			continue
 		}
-		for _, c := range changes {
-			if c.Mode != format.ModeDeleted && ns[i].find(c.Path) >= 0 {
-				if refused == nil {
-					refused = &RemovedError{Removal: from[i]}
-				}
-				refused.Paths = append(refused.Paths, slices.Clone(c.Path))
+		if i := m.find(c.Path); i >= 0 {
+			if refused == nil {
+				refused = &RemovedError{Removal: from[i]}
 			}
+			refused.Paths = append(refused.Paths, slices.Clone(c.Path))
 		}
 	}
 	if refused != nil {
@@ -165,16 +167,11 @@ func (s *Store) refuseBytes(ctx context.Context, repo format.RowID, c *Content) 
 	if err != nil || len(ns) == 0 {
 		return err
 	}
-	for i := range ns {
-		found, err := s.searchFile(c, ns[i:i+1])
-		if err != nil {
-			return err
-		}
-		if found {
-			return &RemovedError{Removal: from[i]}
-		}
+	found, err := s.searchFile(c, ns)
+	if err == nil && found >= 0 {
+		err = &RemovedError{Removal: from[found]}
 	}
-	return nil
+	return err
 }
 
 // An account and its agents; an agent has none.

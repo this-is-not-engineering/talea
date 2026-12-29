@@ -55,30 +55,55 @@ func NewPrint(literal []byte, key [32]byte) Print {
 	return p
 }
 
-// Find says where the literal begins in b, or -1.
-func (p *Print) Find(b []byte) int {
-	n := p.Len
-	if n <= 0 || len(b) < n {
-		return -1
-	}
-	x := base(p.Key)
-	top := uint64(1) // x^(n-1)
+// rolling is the hash of every piece of n bytes of a text.
+type rolling struct {
+	n      int
+	x, top uint64 // the base, and x^(n-1)
+}
+
+func newRolling(key [32]byte, n int) rolling {
+	r := rolling{n: n, x: base(key), top: 1}
 	for range n - 1 {
-		top = mulmod(top, x)
+		r.top = mulmod(r.top, r.x)
+	}
+	return r
+}
+
+// over gives each piece of b to f, with its hash, until f says stop.
+func (r rolling) over(b []byte, f func(at int, h uint64) (more bool)) {
+	if r.n <= 0 || len(b) < r.n {
+		return
 	}
 	var h uint64
 	for i, c := range b {
-		if i >= n {
-			h = (h + modulus - mulmod(uint64(b[i-n]), top)) % modulus
+		if i >= r.n {
+			h = (h + modulus - mulmod(uint64(b[i-r.n]), r.top)) % modulus
 		}
-		h = roll(h, x, c)
-		if i >= n-1 && h == p.Roll {
-			if m := mac(p.Key, b[i-n+1:i+1]); hmac.Equal(m[:], p.Mac[:]) {
-				return i - n + 1
-			}
+		h = roll(h, r.x, c)
+		if i >= r.n-1 && !f(i-r.n+1, h) {
+			return
 		}
 	}
-	return -1
+}
+
+// is confirms a candidate with the Mac.
+func (p *Print) is(b []byte) bool {
+	m := mac(p.Key, b)
+	return hmac.Equal(m[:], p.Mac[:])
+}
+
+// Find says where the literal begins in b, or -1.
+func (p *Print) Find(b []byte) int {
+	found := -1
+	if p.Len > 0 && len(b) >= p.Len {
+		newRolling(p.Key, p.Len).over(b, func(at int, h uint64) bool {
+			if h == p.Roll && p.is(b[at:at+p.Len]) {
+				found = at
+			}
+			return found < 0
+		})
+	}
+	return found
 }
 
 // needle is one text to look for: a literal while it is known, else its print.
@@ -110,8 +135,61 @@ func (ns needles) sort() needles {
 	return ns
 }
 
-func (ns needles) in(b []byte) bool {
-	return slices.ContainsFunc(ns, func(n needle) bool { return n.find(b) >= 0 })
+func (ns needles) in(b []byte) bool { return ns.matcher().find(b) >= 0 }
+
+// matcher looks for many needles. The prints of one length and key share one
+// pass over the bytes, so that a hundred of them cost as much as one.
+type matcher struct {
+	ns     needles
+	prints []printPass
+}
+
+type printPass struct {
+	rolling
+	key    [32]byte
+	byRoll map[uint64][]int // places in ns
+}
+
+func (ns needles) matcher() *matcher {
+	m := &matcher{ns: ns}
+	for i := range ns {
+		p := ns[i].print
+		if p == nil {
+			continue
+		}
+		at := slices.IndexFunc(m.prints, func(x printPass) bool { return x.n == p.Len && x.key == p.Key })
+		if at < 0 {
+			at = len(m.prints)
+			m.prints = append(m.prints, printPass{newRolling(p.Key, p.Len), p.Key, map[uint64][]int{}})
+		}
+		m.prints[at].byRoll[p.Roll] = append(m.prints[at].byRoll[p.Roll], i)
+	}
+	return m
+}
+
+// find gives the place in ns of a needle that b holds, or -1.
+func (m *matcher) find(b []byte) int {
+	for i := range m.ns {
+		if m.ns[i].print == nil && bytes.Contains(b, m.ns[i].lit) {
+			return i
+		}
+	}
+	found := -1
+	for _, pass := range m.prints {
+		pass.over(b, func(at int, h uint64) bool {
+			for _, i := range pass.byRoll[h] {
+				if m.ns[i].print.is(b[at : at+pass.n]) {
+					found = i
+					return false
+				}
+			}
+			return true
+		})
+		if found >= 0 {
+			break
+		}
+	}
+	return found
 }
 
 // edit replaces bytes of the old text; it is what the file for a restore holds.
@@ -188,24 +266,26 @@ const maskPasses = 8
 // searchChunk is how much of a long content is in memory at a time.
 const searchChunk = 1 << 20
 
-// inReader searches a content in pieces that overlap by the longest needle.
-func (ns needles) inReader(r io.Reader) (bool, error) {
+// inReader searches a content in pieces that overlap by the longest needle. It
+// gives the place in ns of one that is there, or -1.
+func (ns needles) inReader(r io.Reader) (int, error) {
 	over := 0
 	for i := range ns {
 		over = max(over, ns[i].size()-1)
 	}
+	m := ns.matcher()
 	buf := make([]byte, over+searchChunk)
 	kept := 0
 	for {
 		n, err := io.ReadFull(r, buf[kept:])
-		if ns.in(buf[:kept+n]) {
-			return true, nil
+		if found := m.find(buf[:kept+n]); found >= 0 {
+			return found, nil
 		}
 		if err == io.EOF || err == io.ErrUnexpectedEOF {
-			return false, nil
+			return -1, nil
 		}
 		if err != nil {
-			return false, err
+			return -1, err
 		}
 		kept = copy(buf, buf[len(buf)-over:])
 	}

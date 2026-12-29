@@ -137,10 +137,11 @@ func (s *Store) contentsSince(ctx context.Context, pool format.RowID, since int6
 	return out, err
 }
 
-func (s *Store) searchFile(c *Content, ns needles) (bool, error) {
+// searchFile gives the place in ns of a needle that the content holds, or -1.
+func (s *Store) searchFile(c *Content, ns needles) (int, error) {
 	r, err := openFile(s.contentPath(c), c.Size)
 	if err != nil {
-		return false, disk(err)
+		return -1, disk(err)
 	}
 	defer r.Close()
 	found, err := ns.inReader(r)
@@ -182,7 +183,7 @@ func (s *Store) search(ctx context.Context, j *job, since int64) error {
 			if err != nil {
 				return err
 			}
-			if !found {
+			if found < 0 {
 				continue
 			}
 			kind := "content"

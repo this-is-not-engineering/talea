@@ -66,7 +66,7 @@ func (s *Store) noErasedText(ctx context.Context, sum *Summary, report func(Faul
 			if err != nil && !damage(err) { // content_bytes reports the damage
 				return err
 			}
-			if has {
+			if has >= 0 {
 				found("content " + c.ID.String())
 			}
 		}
