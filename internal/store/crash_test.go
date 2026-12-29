@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/this-is-not-engineering/talea/internal/access"
 	"github.com/this-is-not-engineering/talea/internal/db"
 	"github.com/this-is-not-engineering/talea/internal/format"
 	"github.com/this-is-not-engineering/talea/internal/taltest"
@@ -68,6 +69,9 @@ func crashStep(s *Store, point, dsn, extra string) error {
 		return err
 	case "move.in_tx", "move.committed", "move.shown":
 		return moveStep(s, extra)
+	case "fork.committed":
+		_, err := s.RepoFork(ctx, ana, format.RowID{}, RepoForkInput{Repo: "ana/r", To: "ana/copy"})
+		return err
 	case "job.done", "collect.committed", "unlink.half":
 		kind := map[string]string{"job.done": "expire", "collect.committed": "collect", "unlink.half": "unlink"}[point]
 		j, err := s.TakeJob(ctx, kind)
@@ -120,7 +124,7 @@ func sound(t *testing.T, s *Store) {
 
 func TestCrash(t *testing.T) {
 	points := []string{"content.temp_written", "content.renamed", "changeset.in_tx", "changeset.committed", "job.done",
-		"collect.committed", "unlink.half", "backup.db_copied", "backup.before_rename", "restore.contents_copied"}
+		"collect.committed", "unlink.half", "fork.committed", "backup.db_copied", "backup.before_rename", "restore.contents_copied"}
 	for _, point := range points {
 		t.Run(point, func(t *testing.T) {
 			eachBackup(t, func(t *testing.T, s *Store, dsn string) { crashAt(t, s, dsn, point) })
@@ -145,6 +149,9 @@ func crashAt(t *testing.T, s *Store, dsn, point string) {
 		must(t, s.StartJobs(ctx))
 	case "collect.committed":
 		addCollect(commit(t, s, repo, "dropped", map[string]string{"x": "dropped"}))
+	case "fork.committed":
+		owner(t, s)
+		move(t, s, repo, "refs/heads/main", kept)
 	case "unlink.half":
 		addCollect(commit(t, s, repo, "dropped", map[string]string{"x": "one", "y": "two", "z": "three"}))
 		runJobs(t, s, "collect")
@@ -193,6 +200,15 @@ func crashAt(t *testing.T, s *Store, dsn, point string) {
 		must(t, crashStep(s, point, dsn, backups))
 		if count(t, s, "changesets") != 2 {
 			t.Error("the call again did not store it")
+		}
+	case "fork.committed":
+		// A repository without a git copy: the jobs are there to make it.
+		if count(t, s, "repos") != 2 || count(t, s, "jobs") != 2 {
+			t.Fatal("the fork is not whole")
+		}
+		sound(t, s)
+		if err := crashStep(s, point, dsn, backups); !errors.Is(err, access.ErrConflict) {
+			t.Error("the call again:", err)
 		}
 	case "changeset.committed":
 		// A draft that nobody heard about. The same call gives the same one.

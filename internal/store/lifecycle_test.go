@@ -3,6 +3,7 @@ package store
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/this-is-not-engineering/talea/internal/access"
@@ -191,6 +192,79 @@ func TestPurgeRepo(t *testing.T) {
 		clean("after the collector")
 		if n := one[int](t, s, `SELECT (SELECT count(*) FROM pools) + (SELECT count(*) FROM changesets)`); n != 0 {
 			t.Error("pool or changesets stay:", n)
+		}
+	})
+}
+
+func TestRepoFork(t *testing.T) {
+	eachStore(t, func(t *testing.T, s *Store) {
+		owner(t, s)
+		made, err := s.RepoCreate(ctx, ana, format.RowID{}, RepoCreateInput{Repo: "ana/app", Visibility: "public"})
+		must(t, err)
+		first := commit(t, s, made.ID, "one", map[string]string{"a": "1"})
+		moveAll(t, s, callOf(made.ID, to("refs/heads/topic", format.ID{}, first)))
+		draft := commit(t, s, made.ID, "a draft", map[string]string{"b": "2"}, first)
+
+		fork, err := s.RepoFork(ctx, ana, format.RowID{}, RepoForkInput{Repo: "ana/app", To: "Ana/Copy"})
+		must(t, err)
+		if fork.Repo != "ana/copy" || fork.Visibility != "public" || fork.ForkedFrom != "ana/app" || fork.Mode != "normal" {
+			t.Errorf("fork = %+v", fork)
+		}
+		// created is shown, the ref waits for the git copy.
+		if fork.EventNo != 1 || one[int](t, s, `SELECT event_no FROM repos WHERE repo_id=$1`, fork.ID[:]) != 2 {
+			t.Error("events of the fork", fork.EventNo)
+		}
+		if got := one[string](t, s, `SELECT data FROM events WHERE repo_id=$1 AND event_no=1`, fork.ID[:]); got !=
+			`{"change":"created","default_branch":"refs/heads/main","forked":true,"visibility":"public"}` {
+			t.Error("event", got)
+		}
+		got := one[string](t, s, `SELECT data FROM events WHERE repo_id=$1 AND event_no=2`, fork.ID[:])
+		if !strings.HasPrefix(got, `{"ref":"refs/heads/topic","move_no":1,"old":null,"new":{"changeset_id":"`+first.String()) ||
+			!strings.HasSuffix(got, `"forced":false,"via":"fork"}`) {
+			t.Error("event", got)
+		}
+		if n := one[int](t, s, `SELECT count(*) FROM ref_rules WHERE repo_id=$1`, fork.ID[:]); n != 1 {
+			t.Error("rules of the fork:", n)
+		}
+		if n := one[int](t, s, `SELECT count(*) FROM drafts WHERE repo_id=$1 AND changeset_id=$2`, fork.ID[:], draft[:]); n != 0 {
+			t.Error("a draft went along")
+		}
+		// One base for the pool, one copy for each fork.
+		_, err = s.RepoFork(ctx, ana, format.RowID{}, RepoForkInput{Repo: "ana/copy", To: "ana/third"})
+		must(t, err)
+		if got := one[string](t, s, `SELECT count(CASE kind WHEN 'base' THEN 1 END) || ' ' ||
+			count(CASE kind WHEN 'git_copy' THEN 1 END) FROM jobs`); got != "1 2" {
+			t.Error("jobs:", got)
+		}
+
+		for what, step := range map[string]struct {
+			repo, to string
+			want     error
+		}{
+			"exists":    {"ana/app", "ana/copy", access.ErrConflict},
+			"name":      {"ana/app", "ana/x.git", format.ErrInvalid},
+			"no source": {"ana/none", "ana/x", access.ErrNotFound},
+			"no right":  {"ana/app", "nobody/x", access.ErrDenied},
+		} {
+			_, err := s.RepoFork(ctx, ana, format.RowID{}, RepoForkInput{Repo: step.repo, To: step.to})
+			if !errors.Is(err, step.want) {
+				t.Errorf("%s: %v", what, err)
+			}
+		}
+		if _, err := s.RepoFork(ctx, nil, format.RowID{}, RepoForkInput{Repo: "ana/app", To: "ana/x"}); !errors.Is(err, access.ErrDenied) {
+			t.Error("not signed in:", err)
+		}
+		pool := one[[]byte](t, s, `SELECT pool_id FROM repos WHERE repo_id=$1`, made.ID[:])
+		exec(t, s, `INSERT INTO removals (removal_id, case_id, pool_id, state, phase, whole_repo, reason, created_by, created_at)
+			VALUES ($1,$1,$2,'blocked','scan',0,'test',$3,1)`, made.ID[:], pool, ana.Principal[:])
+		if _, err := s.RepoFork(ctx, ana, format.RowID{}, RepoForkInput{Repo: "ana/app", To: "ana/x"}); !errors.Is(err, db.ErrUnavailable) {
+			t.Error("during a removal of the pool:", err)
+		}
+		exec(t, s, `DELETE FROM removals`)
+		faults, err := s.CheckRows(ctx)
+		must(t, err)
+		if len(faults) > 0 {
+			t.Error(faults)
 		}
 	})
 }

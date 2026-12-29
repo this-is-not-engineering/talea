@@ -55,6 +55,7 @@ type Copies struct {
 	touched map[format.RowID]time.Time // when a token was last noted as used
 	blocked map[string]time.Time       // who has used up unknown_ids_per_day, and until when
 	push    receiver                   // receive.go
+	bases   sync.Mutex                 // held while a base is made or old ones are deleted
 }
 
 // gitCopy is what this process knows of one copy.
@@ -291,6 +292,7 @@ func (c *Copies) KeepCurrent(ctx context.Context) {
 		if err != nil && ctx.Err() == nil {
 			c.Log.Error("look for copies that are behind", "cause", err.Error())
 		}
+		c.dropBases(ctx)
 		for _, repo := range behind {
 			c.with(ctx, repo, func(ctx context.Context, g *gitCopy) error {
 				if err := c.open(ctx, g, repo); err != nil {
@@ -413,7 +415,13 @@ func (c *Copies) build(ctx context.Context, repo format.RowID, final string, rem
 	if err := os.WriteFile(filepath.Join(tmp, "removal_no"), []byte(strconv.FormatInt(removalNo, 10)+"\n"), 0o600); err != nil {
 		return busy("%w", err)
 	}
-	pool, err := c.pool(ctx, repo)
+	info, err := c.info(ctx, repo)
+	if err != nil {
+		return err
+	}
+	pool := info.Pool
+	// A fork borrows what the base of its pool has.
+	how, not, err := c.borrow(ctx, info, dir)
 	if err != nil {
 		return err
 	}
@@ -427,14 +435,16 @@ func (c *Copies) build(ctx context.Context, repo format.RowID, final string, rem
 		want = append(want, id)
 		fmt.Fprintf(&set, "create %s %s\n", name, id)
 	}
-	if err := c.derive(ctx, repo, pool, dir, want, haveNone); err != nil {
+	if err := c.derive(ctx, repo, pool, dir, want, how); err != nil {
 		return err
 	}
 	if err := c.updateRefs(ctx, dir, set.Bytes()); err != nil {
 		return err
 	}
 	// Nothing that a ref needs may be missing.
-	if err := Run(ctx, Command{GitDir: dir, Args: []string{"rev-list", "--quiet", "--objects", "--all"}}); err != nil {
+	// What the base holds was checked when it was made.
+	if err := Run(ctx, Command{GitDir: dir, Args: []string{"rev-list", "--quiet", "--objects", "--all", "--stdin"},
+		Stdin: strings.NewReader(not)}); err != nil {
 		return err
 	}
 	fault.Point("rebuild.temp_ready")
