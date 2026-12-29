@@ -13,8 +13,6 @@ import (
 	"os/signal"
 	"syscall"
 
-	"golang.org/x/sys/unix"
-
 	"github.com/this-is-not-engineering/talea/internal/db"
 	"github.com/this-is-not-engineering/talea/internal/server"
 	"github.com/this-is-not-engineering/talea/internal/store"
@@ -160,9 +158,7 @@ func local(ctx context.Context, name string, args []string) error {
 	case "serve":
 		log := slog.New(slog.NewJSONHandler(os.Stderr, nil))
 		slog.SetDefault(log)
-		// A git program of this account cannot then read the memory of the
-		// server, where the passwords are (servers.md, "Security").
-		if err := unix.Prctl(unix.PR_SET_DUMPABLE, 0, 0, 0, 0); err != nil {
+		if err := undumpable(); err != nil {
 			return err
 		}
 		return server.Run(ctx, cfg, log, nil)
