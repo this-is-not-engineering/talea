@@ -205,19 +205,27 @@ func (s *Store) dropTreesAndContents(ctx context.Context, j *job, targets target
 			_, err := tx.ExecContext(ctx, stmt, args...)
 			return err
 		}
-		for _, id := range append(slices.Collect(maps.Keys(targets["content"])), slices.Collect(maps.Keys(targets["lfs"]))...) {
-			for _, table := range []string{"uploads", "lfs_objects"} {
-				column := "content_id"
-				if table == "lfs_objects" {
-					column = "oid"
-				}
-				if err := do(`DELETE FROM `+table+` WHERE pool_id=$1 AND `+column+`=$2`, j.pool[:], id[:]); err != nil {
+		old := append(slices.Collect(maps.Keys(targets["content"])), slices.Collect(maps.Keys(targets["lfs"]))...)
+		for _, id := range old {
+			for _, stmt := range []string{`DELETE FROM uploads WHERE pool_id=$1 AND content_id=$2`,
+				`DELETE FROM lfs_objects WHERE pool_id=$1 AND oid=$2`} {
+				if err := do(stmt, j.pool[:], id[:]); err != nil {
 					return err
 				}
 			}
+		}
+		// Also the new contents that nothing uses: the rewrite of an upload.
+		for _, value := range targets["content"] {
+			if len(value) == len(format.ID{}) {
+				old = append(old, format.ID(value))
+			}
+		}
+		for _, id := range old {
 			var name string
 			err := tx.QueryRowContext(ctx, `SELECT file_name FROM contents c WHERE pool_id=$1 AND content_id=$2
-				AND NOT EXISTS (SELECT 1 FROM changeset_files f WHERE f.pool_id=c.pool_id AND f.content_id=c.content_id)`,
+				AND NOT EXISTS (SELECT 1 FROM changeset_files f WHERE f.pool_id=c.pool_id AND f.content_id=c.content_id)
+				AND NOT EXISTS (SELECT 1 FROM uploads u WHERE u.pool_id=c.pool_id AND u.content_id=c.content_id)
+				AND NOT EXISTS (SELECT 1 FROM lfs_objects l WHERE l.pool_id=c.pool_id AND l.oid=c.content_id)`,
 				j.pool[:], id[:]).Scan(&name)
 			if errors.Is(err, sql.ErrNoRows) {
 				continue

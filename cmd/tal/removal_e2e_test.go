@@ -2,11 +2,14 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"io/fs"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -207,8 +210,32 @@ func TestRemovalEndToEnd(t *testing.T) {
 		stale := f.cloned("ana/shop")
 		before, beforeIDs := history(t, stale)
 		beforeFork, _ := history(t, f.cloned("ana/copy"))
+		// Leftovers (removal.md, test 11): an upload that nothing points at and
+		// a draft that was never landed.
+		upload, err := http.NewRequest("PUT", f.p.url+"/v1/repos/ana/shop/blobs", strings.NewReader("left "+secret+"\n"))
+		must(t, err)
+		upload.Header.Set("Authorization", "Bearer "+f.admin)
+		uploaded, err := http.DefaultClient.Do(upload)
+		must(t, err)
+		uploaded.Body.Close()
+		if uploaded.StatusCode != 200 {
+			t.Fatal(uploaded.Status)
+		}
+		must200(t, f.p.url, f.admin, "changeset_create", fmt.Sprintf(
+			`{"repo":"ana/shop","parent_id":null,"message":"draft %s","changes":[{"path":"draft","text":"%s"}]}`, secret, secret), nil)
 		if len(holds(t, f, secret)) == 0 {
 			t.Fatal("the test does not find the text where it is")
+		}
+		// A reader of the SQLite file holds up the checkpoint, not the removal.
+		if f.dsn == "sqlite" {
+			d, err := sql.Open("sqlite", filepath.Join(f.in.dataDir, "tal.db"))
+			must(t, err)
+			tx, err := d.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
+			must(t, err)
+			var n int
+			must(t, tx.QueryRow(`SELECT count(*) FROM repos`).Scan(&n))
+			release := time.AfterFunc(6*time.Second, func() { tx.Rollback(); d.Close() })
+			t.Cleanup(func() { release.Stop(); tx.Rollback(); d.Close() })
 		}
 
 		id := f.block(secret)
@@ -274,6 +301,7 @@ func TestRemovalEndToEnd(t *testing.T) {
 		if onto == nil {
 			t.Fatalf("no advice:\n%s", out)
 		}
+		f.refused(stale, []string{"removed"}, "origin", "v1:refs/tags/again") // the old tag
 		taltest.Git(t, stale, "fetch", "--quiet", "--force", "--tags", "origin")
 		taltest.Git(t, stale, "rebase", "--quiet", "--onto", onto[0], onto[1], "main")
 		f.push(stale, "origin", "HEAD:main")
@@ -287,6 +315,18 @@ func TestRemovalEndToEnd(t *testing.T) {
 		must(t, err)
 		if status != 403 || !strings.Contains(answer, `"reason":"removed"`) {
 			t.Errorf("changeset_create with the text: %d %s", status, answer)
+		}
+
+		req, err := http.NewRequest("PUT", f.p.url+"/v1/repos/ana/shop/blobs", strings.NewReader("key="+secret+"\n"))
+		must(t, err)
+		req.Header.Set("Authorization", "Bearer "+f.admin)
+		res, err := http.DefaultClient.Do(req)
+		must(t, err)
+		body, err := io.ReadAll(res.Body)
+		must(t, err)
+		res.Body.Close()
+		if res.StatusCode != 403 || !strings.Contains(string(body), `"reason":"removed"`) {
+			t.Errorf("an upload of the text: %d %s", res.StatusCode, body)
 		}
 
 		f.p.cmd.Process.Signal(syscall.SIGTERM)

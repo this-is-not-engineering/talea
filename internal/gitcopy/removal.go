@@ -43,7 +43,7 @@ func (c *Copies) Removal(ctx context.Context, j *store.Job) (time.Duration, erro
 		err = c.removalRun(ctx, w.Removal)
 	}
 	switch {
-	case errors.Is(err, store.ErrSplitting):
+	case errors.Is(err, store.ErrSplitting), errors.Is(err, store.ErrEarlier):
 		return 10 * time.Second, nil
 	case err != nil && ctx.Err() == nil:
 		// removal_get and the log show the cause, without what is removed.
@@ -520,6 +520,10 @@ func (c *Copies) removalSwap(ctx context.Context, id, repo format.RowID) error {
 		return err
 	}
 	defer release()
+	// A land that began before the switch writes objects of the old history.
+	if err := c.earlierRuns(ctx, repo); err != nil {
+		return busy("%w", err)
+	}
 	return c.with(ctx, repo, func(ctx context.Context, g *gitCopy) error {
 		ctx = context.WithValue(ctx, heldKey{}, true)
 		epoch, err := c.Store.Epoch(ctx, repo, c.Server)
@@ -547,8 +551,13 @@ func (c *Copies) removalSwap(ctx context.Context, id, repo format.RowID) error {
 		}
 		g.set("", 0)
 		g.head = ""
-		final := c.path(repo, epoch)
-		if err := os.RemoveAll(final); err != nil {
+		// Moved aside, not deleted: a land may write into it now. The purge
+		// deletes it.
+		final, aside := c.path(repo, epoch), c.path(repo, epoch)+".old"
+		if err := os.RemoveAll(aside); err != nil {
+			return busy("%w", err)
+		}
+		if err := os.Rename(final, aside); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return busy("%w", err)
 		}
 		if err := os.Rename(work, final); err != nil {

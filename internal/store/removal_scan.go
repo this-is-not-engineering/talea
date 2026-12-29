@@ -8,10 +8,12 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"maps"
 	"slices"
 	"strings"
 
+	"github.com/this-is-not-engineering/talea/internal/db"
 	"github.com/this-is-not-engineering/talea/internal/fault"
 	"github.com/this-is-not-engineering/talea/internal/format"
 )
@@ -454,6 +456,9 @@ func (s *Store) reachedBy(ctx context.Context, repo format.RowID, g *graph) (map
 	return out, err
 }
 
+// ErrEarlier says that another removal of the pool runs first.
+var ErrEarlier = fmt.Errorf("%w: an earlier removal of the pool runs first", db.ErrUnavailable)
+
 // RemovalScan is the job removal_scan. It gives the repositories that have no
 // affected changeset, and the git ids that their copies must not have before
 // they open again.
@@ -461,6 +466,18 @@ func (s *Store) RemovalScan(ctx context.Context, id format.RowID) (clean []forma
 	j, err := s.loadJob(ctx, id)
 	if err != nil || !j.open() || j.phase != "scan" {
 		return nil, nil, err
+	}
+	// A restore runs its files one after the other: each rewrites what the one
+	// before it left.
+	if j.state == "running" {
+		var earlier int
+		if err := s.db.Read.QueryRowContext(ctx, `SELECT count(*) FROM removals WHERE pool_id=$1 AND state='running'
+			AND (started_at<$2 OR started_at=$2 AND removal_id<$3)`, j.pool[:], j.startedAt.Int64, j.id[:]).Scan(&earlier); err != nil {
+			return nil, nil, err
+		}
+		if earlier > 0 {
+			return nil, nil, ErrEarlier
+		}
 	}
 	start := now() - scanSlack
 	if err := s.search(ctx, j, 0); err != nil {
