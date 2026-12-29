@@ -466,7 +466,8 @@ func (s *Store) ShowEvents(ctx context.Context, repo format.RowID, epoch, last i
 }
 
 // ExpireEvents is the job events_expire: it deletes the events that are older
-// than 90 days and shown, by their number, so that what stays has no gap.
+// than 90 days and shown, by their number, so that what stays has no gap. The
+// last one of a repository stays: the row rule event_last asks for it.
 func (s *Store) ExpireEvents(ctx context.Context) error {
 	return s.update(ctx, func(tx *sql.Tx) error {
 		t, err := s.clock(ctx, tx)
@@ -483,7 +484,7 @@ func (s *Store) ExpireEvents(ctx context.Context) error {
 			}
 			return err
 		}, `SELECT e.repo_id, max(e.event_no) FROM events e JOIN repos r ON r.repo_id=e.repo_id
-			WHERE e.created_at<$1 AND e.event_no<=r.event_shown GROUP BY e.repo_id`, t-eventsKept.Microseconds()); err != nil {
+			WHERE e.created_at<$1 AND e.event_no<=r.event_shown AND e.event_no<r.event_no GROUP BY e.repo_id`, t-eventsKept.Microseconds()); err != nil {
 			return err
 		}
 		for repo, no := range upTo {
