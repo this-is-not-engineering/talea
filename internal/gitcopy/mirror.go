@@ -30,6 +30,8 @@ const (
 	maxPushSaid = 1 << 20
 )
 
+var lfsTotal = otherTimeout // of the LFS uploads of one run; a test makes it short
+
 // divergedRef is a ref of the forge that somebody else wrote. "" is an absent
 // ref.
 type divergedRef struct {
@@ -160,11 +162,11 @@ func (x *importRun) mirrorRun(ctx context.Context, repo *store.Repo, overwrite [
 	if x.dir, err = x.Open(ctx, x.j.Repo); err != nil {
 		return 0, err
 	}
-	if err := x.sendObjects(ctx, repo, refs, here); err != nil {
+	refs, refused, err := x.sendObjects(ctx, repo, refs, here)
+	if err != nil {
 		return 0, err
 	}
 	var diverged []divergedRef
-	var refused []refusedRef
 	// A second round for what changed on the forge between the two questions.
 	for round := 0; len(refs) > 0; round++ {
 		found, err := x.forgeRefs(ctx)
@@ -268,36 +270,92 @@ func (x *importRun) push(ctx context.Context, list []pushRef) (stale []pushRef, 
 }
 
 // sendObjects uploads the LFS objects that the new changesets point to: the
-// forge refuses a push without them (step 4).
-func (x *importRun) sendObjects(ctx context.Context, repo *store.Repo, refs []*store.MirrorRef, here map[string]store.RefNow) error {
+// forge refuses a push without them (step 4). It gives the refs to push; those
+// that reach an object which the forge did not take are in held.
+func (x *importRun) sendObjects(ctx context.Context, repo *store.Repo, refs []*store.MirrorRef, here map[string]store.RefNow) (push []*store.MirrorRef, held []refusedRef, err error) {
 	has, err := x.Store.HasObjects(ctx, x.j.Repo)
 	if err != nil || !has {
-		return err
+		return refs, nil, err
 	}
-	// git walks what the new values reach and the forge did not have.
-	var in bytes.Buffer
+	// What the forge had is not walked.
+	var wants, had []string
 	moved := map[string]bool{}
 	for _, m := range refs {
 		moved[m.Ref] = true
 		if m.Want != "" {
-			fmt.Fprintln(&in, m.Want)
+			wants = append(wants, m.Want)
 		}
 		if x.follow.PushedMove > 0 && m.Expect != "" {
-			fmt.Fprintln(&in, "^"+m.Expect)
+			had = append(had, "^"+m.Expect)
 		}
 	}
 	if x.follow.PushedMove > 0 {
 		for name, h := range here {
 			if !moved[name] {
-				fmt.Fprintln(&in, "^"+h.Git.String())
+				had = append(had, "^"+h.Git.String())
 			}
 		}
 	}
+	list, err := x.pointed(ctx, append(slices.Clip(wants), had...))
+	if err != nil || len(list) == 0 {
+		return refs, nil, err
+	}
+	// The .lfsconfig of the default branch can name another server.
+	var head []sourceRef
+	if h, ok := here[repo.DefaultBranch]; ok {
+		head = []sourceRef{{repo.DefaultBranch, h.Git}}
+	}
+	forge, err := x.lfsSource(ctx, head)
+	if err != nil || forge == nil {
+		return refs, nil, err
+	}
+	defer forge.http.CloseIdleConnections()
+	// The limit on silence alone would let a slow forge hold the job worker.
+	upload, stop := context.WithTimeout(ctx, lfsTotal)
+	defer stop()
+	no := map[format.ID]string{} // the objects that the forge did not take
+	// shortcut: one upload at a time; eight, as for a download, if mirrors with
+	// many objects are slow.
+	for some := range slices.Chunk(list, lfsAsk) {
+		if err := forge.send(upload, some, no); err != nil {
+			if ctx.Err() == nil && upload.Err() != nil {
+				err = failure("limit", "the LFS uploads took more than %s", lfsTotal)
+			}
+			return nil, nil, err
+		}
+	}
+	if len(no) == 0 {
+		return refs, nil, nil
+	}
+	for _, m := range refs {
+		if m.Want == "" {
+			push = append(push, m)
+			continue
+		}
+		objects, err := x.pointed(ctx, append([]string{m.Want}, had...))
+		if err != nil {
+			return nil, nil, err
+		}
+		i := slices.IndexFunc(objects, func(o store.MissingObject) bool { return no[o.OID] != "" })
+		if i < 0 {
+			push = append(push, m)
+			had = append(had, "^"+m.Want) // the next walk ends here
+			continue
+		}
+		held = append(held, refusedRef{m.Ref, fmt.Sprintf("LFS object %s: %s", objects[i].OID, no[objects[i].OID])})
+	}
+	return push, held, nil
+}
+
+// pointed gives the LFS objects that are named by pointers which git reaches
+// from revs; "^id" ends the walk there.
+func (x *importRun) pointed(ctx context.Context, revs []string) ([]store.MissingObject, error) {
+	in := strings.NewReader(strings.Join(revs, "\n") + "\n")
 	var out bytes.Buffer
 	if err := Run(ctx, Command{GitDir: x.dir, Args: []string{"rev-list", "--objects", "--no-object-names",
-		"--filter=blob:limit=1024", "--ignore-missing", "--stdin"}, Stdin: &in, Stdout: &out, MaxOutput: maxReached,
+		"--filter=blob:limit=1024", "--ignore-missing", "--stdin"}, Stdin: in, Stdout: &out, MaxOutput: maxReached,
 		Timeout: otherTimeout}); err != nil {
-		return err
+		return nil, err
 	}
 	var ids []format.GitID
 	for line := range strings.Lines(out.String()) {
@@ -311,7 +369,7 @@ func (x *importRun) sendObjects(ctx context.Context, repo *store.Repo, refs []*s
 	for some := range slices.Chunk(ids, pointerIDs) {
 		objects, err := x.Store.PointedObjects(ctx, x.j.Repo, some)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		for _, o := range objects {
 			if !seen[o.OID] {
@@ -320,30 +378,10 @@ func (x *importRun) sendObjects(ctx context.Context, repo *store.Repo, refs []*s
 			}
 		}
 	}
-	if len(list) == 0 {
-		return nil
-	}
-	// The .lfsconfig of the default branch can name another server.
-	var head []sourceRef
-	if h, ok := here[repo.DefaultBranch]; ok {
-		head = []sourceRef{{repo.DefaultBranch, h.Git}}
-	}
-	forge, err := x.lfsSource(ctx, head)
-	if err != nil || forge == nil {
-		return err
-	}
-	defer forge.http.CloseIdleConnections()
-	// shortcut: one upload at a time; eight, as for a download, if mirrors with
-	// many objects are slow.
-	for some := range slices.Chunk(list, lfsAsk) {
-		if err := forge.send(ctx, some); err != nil {
-			return err
-		}
-	}
-	return nil
+	return list, nil
 }
 
-// refusedBy is the reason for an HTTP status of the forge's LFS server.
+// refusedBy is the reason for an HTTP status of the batch API of the forge.
 func refusedBy(status int) error {
 	switch {
 	case status >= 200 && status < 300:
@@ -356,70 +394,114 @@ func refusedBy(status int) error {
 	return failure("refused", "the LFS server of the forge answered %d", status)
 }
 
-// send uploads the objects of one batch that the forge does not have.
-func (s *lfsSource) send(ctx context.Context, list []store.MissingObject) error {
+// isRefused is err if the forge refused one thing, which leaves the rest.
+func isRefused(err error) (*problem, bool) {
+	var p *problem
+	return p, errors.As(err, &p) && p.Reason == "refused"
+}
+
+// send uploads the objects of one batch that the forge does not have. Those
+// that it does not take go into no, with why.
+func (s *lfsSource) send(ctx context.Context, list []store.MissingObject, no map[format.ID]string) error {
 	answer, status, err := s.ask(ctx, "upload", list)
+	if err == nil {
+		err = refusedBy(status)
+	}
+	if p, ok := isRefused(err); ok {
+		for _, o := range list {
+			no[o.OID] = p.Text
+		}
+		return nil
+	}
 	if err != nil {
 		return err
 	}
-	if err := refusedBy(status); err != nil {
-		return err
-	}
-	byID := map[string]store.MissingObject{}
-	for _, o := range list {
-		byID[o.OID.String()] = o
-	}
+	byID := map[string]lfsAnswer{}
 	for _, a := range answer {
-		o, ok := byID[a.OID]
+		byID[a.OID] = a
+	}
+	for _, o := range list {
+		a, ok := byID[o.OID.String()]
 		switch {
 		case !ok:
-			continue
+			no[o.OID] = "the forge did not answer for it"
 		case a.Error != nil:
-			return failure("refused", "LFS object %s: %s", o.OID, s.x.safe(a.Error.Message))
-		}
-		upload, ok := a.Actions["upload"]
-		if !ok {
-			continue // the forge has it
-		}
-		file, size, err := s.x.Store.OpenContent(ctx, s.x.j.Repo, s.pool, o.OID)
-		if errors.Is(err, store.ErrBlocked) {
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		err = s.upload(ctx, "PUT", upload, "application/octet-stream", file, size)
-		file.Close()
-		if err != nil {
-			return err
-		}
-		if verify, ok := a.Actions["verify"]; ok {
-			body, err := json.Marshal(lfsObject{a.OID, size})
-			if err != nil {
-				return err
-			}
-			if err := s.upload(ctx, "POST", verify, lfsType, bytes.NewReader(body), int64(len(body))); err != nil {
-				return err
+			no[o.OID] = s.x.safe(a.Error.Message)
+		default:
+			if err := s.put(ctx, o, a); err != nil {
+				p, ok := isRefused(err)
+				if !ok {
+					return err
+				}
+				no[o.OID] = p.Text
 			}
 		}
 	}
 	return nil
 }
 
-// upload sends one body to a link of the forge.
-func (s *lfsSource) upload(ctx context.Context, method string, link lfsAction, kind string, body io.Reader, size int64) error {
+// put uploads one object, if the forge asks for it.
+func (s *lfsSource) put(ctx context.Context, o store.MissingObject, a lfsAnswer) error {
+	link, ok := a.Actions["upload"]
+	if !ok {
+		return nil // the forge has it
+	}
+	var size int64
+	open := func() (io.ReadCloser, error) {
+		file, n, err := s.x.Store.OpenContent(ctx, s.x.j.Repo, s.pool, o.OID)
+		size = n
+		return file, err
+	}
+	// For the size; upload opens its own.
+	file, err := open()
+	if errors.Is(err, store.ErrBlocked) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	file.Close()
+	if err := s.upload(ctx, "PUT", link, "application/octet-stream", size, open); err != nil {
+		return err
+	}
+	verify, ok := a.Actions["verify"]
+	if !ok {
+		return nil
+	}
+	body, err := json.Marshal(lfsObject{a.OID, size})
+	if err != nil {
+		return err
+	}
+	return s.upload(ctx, "POST", verify, lfsType, int64(len(body)),
+		func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(body)), nil })
+}
+
+// upload sends one body to a link of the forge. open gives the body from its
+// start, again after a redirect.
+func (s *lfsSource) upload(ctx context.Context, method string, link lfsAction, kind string, size int64, open func() (io.ReadCloser, error)) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	// A forge that stops taking is cut.
 	quietly := time.AfterFunc(quiet, cancel)
 	defer quietly.Stop()
-	var send io.Reader = http.NoBody
-	if size > 0 {
-		send = &alive{body, quietly}
-	}
-	r, err := http.NewRequestWithContext(ctx, method, link.Href, send)
+	r, err := http.NewRequestWithContext(ctx, method, link.Href, http.NoBody)
 	if err != nil || r.URL.Scheme != "https" {
 		return failure("refused", "the LFS server of the forge gave a link that is not https")
+	}
+	if size > 0 {
+		r.GetBody = func() (io.ReadCloser, error) {
+			body, err := open()
+			if err != nil {
+				return nil, err
+			}
+			return struct {
+				io.Reader
+				io.Closer
+			}{&alive{body, quietly}, body}, nil
+		}
+		if r.Body, err = r.GetBody(); err != nil {
+			return err
+		}
 	}
 	r.ContentLength = size
 	r.Header.Set("Content-Type", kind)
@@ -432,10 +514,22 @@ func (s *lfsSource) upload(ctx context.Context, method string, link lfsAction, k
 	s.credential(r.Header, r.URL.Host)
 	res, err := s.http.Do(r)
 	if err != nil {
-		return refusedBy(0)
+		return noAnswer(err)
 	}
 	res.Body.Close()
+	// A link is signed for a time: its 401 or 403 says nothing about the credential.
+	if res.StatusCode == http.StatusUnauthorized || res.StatusCode == http.StatusForbidden {
+		return failure("refused", "the LFS server of the forge answered %d to a link", res.StatusCode)
+	}
 	return refusedBy(res.StatusCode)
+}
+
+// noAnswer is the reason for a request of an upload that got no answer.
+func noAnswer(err error) error {
+	if errors.Is(err, ErrAddress) {
+		return failure("address", "the LFS server of the forge is at an address that is not allowed")
+	}
+	return refusedBy(0)
 }
 
 // switchJob is the work of the job of follow_switch. Each try starts at step 1.
@@ -473,6 +567,10 @@ func (im *Importer) switchJob(ctx context.Context, j *store.Job) (time.Duration,
 	stopped := failure("stopped", "the follow was stopped during the switch")
 	if f.State != "switching" {
 		return giveUp(stopped)
+	}
+	// repo_set can archive it during a switch; no step works then.
+	if repo.Mode == "archived" {
+		return giveUp(failure("denied", "the repository is archived"))
 	}
 	x, err := im.following(ctx, j, f)
 	if err != nil {
@@ -586,6 +684,7 @@ func (x *importRun) switched(ctx context.Context, repo *store.Repo, moveNo int64
 	if err != nil {
 		return err
 	}
+	fault.Point("follow.compared")
 	err = x.Store.SwitchDone(ctx, x.j, caller.Principal, x.follow.CreatedAt, x.epoch, moveNo, p, skipped)
 	if errors.Is(err, store.ErrStillWritten) {
 		return failure(reason, "%v", err)

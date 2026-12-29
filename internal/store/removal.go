@@ -1063,6 +1063,10 @@ func (s *Store) begin(ctx context.Context, tx *sql.Tx, r *removalRow, by *format
 		return err
 	}
 	for _, x := range repos {
+		// A removal writes no ref_moves: the next mirror run has to compare every ref.
+		if _, err := tx.ExecContext(ctx, `UPDATE follows SET pushed_move=0 WHERE repo_id=$1`, x.repo[:]); err != nil {
+			return err
+		}
 		res, err := tx.ExecContext(ctx, `UPDATE follows SET state='stopped', problem=$1 WHERE repo_id=$2 AND state<>'stopped'`,
 			`{"reason":"removal"}`, x.repo[:])
 		if err != nil {

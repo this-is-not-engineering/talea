@@ -269,11 +269,17 @@ type importRun struct {
 	follow  *store.FollowRow // nil: an import
 }
 
+// busyPause is the pause of a job whose repository has another one running.
+const busyPause = 5 * time.Second
+
 // Run is the work of the job of one import or follow (store.RunJob). An error
 // puts the job back; every other end is written into the row.
 func (im *Importer) Run(ctx context.Context, j *store.Job) (time.Duration, error) {
 	mu, _ := im.runs.LoadOrStore(j.Repo, &sync.Mutex{})
-	mu.(*sync.Mutex).Lock()
+	// A job that waited here would hold a worker: it goes back.
+	if !mu.(*sync.Mutex).TryLock() {
+		return busyPause, nil
+	}
 	defer mu.(*sync.Mutex).Unlock()
 	switch j.Kind {
 	case "follow":
@@ -827,7 +833,11 @@ func (x *importRun) prepare(ctx context.Context) error {
 	}
 	// What another import or follow left is not of this source: its objects would
 	// count as sent to this repository.
-	mark, run := filepath.Join(x.staging, "tal-run"), strconv.FormatInt(x.row.StartedAt, 10)
+	at := x.row.StartedAt
+	if x.follow != nil {
+		at = x.follow.CreatedAt // the row of a follow has no start
+	}
+	mark, run := filepath.Join(x.staging, "tal-run"), strconv.FormatInt(at, 10)
 	if had, err := os.ReadFile(mark); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return unavailable(err)
 	} else if string(had) != run {

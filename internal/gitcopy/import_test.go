@@ -782,4 +782,12 @@ func TestPrepareStaging(t *testing.T) {
 	prepare(true)
 	x.row.StartedAt = 2
 	prepare(false)
+
+	// The row of a follow has no start: follow_stop and follow_start of another
+	// source must not find the pack of the old one.
+	x.row.StartedAt, x.follow = 0, &store.FollowRow{CreatedAt: 3}
+	prepare(false)
+	prepare(true)
+	x.follow.CreatedAt = 4
+	prepare(false)
 }

@@ -40,15 +40,16 @@ ON CONFLICT (repo_id, changeset_id, name) DO UPDATE SET
 WHERE checks.state = 'fail'
 RETURNING state`
 
-// No row means that another runner has the job. A fail of a runner is not
-// turned into a pass by one that lost the job before it.
+// No row means that another runner has the job. A runner's fail of a job that
+// was lost once is turned into a pass only by that runner: the table does not
+// keep who lost it.
 const reportCheck = insertCheck + `VALUES ($1,$2,$3,$4,$5,$6,NULL,$7,NULL,0,0,$8,$7)
 ON CONFLICT (repo_id, changeset_id, name) DO UPDATE SET
   state = excluded.state, output = excluded.output, lease_until = 0,
   reported_by = excluded.reported_by, updated_at = excluded.updated_at
 WHERE (checks.state <> 'running' OR checks.lease_until <= $7 OR checks.claimed_by = $9)
   AND NOT (checks.state = 'fail' AND excluded.state = 'pass'
-    AND checks.claimed_by IS NOT NULL AND checks.claimed_by IS DISTINCT FROM $9)
+    AND checks.reported_by IS NOT NULL AND checks.attempts >= 2 AND checks.claimed_by IS DISTINCT FROM $9)
 RETURNING state`
 
 // lockChecks takes the repository row, as moveRefs does, so that a result and a

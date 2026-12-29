@@ -138,6 +138,10 @@ func (x *importRun) lfsSource(ctx context.Context, take []sourceRef) (*lfsSource
 			ForceAttemptHTTP2:     true,
 		},
 		CheckRedirect: func(next *http.Request, via []*http.Request) error {
+			// 301, 302 and 303 would turn an upload into a GET, whose 200 says nothing.
+			if next.Method != via[0].Method {
+				return http.ErrUseLastResponse
+			}
 			if len(via) > lfsRedirects || next.URL.Scheme != "https" {
 				return errors.New("a redirect that is not followed")
 			}
@@ -185,6 +189,10 @@ func (s *lfsSource) ask(ctx context.Context, operation string, list []store.Miss
 	s.credential(r.Header, r.URL.Host)
 	res, err := s.http.Do(r)
 	if err != nil {
+		// A download is listed as missing; an upload says why.
+		if operation == "upload" && errors.Is(err, ErrAddress) {
+			return nil, 0, noAnswer(err)
+		}
 		return nil, 0, ctx.Err()
 	}
 	defer res.Body.Close()

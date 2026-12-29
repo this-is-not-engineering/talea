@@ -21,6 +21,9 @@ import (
 	"github.com/this-is-not-engineering/talea/internal/format"
 )
 
+// maxOverwrite is how many refs one follow_run may replace.
+const maxOverwrite = 1000
+
 // MirrorJobKey and SwitchJobKey are the keys of the jobs of a repository.
 func MirrorJobKey(repo format.RowID) string { return "mirror/" + repo.String() }
 func SwitchJobKey(repo format.RowID) string { return "follow_switch/" + repo.String() }
@@ -62,7 +65,16 @@ func (s *Store) mirrorRun(ctx context.Context, tx *sql.Tx, repo repoRow, f Follo
 	case repo.Mode != "normal" && repo.Mode != "archived":
 		return fmt.Errorf("%w: the repository is %s", access.ErrConflict, repo.Mode)
 	}
+	// One query for each, inside the write transaction.
+	if len(overwrite) > maxOverwrite {
+		return fmt.Errorf("%w: overwrite has at most %d refs", format.ErrInvalid, maxOverwrite)
+	}
+	seen := map[string]bool{}
 	for _, o := range overwrite {
+		if seen[o.Ref] {
+			return fmt.Errorf("%w: overwrite names %s twice", format.ErrInvalid, o.Ref)
+		}
+		seen[o.Ref] = true
 		var git format.GitID
 		if !strings.HasPrefix(o.Ref, "refs/heads/") && !strings.HasPrefix(o.Ref, "refs/tags/") || format.CheckRefName(o.Ref) != nil ||
 			o.Found != "" && git.UnmarshalText([]byte(o.Found)) != nil {

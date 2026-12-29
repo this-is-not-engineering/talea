@@ -12,15 +12,18 @@ import (
 	"math"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/this-is-not-engineering/talea/internal/access"
+	"github.com/this-is-not-engineering/talea/internal/db"
 	"github.com/this-is-not-engineering/talea/internal/fault"
 	"github.com/this-is-not-engineering/talea/internal/format"
 	"github.com/this-is-not-engineering/talea/internal/store"
@@ -232,6 +235,12 @@ func TestMirror(t *testing.T) {
 			{Ref: "refs/heads/back", Found: "main"}, {Ref: "refs/heads/..", Found: ""}} {
 			if err := run(o); !errors.Is(err, format.ErrInvalid) {
 				t.Errorf("overwrite %+v: %v", o, err)
+			}
+		}
+		same := store.Overwrite{Ref: "refs/heads/back", Found: theirs}
+		for _, many := range [][]store.Overwrite{slices.Repeat([]store.Overwrite{same}, 2), slices.Repeat([]store.Overwrite{same}, 1001)} {
+			if err := run(many...); !errors.Is(err, format.ErrInvalid) {
+				t.Errorf("overwrite of %d equal refs: %v", len(many), err)
 			}
 		}
 		// An old value is no leave to overwrite.
@@ -525,4 +534,357 @@ func TestMirrorLFS(t *testing.T) {
 		}
 		e.matches(forge, "ana/app")
 	})
+}
+
+// removed runs the removal of a text from a repository to its end.
+func (e *served) removed(name, text string) {
+	e.t.Helper()
+	r, err := e.s.RemovalCreate(bg, e.ana, store.RemovalCreateInput{Repo: name,
+		Literals: []store.RemovalLiteral{{Find: text}}})
+	e.must(err)
+	jobs := func(until string) store.RemovalGetOutput {
+		e.t.Helper()
+		for range 100 {
+			out, err := e.s.RemovalGet(bg, e.ana, store.RemovalRef{RemovalID: r.RemovalID})
+			e.must(err)
+			if out.State == until || out.Phase == until {
+				return out
+			}
+			e.exec(`UPDATE jobs SET run_after=0, lease_until=0 WHERE kind IN ('removal_scan','removal_run')`)
+			j, err := e.s.TakeJob(bg, RemovalKinds...)
+			e.must(err)
+			if j == nil {
+				e.t.Fatalf("no job of a removal: %+v", out.Removal)
+			}
+			e.must(e.s.RunJob(bg, j, e.c.Removal))
+		}
+		e.t.Fatal("the removal does not end")
+		return store.RemovalGetOutput{}
+	}
+	plan := jobs("ready")
+	_, err = e.s.RemovalStart(bg, e.ana, store.RemovalStartInput{RemovalID: r.RemovalID, PlanID: *plan.PlanID})
+	e.must(err)
+	jobs("done")
+}
+
+// A removal gives the commits new ids and writes no move: the mirror has to say
+// that the forge still has the old ones, and overwrite replaces them.
+func TestMirrorAfterRemoval(t *testing.T) {
+	eachServed(t, func(t *testing.T, e *served) {
+		secret := "not-a-secret " + oidOf("of this test")
+		r := newRemote(t)
+		r.password = "s3cret-password"
+		forge := emptyForge(t, r, "forge.git")
+		source := t.TempDir()
+		taltest.Git(t, source, "init", "-q", "-b", "main")
+		e.must(os.WriteFile(filepath.Join(source, "key"), []byte(secret+"\n"), 0o600))
+		taltest.Git(t, source, "add", "-A")
+		taltest.Git(t, source, "commit", "-q", "-m", "a key")
+		repo := e.repo("ana/app")
+		im := e.importer(r.host())
+		e.bundle(im, "ana/app", repo, source)
+		e.wantDone(im, "ana/app")
+		e.mirrorStart("ana/app", r.URL+"/forge.git", r.password)
+		wantFollow(t, e.mirrored(im, "ana/app"), "running", "")
+		old := trimmed(t, forge, "rev-parse", "main")
+
+		e.removed("ana/app", secret)
+		wantFollow(t, e.follow("ana/app"), "stopped", "removal")
+		_, err := e.s.FollowRun(bg, e.ana, store.FollowRunInput{Repo: "ana/app"})
+		e.must(err)
+		f := e.mirrored(im, "ana/app")
+		wantFollow(t, f, "failing", "diverged")
+		p := problemOf(t, f)
+		if len(p.Diverged) != 1 || p.Diverged[0].Ref != "refs/heads/main" || p.Diverged[0].Found != old {
+			t.Fatalf("diverged: %s", f.Problem)
+		}
+		_, err = e.s.FollowRun(bg, e.ana, store.FollowRunInput{Repo: "ana/app",
+			Overwrite: []store.Overwrite{{Ref: "refs/heads/main", Found: old}}})
+		e.must(err)
+		wantFollow(t, e.mirrored(im, "ana/app"), "running", "")
+		e.matches(forge, "ana/app")
+		if trimmed(t, forge, "rev-parse", "main") == old {
+			t.Error("the forge still has the old commit")
+		}
+	})
+}
+
+// A forge that does not take an object holds back the refs that reach it, and
+// no other; and nothing counts as uploaded that did not arrive.
+func TestMirrorLFSRefused(t *testing.T) {
+	eachServed(t, func(t *testing.T, e *served) {
+		r := newRemote(t)
+		r.password = "s3cret-password"
+		forge := emptyForge(t, r, "forge.git")
+		var mu sync.Mutex
+		var mode, got string
+		release := make(chan struct{})
+		git := r.Config.Handler
+		r.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
+			mu.Lock()
+			now := mode
+			mu.Unlock()
+			switch {
+			case strings.HasSuffix(q.URL.Path, "/info/lfs/objects/batch"):
+				if now == "batch" {
+					w.WriteHeader(404)
+					return
+				}
+				var in struct{ Objects []lfsObject }
+				json.NewDecoder(q.Body).Decode(&in)
+				out := []lfsAnswer{}
+				for _, o := range in.Objects {
+					a := lfsAnswer{lfsObject: o, Actions: map[string]lfsAction{"upload": {Href: r.URL + "/lfs/put"}}}
+					switch now {
+					case "error":
+						a.Actions, a.Error = nil, &lfsFault{422, "no"}
+					case "silent":
+						continue
+					case "private":
+						a.Actions["upload"] = lfsAction{Href: "https://127.0.0.2/x"}
+					case "verify":
+						a.Actions["verify"] = lfsAction{Href: r.URL + "/lfs/verify"}
+					}
+					out = append(out, a)
+				}
+				json.NewEncoder(w).Encode(map[string]any{"objects": out})
+			case q.URL.Path == "/lfs/put":
+				switch now {
+				case "forbidden":
+					w.WriteHeader(403)
+				case "found":
+					http.Redirect(w, q, "/lfs/elsewhere", http.StatusFound)
+				case "temporary":
+					http.Redirect(w, q, "/lfs/again", http.StatusTemporaryRedirect)
+				case "slow":
+					select {
+					case <-release:
+					case <-q.Context().Done():
+					}
+				}
+			case q.URL.Path == "/lfs/again":
+				body, _ := io.ReadAll(q.Body)
+				mu.Lock()
+				got = string(body)
+				mu.Unlock()
+			case q.URL.Path == "/lfs/verify":
+				w.WriteHeader(403)
+			case strings.HasPrefix(q.URL.Path, "/lfs/"):
+			default:
+				git.ServeHTTP(w, q)
+			}
+		})
+		defer close(release)
+
+		const data, more = "bytes of a large file", "bytes of another one"
+		source := t.TempDir()
+		taltest.Git(t, source, "init", "-q", "-b", "main")
+		write := func(name, text string) {
+			t.Helper()
+			e.must(os.WriteFile(filepath.Join(source, name), []byte(text), 0o600))
+			taltest.Git(t, source, "add", "-A")
+			taltest.Git(t, source, "commit", "-q", "-m", name)
+		}
+		write("plain", "plain\n")
+		taltest.Git(t, source, "checkout", "-q", "-b", "large")
+		write("a", pointerFor(data))
+		taltest.Git(t, source, "checkout", "-q", "-b", "larger")
+		write("b", pointerFor(more))
+		repo := e.repo("ana/app")
+		im := e.importer(r.host())
+		e.bundle(im, "ana/app", repo, source)
+		e.wantDone(im, "ana/app")
+		for _, d := range []string{data, more} {
+			cleanup, err := e.s.PutObject(bg, repo, e.ana.Principal, format.ID(sha256.Sum256([]byte(d))), strings.NewReader(d), int64(len(d)))
+			e.must(err)
+			cleanup()
+		}
+		e.mirrorStart("ana/app", r.URL+"/forge.git", r.password)
+		set := func(m string) {
+			mu.Lock()
+			mode = m
+			mu.Unlock()
+		}
+		run := func(m string) store.Follow {
+			t.Helper()
+			set(m)
+			return e.mirrored(im, "ana/app")
+		}
+		onForge := func() string { return taltest.Git(t, forge, "for-each-ref", "--format=%(refname:short)") }
+
+		for _, m := range []string{"error", "silent", "batch", "forbidden", "verify", "found"} {
+			f := run(m)
+			wantFollow(t, f, "failing", "refused")
+			p := problemOf(t, f)
+			slices.SortFunc(p.Refused, func(a, b refusedRef) int { return strings.Compare(a.Ref, b.Ref) })
+			if len(p.Refused) != 2 || p.Refused[0].Ref != "refs/heads/large" || p.Refused[1].Ref != "refs/heads/larger" {
+				t.Fatalf("%s: %s", m, f.Problem)
+			}
+			if got := onForge(); got != "main\n" {
+				t.Fatalf("%s: the forge has %q", m, got)
+			}
+		}
+
+		short := lfsTotal
+		lfsTotal = 300 * time.Millisecond
+		t.Cleanup(func() { lfsTotal = short })
+		wantFollow(t, run("slow"), "failing", "limit")
+		lfsTotal = short
+
+		wantFollow(t, run("private"), "stopped", "address")
+		set("temporary")
+		_, err := e.s.FollowRun(bg, e.ana, store.FollowRunInput{Repo: "ana/app"})
+		e.must(err)
+		wantFollow(t, e.mirrored(im, "ana/app"), "running", "")
+		if got != data && got != more {
+			t.Errorf("after the redirect the forge got %q", got)
+		}
+		e.matches(forge, "ana/app")
+
+		// Later: what the forge had is not walked again, and a new ref that does
+		// not reach the refused object arrives.
+		e.move("ana/app", "refs/heads/copy", "refs/heads/large")
+		e.move("ana/app", "refs/heads/plain", "refs/heads/main")
+		wantFollow(t, run("error"), "running", "")
+		e.matches(forge, "ana/app")
+	})
+}
+
+// repo_set archived is accepted during a switch: the switch gives up, and the
+// follow can be stopped.
+func TestSwitchArchived(t *testing.T) {
+	eachServed(t, func(t *testing.T, e *served) {
+		r := newRemote(t)
+		r.password = "s3cret-password"
+		emptyForge(t, r, "forge.git")
+		e.repo("ana/app")
+		im := e.importer(r.host())
+		e.mirrorStart("ana/app", r.URL+"/forge.git", r.password)
+		_, _, err := e.s.FollowSwitch(bg, e.ana, store.FollowSwitchInput{Repo: "ana/app", Direction: "in"}, credentialKeyForTest)
+		e.must(err)
+		yes := true
+		_, err = e.s.RepoSet(bg, e.ana, store.RepoSetInput{Repo: "ana/app", Archived: &yes})
+		e.must(err)
+		e.must(e.job(bg, im, "follow_switch"))
+		f := e.follow("ana/app")
+		if p := problemOf(t, f); f.State != "running" || f.Direction != "out" || p.Switch == nil || p.Switch.Reason != "denied" {
+			t.Fatalf("got %s %s %s", f.Direction, f.State, f.Problem)
+		}
+		e.must(e.s.FollowStop(bg, e.ana, store.FollowInput{Repo: "ana/app"}))
+	})
+}
+
+// A job whose repository has another one running goes back at once: waiting, it
+// would hold a worker.
+func TestRunBusy(t *testing.T) {
+	im := &Importer{}
+	repo := format.RowID{1}
+	mu := &sync.Mutex{}
+	mu.Lock()
+	im.runs.Store(repo, mu)
+	done := make(chan time.Duration, 1)
+	go func() {
+		again, _ := im.Run(bg, &store.Job{Repo: repo, Kind: "import"})
+		done <- again
+	}()
+	select {
+	case again := <-done:
+		if again != busyPause {
+			t.Error("the job is not put back:", again)
+		}
+	case <-time.After(10 * time.Second):
+		t.Error("the job waits")
+		mu.Unlock()
+	}
+}
+
+// TestSwitchKillChild is the server that TestSwitchKill kills.
+func TestSwitchKillChild(t *testing.T) {
+	point := os.Getenv("TAL_CRASH")
+	if point == "" {
+		return
+	}
+	os.Setenv("TAL_TEST_KILL", point+":1")
+	taltest.SetHook()
+	importCA = os.Getenv("TAL_CRASH_CA")
+	d, err := db.Open(bg, os.Getenv("TAL_CRASH_DSN"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := os.Getenv("TAL_CRASH_DIR")
+	s := store.New(d, data)
+	c := New(bg, Config{DB: d, Store: s, Limiter: access.NewLimiter(), DataDir: data, Server: format.RowID{9}})
+	im, err := NewImporter(bg, c, credentialKeyForTest, []string{os.Getenv("TAL_CRASH_HOST")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	j, err := s.TakeJob(bg, "follow_switch")
+	if err != nil || j == nil {
+		t.Fatal("no job:", err)
+	}
+	t.Fatal("not killed:", s.RunJob(bg, j, im.Run))
+}
+
+// events.md, "Tests that prove it" 12: the home is killed at each step of both
+// switches. In between nobody or one side writes, and the next start ends it.
+func TestSwitchKill(t *testing.T) {
+	for direction, points := range map[string][]string{
+		"out": {"follow.moves_done", "follow.compared", "job.done"},
+		"in":  {"follow.mode_set", "follow.compared", "job.done"},
+	} {
+		for _, point := range points {
+			t.Run(direction+" "+point, func(t *testing.T) {
+				eachServed(t, func(t *testing.T, e *served) {
+					r := newRemote(t)
+					r.password = "s3cret-password"
+					forge := r.add(t, "app.git", generated(t))
+					taltest.Git(t, forge, "config", "http.receivepack", "true")
+					e.repo("ana/app")
+					im := e.importer(r.host())
+					e.followStart("ana/app", r.URL+"/app.git", r.password)
+					wantFollow(t, e.followed(im, "ana/app"), "running", "")
+					if direction == "in" {
+						e.switchTo(im, "ana/app", "out")
+					} else {
+						foreign(t, forge, "trunk") // something for step 1 to move
+					}
+					_, _, err := e.s.FollowSwitch(bg, e.ana, store.FollowSwitchInput{Repo: "ana/app", Direction: direction}, credentialKeyForTest)
+					e.must(err)
+					e.c.Close()
+
+					ctx, cancel := context.WithTimeout(bg, 90*time.Second)
+					defer cancel()
+					cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestSwitchKillChild$")
+					cmd.Env = append(os.Environ(), "TAL_CRASH="+point, "TAL_CRASH_DSN="+e.dsn, "TAL_CRASH_DIR="+e.data,
+						"TAL_CRASH_CA="+importCA, "TAL_CRASH_HOST="+r.host())
+					out, err := cmd.CombinedOutput()
+					var exit *exec.ExitError
+					if !errors.As(err, &exit) || exit.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
+						t.Fatalf("the child did not die at %s: %v\n%s", point, err, out)
+					}
+
+					e.exec(`UPDATE homes SET epoch = epoch + 1`)
+					e.exec(`UPDATE jobs SET lease_until = 0, run_after = 0`)
+					e.connect()
+					im = e.importer(r.host())
+					// Never both: the forge writes only while this server refuses to.
+					f := e.follow("ana/app")
+					if mode := e.repoNow("ana/app").Mode; f.Direction == "in" && mode != "following" {
+						t.Fatalf("after the kill: %s %s %s", f.Direction, mode, f.State)
+					}
+					j, err := e.s.TakeJob(bg, "follow_switch")
+					e.must(err)
+					if j != nil { // nil: the job had ended
+						e.must(e.s.RunJob(bg, j, im.Run))
+					}
+					f = e.follow("ana/app")
+					want := map[string]string{"out": "normal", "in": "following"}[direction]
+					if mode := e.repoNow("ana/app").Mode; f.Direction != direction || f.State != "running" || mode != want || f.Problem != nil {
+						t.Fatalf("at the end: %s %s %s %s", f.Direction, mode, f.State, f.Problem)
+					}
+					e.rows()
+				})
+			})
+		}
+	}
 }
