@@ -191,15 +191,15 @@ func (s *Store) search(ctx context.Context, j *job, since int64) error {
 				return err
 			}
 		}
-		if len(batch) < scanStep {
-			break
-		}
 		if since == 0 {
 			j.p.Scanned = after
 			if err := s.savePosition(ctx, j); err != nil {
 				return err
 			}
 			fault.Point("removal.scan")
+		}
+		if len(batch) < scanStep {
+			break
 		}
 	}
 	for _, q := range []struct{ kind, stmt string }{

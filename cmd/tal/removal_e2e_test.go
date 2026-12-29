@@ -237,27 +237,7 @@ func TestRemovalEndToEnd(t *testing.T) {
 			t.Errorf("the text is still in: %s", strings.Join(found, ", "))
 		}
 		// Everything else stays, byte for byte.
-		for repo, was := range map[string][]string{"ana/shop": before, "ana/copy": beforeFork} {
-			clone := f.cloned(repo)
-			is, _ := history(t, clone)
-			if len(is) != len(was) {
-				t.Fatalf("%s has %d commits, had %d", repo, len(is), len(was))
-			}
-			for i := range was {
-				want := strings.ReplaceAll(was[i], secret, masked)
-				got := is[i]
-				// The path has a random name now.
-				if at := strings.Index(got, "== keys/erased-"); at >= 0 {
-					name, _, _ := strings.Cut(got[at+3:], "\n")
-					got = strings.ReplaceAll(got, name, "keys/"+masked+".txt")
-					want, got = sortedFiles(want), sortedFiles(got)
-				}
-				if got != want {
-					t.Errorf("%s, commit %d is\n%q\nwant\n%q", repo, i, got, want)
-				}
-			}
-			taltest.Git(t, clone, "fsck", "--full", "--strict")
-		}
+		f.kept(secret, map[string][]string{"ana/shop": before, "ana/copy": beforeFork})
 
 		// Old ids are answered.
 		fresh := f.cloned("ana/shop")
@@ -316,6 +296,109 @@ func TestRemovalEndToEnd(t *testing.T) {
 			t.Errorf("after the refused writes the text is in: %s", strings.Join(found, ", "))
 		}
 	})
+}
+
+// kept says that everything but the text stayed, byte for byte.
+func (f *forge) kept(secret string, repos map[string][]string) {
+	t := f.t
+	t.Helper()
+	for repo, was := range repos {
+		clone := f.cloned(repo)
+		is, _ := history(t, clone)
+		if len(is) != len(was) {
+			t.Fatalf("%s has %d commits, had %d", repo, len(is), len(was))
+		}
+		for i := range was {
+			want := strings.ReplaceAll(was[i], secret, masked)
+			got := is[i]
+			// The path has a random name now.
+			if at := strings.Index(got, "== keys/erased-"); at >= 0 {
+				name, _, _ := strings.Cut(got[at+3:], "\n")
+				got = strings.ReplaceAll(got, name, "keys/"+masked+".txt")
+				want, got = sortedFiles(want), sortedFiles(got)
+			}
+			if got != want {
+				t.Errorf("%s, commit %d is\n%q\nwant\n%q", repo, i, got, want)
+			}
+		}
+		taltest.Git(t, clone, "fsck", "--full", "--strict")
+	}
+}
+
+// kill -9 at each fault point of a removal: the job goes on after the next start,
+// and the end is that of an undisturbed one (removal.md, test 8).
+func TestRemovalKillEndToEnd(t *testing.T) {
+	for _, point := range []string{"removal.scan", "removal.rewrite", "removal.copies", "removal.in_switch",
+		"removal.open_renamed", "removal.purge_files"} {
+		t.Run(point, func(t *testing.T) {
+			databases(t, func(t *testing.T, f *forge) {
+				secret := secretText()
+				planted(f, secret)
+				must200(t, f.p.url, f.admin, "repo_fork", `{"repo":"ana/shop","to":"ana/copy"}`, nil)
+				before, _ := history(t, f.cloned("ana/shop"))
+				beforeFork, _ := history(t, f.cloned("ana/copy"))
+				f.p.cmd.Process.Kill()
+				<-f.p.ended
+				f.start("TAL_TEST_KILL=" + point + ":1")
+				id := f.block(secret)
+				killed, started := false, false
+				for until := time.Now().Add(90 * time.Second); ; time.Sleep(200 * time.Millisecond) {
+					if time.Now().After(until) {
+						t.Fatalf("not done; killed %v, %+v\n%s", killed, f.removal(id, "done", ""), f.p.logged())
+					}
+					select {
+					case <-f.p.ended:
+						if status := f.p.wait(t); killed || status.Signal() != syscall.SIGKILL {
+							t.Fatal("the server ended with", status, f.p.logged())
+						}
+						killed = true
+						// The lease of the job that was running ends after 5
+						// minutes; the test does not wait for that.
+						driver, dsn := "sqlite", filepath.Join(f.in.dataDir, "tal.db")
+						if f.dsn != "sqlite" {
+							driver, dsn = "pgx", f.dsn
+						}
+						d, err := sql.Open(driver, dsn)
+						must(t, err)
+						_, err = d.Exec(`UPDATE jobs SET lease_until=0`)
+						must(t, err)
+						must(t, d.Close())
+						f.start()
+					default:
+					}
+					var got removalState
+					status, _, err := post(f.p.url, f.admin, "removal_get", fmt.Sprintf(`{"removal_id":%q}`, id), &got)
+					if err != nil || status != 200 {
+						continue
+					}
+					if got.State == "done" {
+						break
+					}
+					if got.State == "blocked" && got.Phase == "ready" && !started {
+						status, _, err := post(f.p.url, f.admin, "removal_start",
+							fmt.Sprintf(`{"removal_id":%q,"plan_id":%q}`, id, got.PlanID), nil)
+						// A broken connection: the row says whether it started.
+						started = err == nil && status == 200
+					}
+				}
+				if !killed {
+					t.Fatal("the point was not reached")
+				}
+				if found := holds(t, f, secret); len(found) > 0 {
+					t.Errorf("the text is still in: %s", strings.Join(found, ", "))
+				}
+				f.kept(secret, map[string][]string{"ana/shop": before, "ana/copy": beforeFork})
+				left, err := filepath.Glob(filepath.Join(f.in.dataDir, "git", "*", "*.removal*"))
+				must(t, err)
+				if len(left) > 0 {
+					t.Errorf("left over: %v", left)
+				}
+				f.p.cmd.Process.Signal(syscall.SIGTERM)
+				f.p.wait(t)
+				verify(t, f.in.config)
+			})
+		})
+	}
 }
 
 // sortedFiles orders the files of an entry of history: a renamed path sorts
