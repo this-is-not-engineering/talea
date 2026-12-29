@@ -346,8 +346,13 @@ func TestLandRequestKey(t *testing.T) {
 		// A forced move dropped the result: the key is spent, the work is gone.
 		e.branch("side", e.tip("side"), base)
 		e.refusedLand(e.ana, call(two, "k2"), format.ErrInvalid)
-		if back := e.land(call(two, "")); back.Already || e.tip("side") != back.New {
+		back := e.land(call(two, ""))
+		if back.Already || e.tip("side") != back.New {
 			t.Errorf("after the force: %+v", back)
+		}
+		// The row of landed was replaced.
+		if third := e.land(call(two, "")); !third.Already || third.New != back.New || third.MoveNo != back.MoveNo {
+			t.Errorf("a third call: %+v", third)
 		}
 	})
 }
@@ -819,6 +824,155 @@ func TestLandMany(t *testing.T) {
 			if landed != 1 {
 				t.Errorf("%s: %d rows of landed", source, landed)
 			}
+		}
+		e.shownAll()
+	})
+}
+
+// merging.md, "Tests that prove it", 10: what a resolution threw away has not
+// landed.
+func TestLandFalse(t *testing.T) {
+	each(t, func(t *testing.T, e *env) {
+		e.copies()
+		base := e.put(root, files{"f": lines(3, nil)})
+		e.land(landIn(base))
+		theirs := e.put(base, files{"f": lines(3, map[int]string{2: "theirs"}), "g": "g\n"})
+		tip := e.land(landIn(e.put(base, files{"f": lines(3, map[int]string{2: "branch"})}))).New
+		out, err := e.run(e.ana, rebase(theirs, tip, Resolve{Path: "f", Take: "branch"}))
+		e.must(err)
+		if on := e.land(landIn(out.Head)); on.New != out.Head {
+			t.Fatalf("land of the combined: %+v", on)
+		}
+		e.refusedLandAfterDrafts(landIn(theirs))
+		var rows int
+		e.must(e.d.Read.QueryRowContext(ctx, `SELECT count(*) FROM landed WHERE repo_id=$1 AND source_id=$2`,
+			e.repo.ID[:], theirs[:]).Scan(&rows))
+		if rows != 0 {
+			t.Errorf("%d rows of landed for the source", rows)
+		}
+	})
+}
+
+// refusedLandAfterDrafts wants a conflict: the work is not on the branch.
+func (e *env) refusedLandAfterDrafts(call Land) {
+	e.t.Helper()
+	tip := e.tip("main")
+	e.notLanded(e.ana, call, access.ErrConflict)
+	if e.tip("main") != tip {
+		e.t.Error("the branch moved")
+	}
+}
+
+// merging.md, "Tests that prove it", 15: the top changes nothing, so the
+// candidate is the changeset below it.
+func TestLandEmptyTop(t *testing.T) {
+	each(t, func(t *testing.T, e *env) {
+		e.copies()
+		base := e.put(root, files{"a": "1\n"})
+		e.land(landIn(base))
+		e.land(landIn(e.put(base, files{"a": "1\n", "there": "t\n"})))
+		low := e.put(base, files{"a": "1\n", "low": "l\n"})
+		top := e.put(low, files{"a": "1\n", "low": "l\n", "there": "t\n"})
+		_, err := e.s.RuleSet(ctx, e.ana, store.RuleSetInput{Repo: "ana/shop",
+			BranchRule: store.BranchRule{Ref: "refs/heads/main", Check: "test"}})
+		e.must(err)
+		first := e.notLanded(e.ana, landIn(top), store.ErrChecksMissing)
+		old := clock
+		clock = func() time.Time { return old().Add(time.Hour) }
+		defer func() { clock = old }()
+		second := e.notLanded(e.ana, landIn(top), store.ErrChecksMissing)
+		if first.Details["candidate"] == nil || first.Details["candidate"] != second.Details["candidate"] {
+			t.Errorf("candidates %v and %v", first.Details["candidate"], second.Details["candidate"])
+		}
+	})
+}
+
+// merging.md, "Tests that prove it", 16, and quality.md, "Races in a fixed
+// order": the branch appears, and a rule appears, after the plan.
+func TestLandRaces(t *testing.T) {
+	each(t, func(t *testing.T, e *env) {
+		g := e.copies()
+		_, s2, other := e.server()
+		other.AtHome(testServer, &gitCopies{s: s2})
+		a, b := e.put(root, files{"a": "1\n"}), e.put(root, files{"b": "2\n"})
+		g.during = func() {
+			g.during = nil
+			out, err := other.Land(ctx, e.ana, landIn(a))
+			e.must(err)
+			out.Cleanup()
+		}
+		out := e.land(landIn(b))
+		if out.Old == nil || *out.Old != a || out.New == b || !slices.Equal(e.history("main"), []format.ID{out.New, a}) {
+			t.Fatalf("two first lands: %+v", out)
+		}
+		e.wantTree(out.New, files{"a": "1\n", "b": "2\n"})
+
+		next := e.put(out.New, files{"a": "1\n", "b": "2\n", "c": "3\n"})
+		g.during = func() {
+			g.during = nil
+			_, err := e.s.RuleSet(ctx, e.ana, store.RuleSetInput{Repo: "ana/shop",
+				BranchRule: store.BranchRule{Ref: "refs/heads/main", Check: "test"}})
+			e.must(err)
+		}
+		e.notLanded(e.ana, landIn(next), store.ErrChecksMissing)
+		if e.tip("main") != out.New {
+			t.Error("the branch moved")
+		}
+	})
+}
+
+// merging.md, "Tests that prove it", 6: 50 callers, each in its own line of one
+// file.
+func TestLandOneFile(t *testing.T) {
+	const callers = 50
+	// Blank lines apart, so that two changes never touch.
+	file := func(changed map[int]string) string { return lines(3*callers, changed) }
+	each(t, func(t *testing.T, e *env) {
+		e.copies()
+		base := e.put(root, files{"f": file(nil)})
+		e.land(landIn(base))
+		_, s2, second := e.server()
+		second.AtHome(testServer, &gitCopies{s: s2})
+		all := map[int]string{}
+		var sources []format.ID
+		for i := range callers {
+			line := map[int]string{3*i + 2: fmt.Sprint("caller ", i)}
+			maps.Copy(all, line)
+			sources = append(sources, e.put(base, files{"f": file(line)}))
+		}
+		var wg sync.WaitGroup
+		for i, source := range sources {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				m := []*Merger{e.m, second}[i%2]
+				call := landIn(source)
+				call.RequestKey = fmt.Sprint("caller ", i)
+				for range 200 {
+					out, err := m.Land(ctx, e.ana, call)
+					out.Cleanup()
+					if errors.Is(err, db.ErrUnavailable) {
+						continue
+					}
+					if err != nil {
+						t.Errorf("caller %d: %v", i, err)
+					}
+					return
+				}
+				t.Errorf("caller %d never landed", i)
+			}()
+		}
+		wg.Wait()
+
+		e.wantTree(e.tip("main"), files{"f": file(all)})
+		if n := len(e.history("main")); n != callers+1 {
+			t.Errorf("%d changesets", n)
+		}
+		var moves, first, last int
+		e.must(e.d.Read.QueryRowContext(ctx, `SELECT count(*), min(move_no), max(move_no) FROM ref_moves WHERE repo_id=$1`,
+			e.repo.ID[:]).Scan(&moves, &first, &last))
+		if moves != callers+1 || last-first != callers {
+			t.Errorf("%d moves from %d to %d", moves, first, last)
 		}
 		e.shownAll()
 	})
