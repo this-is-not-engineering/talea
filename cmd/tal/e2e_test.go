@@ -327,6 +327,8 @@ func TestEndToEnd(t *testing.T) {
 			lines := strings.Split(strings.TrimSpace(out), "\n")
 			return lines[len(lines)-1]
 		}
+		// Without a parent, as before the first changeset of a repository.
+		create("--parent", "none", "-m", "A new root", "--input", "-")
 		// A short parent id, a file that the parent has, an executable, a link
 		// and an empty file.
 		second := create("--parent", first[:16], "-m", "More", "--put", "README.md=readme", "--put", "run.sh", "--put", "start",

@@ -204,7 +204,7 @@ func (b *Bulk) Write(ctx context.Context, in Batch) (*Converted, error) {
 	if err != nil {
 		// What was removed must not wait on disk for the sweep.
 		var removed *RemovedError
-		if errors.As(err, &removed) {
+		if errors.As(err, &removed) || errors.Is(err, errRemovalBegan) {
 			for _, c := range in.Contents {
 				if used, err := named(ctx, b.s.db.Read, c); err == nil && !used {
 					b.s.discard(true, c)

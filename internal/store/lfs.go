@@ -106,7 +106,7 @@ func (s *Store) PutObject(ctx context.Context, repo, principal format.RowID, oid
 		return insertObject(ctx, tx, repo, c.pool, principal, oid)
 	})
 	if err != nil {
-		if errors.Is(err, access.ErrDenied) {
+		if errors.Is(err, access.ErrDenied) || errors.Is(err, errRemovalBegan) {
 			s.discard(true, c)
 		}
 		return nil, err

@@ -94,3 +94,14 @@ func TestMergedFileFits(t *testing.T) {
 		t.Error(got, err)
 	}
 }
+
+// A nil Scope of SSHKeyAddInput is a key with no limit of its own, so it says so.
+func TestKeyScopeIsSaid(t *testing.T) {
+	src, err := generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !regexp.MustCompile(`// narrows the key; without it .*\n\s*Scope `).Match(src) {
+		t.Error("SSHKeyAddInput.Scope does not say what nil gives")
+	}
+}

@@ -73,7 +73,7 @@ func TestAgainstAServer(t *testing.T) {
 			t.Fatal(up, empty)
 		}
 		two := "two\n"
-		in := client.ChangesetCreateInput{Repo: repo.Repo, Message: "Add files", Changes: []client.FileChange{
+		in := client.ChangesetCreateInput{Repo: repo.Repo, Message: "Add files", Root: true, Changes: []client.FileChange{
 			{Path: "a.txt", ContentID: up.ContentID}, {Path: "docs/b.txt", Text: &two}, {Path: "empty", ContentID: empty.ContentID}}}
 		first := must[client.ChangesetCreateOutput](t)(c.ChangesetCreate(ctx, in))
 		if in.Time != nil || first.Time == 0 || first.Existed {
@@ -168,8 +168,8 @@ func TestAgainstAServer(t *testing.T) {
 		_, err = anonymous.Upload(ctx, repo.Repo, 1, strings.NewReader("x"))
 		refused(t, err, client.CodeDenied, 401)
 
-		// A forgotten To or Scope is refused here: it would delete the branch, or
-		// give a token without limits.
+		// A forgotten To, Scope or ParentID is refused here: it would delete the
+		// branch, give a token without limits, or begin a new history.
 		tip := first.ChangesetID
 		if _, err := c.RefSet(ctx, client.RefSetInput{Repo: repo.Repo, Ref: "topic", Expect: &tip}); err == nil || !strings.Contains(err.Error(), "Delete") {
 			t.Error("a nil To:", err)
@@ -179,6 +179,14 @@ func TestAgainstAServer(t *testing.T) {
 		}
 		if gone := must[client.RefSetOutput](t)(c.RefSet(ctx, client.RefSetInput{Repo: repo.Repo, Ref: "topic", Expect: &tip, Delete: true})); gone.New != nil {
 			t.Error(gone)
+		}
+		forgot := client.ChangesetCreateInput{Repo: repo.Repo, Message: "m", Changes: []client.FileChange{{Path: "a.txt", Text: &two}}}
+		if _, err := c.ChangesetCreate(ctx, forgot); err == nil || !strings.Contains(err.Error(), "Root") {
+			t.Error("a nil ParentID:", err)
+		}
+		forgot.ParentID, forgot.Root = &tip, true
+		if _, err := c.Call(ctx, "changeset_create", &forgot, nil); err == nil || !strings.Contains(err.Error(), "Root") {
+			t.Error("ParentID and Root:", err)
 		}
 		if _, err := c.TokenCreate(ctx, client.TokenCreateInput{Label: "bot"}); err == nil || !strings.Contains(err.Error(), "FullScope") {
 			t.Error("a nil Scope:", err)
@@ -259,7 +267,7 @@ func TestAgainstAServer(t *testing.T) {
 			called++
 			in := reflect.New(m.Type().In(1)).Elem()
 			// Their nil is refused here without it.
-			for _, flag := range []string{"FullScope", "Delete"} {
+			for _, flag := range []string{"FullScope", "Delete", "Root"} {
 				if f := in.FieldByName(flag); f.IsValid() {
 					f.SetBool(true)
 				}
@@ -385,7 +393,7 @@ func main() {
 	if err != nil {
 		panic(err)
 	}
-	draft, err := c.ChangesetCreate(ctx, client.ChangesetCreateInput{Repo: repo.Repo, Message: "x",
+	draft, err := c.ChangesetCreate(ctx, client.ChangesetCreateInput{Repo: repo.Repo, Message: "x", Root: true,
 		Changes: []client.FileChange{{Path: "x", ContentID: up.ContentID}}})
 	if err != nil {
 		panic(err)

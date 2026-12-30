@@ -85,6 +85,8 @@ type request struct {
 	Paths    [][]byte       `json:"paths,omitempty"`  // every version of these is erased
 	Restored []restorePrint `json:"restored_paths,omitempty"`
 	Erase    []format.ID    `json:"erase,omitempty"` // contents, changesets and tags that are replaced whole
+	// Of a restore: the new tails of its record, by target id.
+	Edits map[string][]edit `json:"edits,omitempty"`
 }
 
 func parseRequest(b []byte) (*request, error) {
@@ -1184,7 +1186,7 @@ func (s *Store) begin(ctx context.Context, tx *sql.Tx, r *removalRow, by *format
 	if by != nil {
 		started = by[:]
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE removals SET state='running', phase='rewrite', started_by=$1, started_at=$2,
+	if _, err := tx.ExecContext(ctx, `UPDATE removals SET state='running', phase='rewrite', started_by=$1, started_at=COALESCE(started_at,$2),
 		last_error=NULL WHERE removal_id=$3`, started, now(), r.id[:]); err != nil {
 		return err
 	}

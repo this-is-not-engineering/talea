@@ -217,8 +217,15 @@ func (in *ChangesetCreateInput) setTime() {
 	}
 }
 
-// A nil Scope or To is valid and drastic, and also what a caller has who forgot
-// the field. So the caller says that it is meant.
+// A nil Scope, To or ParentID is valid and drastic, and also what a caller has
+// who forgot the field. So the caller says that it is meant.
+
+func (in ChangesetCreateInput) check() error {
+	if (in.ParentID == nil) != in.Root {
+		return errors.New("changeset_create: set ParentID, or Root for a changeset without a parent")
+	}
+	return nil
+}
 
 func (in TokenCreateInput) check() error {
 	if (in.Scope == nil) != in.FullScope {

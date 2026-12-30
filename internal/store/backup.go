@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -401,7 +402,52 @@ func Restore(ctx context.Context, dsn, dataDir string, bucket *Bucket, backup st
 		return none, err
 	}
 	defer d.Close()
-	return open(d).Verify(ctx, false, report)
+	return open(d).verifyRestored(ctx, report)
+}
+
+// verifyRestored is Verify without the files that a removal wiped and that the
+// server takes out of the rows at its start, when it runs the removal again.
+func (s *Store) verifyRestored(ctx context.Context, report func(Fault)) (Summary, error) {
+	records, err := s.removalFiles(ctx)
+	if err != nil {
+		return Summary{}, err
+	}
+	named := map[string]bool{} // content ids, in hex
+	for _, f := range records {
+		again, err := s.runsAgain(ctx, f.RemovalID)
+		if err != nil {
+			return Summary{}, err
+		}
+		if !again {
+			continue
+		}
+		for _, t := range f.Targets {
+			named[hex.EncodeToString(t.ID)] = true
+		}
+		for _, id := range f.Dropped {
+			named[hex.EncodeToString(id)] = true
+		}
+	}
+	wiped := func(f Fault) bool {
+		var pool format.RowID
+		var id format.ID
+		if f.Rule != "content_bytes" || !named[f.Object[1]] ||
+			pool.UnmarshalText([]byte(f.Object[0])) != nil || id.UnmarshalText([]byte(f.Object[1])) != nil {
+			return false
+		}
+		lost, _, err := s.lostContent(ctx, pool, id)
+		return err == nil && lost // a damaged file stays a fault
+	}
+	left := 0
+	sum, err := s.Verify(ctx, false, func(f Fault) {
+		if wiped(f) {
+			left++
+			return
+		}
+		report(f)
+	})
+	sum.Faults -= left
+	return sum, err
 }
 
 // emptyTarget refuses a target that has a database. An old -wal beside a new

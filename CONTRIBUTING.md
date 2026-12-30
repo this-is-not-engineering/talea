@@ -9,11 +9,11 @@ You need Linux, Go 1.27, git 2.43 or newer, git-lfs and the server programs of P
 ```sh
 go build ./...
 go vet ./...
-gofmt -l internal cmd   # must print nothing
+gofmt -l client cmd internal tools   # must print nothing
 go test -timeout 30m ./...
 ```
 
-The whole suite takes several minutes. While you work, name the package: `go test ./internal/store`. Run `go test -race` on the packages that you changed.
+The whole suite takes several minutes. While you work, name the package: `go test ./internal/store`. Run `go test -race` on the packages that you changed. After a change to the table of operations, run `go generate ./client`.
 
 ## Code
 

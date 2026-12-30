@@ -568,9 +568,16 @@ func (s *Store) RemovalPurge(ctx context.Context, id format.RowID) error {
 	if err := s.exchangeTexts(ctx, j); err != nil {
 		return err
 	}
+	// A new message may hold a text that a later removal takes out, and the block
+	// list stays: after the switch nothing reads it.
 	if err := s.update(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `DELETE FROM removal_rewrites WHERE removal_id=$1`, id[:])
-		return err
+		for _, stmt := range []string{`UPDATE removal_targets SET replacement=NULL WHERE removal_id=$1 AND kind IN ('tail','tag')`,
+			`DELETE FROM removal_rewrites WHERE removal_id=$1`} {
+			if _, err := tx.ExecContext(ctx, stmt, id[:]); err != nil {
+				return err
+			}
+		}
+		return nil
 	}); err != nil {
 		return err
 	}
