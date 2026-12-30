@@ -404,7 +404,7 @@ type grantSetInput struct {
 	In        string `json:"in"`
 	Right     string `json:"right"`
 	Pattern   string `json:"pattern,omitempty"`
-	Expires   *int64 `json:"expires,omitempty" jsonschema:"microseconds since 1970"`
+	Expires   *int64 `json:"expires,omitempty" jsonschema:"microseconds since 1970; without it the grant has no end"`
 	Remove    bool   `json:"remove,omitempty"`
 }
 

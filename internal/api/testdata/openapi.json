@@ -3405,7 +3405,7 @@
                       "null",
                       "integer"
                     ],
-                    "description": "microseconds since 1970"
+                    "description": "microseconds since 1970; without it the grant has no end"
                   },
                   "remove": {
                     "type": "boolean"
@@ -8065,7 +8065,8 @@
                         "rights"
                       ],
                       "additionalProperties": false
-                    }
+                    },
+                    "description": "narrows the token of a person; without it the token has no limit of its own; a job has the scope of its trust, so leave it out with as"
                   },
                   "label": {
                     "type": "string"

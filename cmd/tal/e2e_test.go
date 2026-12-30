@@ -328,7 +328,10 @@ func TestEndToEnd(t *testing.T) {
 			return lines[len(lines)-1]
 		}
 		// Without a parent, as before the first changeset of a repository.
-		create("--parent", "none", "-m", "A new root", "--input", "-")
+		root := create("--parent", "none", "-m", "A new root", "--input", "-")
+		if got := ok(t, agent, "ls", "ana/shop", "--rev", root); strings.Contains(got, "README.md") {
+			t.Error("--parent none has a parent:", got)
+		}
 		// A short parent id, a file that the parent has, an executable, a link
 		// and an empty file.
 		second := create("--parent", first[:16], "-m", "More", "--put", "README.md=readme", "--put", "run.sh", "--put", "start",

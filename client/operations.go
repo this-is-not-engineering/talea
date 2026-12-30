@@ -1101,7 +1101,7 @@ type GrantSetInput struct {
 	In        string `json:"in"`
 	Right     string `json:"right"`
 	Pattern   string `json:"pattern,omitempty"`
-	// microseconds since 1970
+	// microseconds since 1970; without it the grant has no end
 	Expires *int64 `json:"expires,omitempty"`
 	Remove  bool   `json:"remove,omitempty"`
 }
@@ -1757,8 +1757,9 @@ type TokenCreateInput struct {
 }
 
 type TokenExchangeInput struct {
-	Token   string      `json:"token"`
-	As      string      `json:"as,omitempty"`
+	Token string `json:"token"`
+	As    string `json:"as,omitempty"`
+	// narrows the token of a person; without it the token has no limit of its own; a job has the scope of its trust, so leave it out with as
 	Scope   []ScopeItem `json:"scope,omitzero"`
 	Label   string      `json:"label,omitempty"`
 	Seconds int64       `json:"seconds,omitempty"`

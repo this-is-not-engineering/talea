@@ -105,3 +105,20 @@ func TestKeyScopeIsSaid(t *testing.T) {
 		t.Error("SSHKeyAddInput.Scope does not say what nil gives")
 	}
 }
+
+// A nil Scope of TokenExchangeInput and a nil Expires of GrantSetInput give what
+// has no limit, so the fields say so.
+func TestNoLimitIsSaid(t *testing.T) {
+	src, err := generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for field, said := range map[string]string{
+		"Scope":   `// narrows the token of a person; without it .*`,
+		"Expires": `// .*; without it the grant has no end`,
+	} {
+		if !regexp.MustCompile(said + `\n\s*` + field + ` `).Match(src) {
+			t.Error(field, "does not say what nil gives")
+		}
+	}
+}

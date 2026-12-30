@@ -633,6 +633,8 @@ sha256sum -c --ignore-missing SHA256SUMS
 | Configuration | A removed field gives an error that names its successor. It is never ignored. | A test with the file of each release |
 | Layout of `data_dir`, tables, git copy, log lines | Nothing. Use the API. | |
 
+`tools/compat.sh` is not built. Until then no test holds the promises for `/v1`, `client` and `internal.proto`.
+
 ### When a release is refused
 
 It is refused, not discussed, if one of these is true:

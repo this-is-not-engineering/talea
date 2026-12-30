@@ -442,7 +442,7 @@ func noteEmail(ctx context.Context, tx *sql.Tx, a *account, o *outside) error {
 type ExchangeInput struct {
 	Token   string      `json:"token"`
 	As      string      `json:"as,omitempty"`
-	Scope   []ScopeItem `json:"scope,omitzero"`
+	Scope   []ScopeItem `json:"scope,omitzero" jsonschema:"narrows the token of a person; without it the token has no limit of its own; a job has the scope of its trust, so leave it out with as"`
 	Label   string      `json:"label,omitempty"`
 	Seconds int64       `json:"seconds,omitempty"`
 }

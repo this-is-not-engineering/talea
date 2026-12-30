@@ -163,6 +163,67 @@ func TestAnswerInTwoFlushes(t *testing.T) {
 	}
 }
 
+// failing gives one byte, waits until the answer has begun, and then fails or
+// ends too soon.
+type failing struct {
+	begun chan struct{}
+	err   error
+	given bool
+}
+
+func (f *failing) Read(p []byte) (int, error) {
+	if !f.given {
+		f.given, p[0] = true, 'x'
+		return 1, nil
+	}
+	<-f.begun
+	time.Sleep(50 * time.Millisecond) // the client has the head of the answer
+	return 0, f.err
+}
+
+// The content fails, or is too short, while the answer comes: the caller learns
+// that, or the refusal.
+func TestContentFailsWhileTheAnswerComes(t *testing.T) {
+	broken := errors.New("broken content")
+	for _, two := range []bool{false, true} {
+		for _, status := range []int{http.StatusOK, http.StatusServiceUnavailable} {
+			for _, why := range []error{broken, io.EOF} {
+				begun := make(chan struct{})
+				s := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					http.NewResponseController(w).EnableFullDuplex() // HTTP/2 needs none
+					r.Body.Read(make([]byte, 1))                     // else no 100 and no body
+					w.WriteHeader(status)
+					io.WriteString(w, `{"error":`)
+					w.(http.Flusher).Flush()
+					close(begun)
+					time.Sleep(200 * time.Millisecond)
+					io.WriteString(w, `{"code":"too_large","message":"too large"}}`)
+				}))
+				s.EnableHTTP2 = two
+				if two {
+					s.StartTLS()
+				} else {
+					s.Start()
+				}
+				t.Cleanup(s.Close)
+				c := must[*client.Client](t)(client.New(s.URL, "made-up"))
+				c.Transport = s.Client().Transport
+				ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+				defer cancel()
+				_, err := c.Upload(ctx, "ana/app", 1<<30, &failing{begun: begun, err: why})
+				var refusal *client.Error
+				said := errors.Is(err, broken)
+				if why == io.EOF {
+					said = err != nil && strings.Contains(err.Error(), "shorter than its size")
+				}
+				if !said && !(status != http.StatusOK && errors.As(err, &refusal) && refusal.Code == client.CodeTooLarge) {
+					t.Error("HTTP/2", two, status, why, err)
+				}
+			}
+		}
+	}
+}
+
 // A proxy that compresses makes the ETag weak.
 func TestContentIDOfAWeakETag(t *testing.T) {
 	c := to(t, func(w http.ResponseWriter, r *http.Request) {

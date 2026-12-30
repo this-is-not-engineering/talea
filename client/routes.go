@@ -44,7 +44,10 @@ func (c *Client) ImportBundle(ctx context.Context, repo string, size int64, bund
 	return out, err
 }
 
-var errLonger = errors.New("the content is longer than its size")
+var (
+	errLonger  = errors.New("the content is longer than its size")
+	errShorter = errors.New("the content is shorter than its size")
+)
 
 // ended is nil if r has no more bytes.
 func ended(r io.Reader) error {
@@ -63,7 +66,7 @@ type exact struct {
 	mu   sync.Mutex
 	r    io.Reader
 	left int64
-	err  error // ends all further reads
+	err  error // the failure of the content; ends all further reads
 }
 
 func (e *exact) Read(p []byte) (int, error) {
@@ -80,12 +83,16 @@ func (e *exact) Read(p []byte) (int, error) {
 		if e.err = ended(e.r); e.err != nil {
 			return 0, e.err
 		}
+	} else if err == io.EOF {
+		e.err = errShorter
+	} else {
+		e.err = err // nil, or a failure of the content
 	}
 	return n, err
 }
 
-// stop waits for a Read that runs, ends all further ones and gives why the
-// content was refused, if it was.
+// stop waits for a Read that runs, ends all further ones and gives how the
+// content failed, if it did.
 func (e *exact) stop() error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -125,8 +132,11 @@ func (c *Client) put(ctx context.Context, repo, route string, size int64, conten
 	}
 	// The transport can still run now. The content is the caller's again only
 	// after this.
-	if long := sent.stop(); errors.Is(long, errLonger) {
-		return long
+	// A failure of the content says more than what the closed connection gives,
+	// and a refusal of the server says more than that.
+	var refused *Error
+	if why := sent.stop(); why != nil && (errors.Is(why, errLonger) || !errors.As(err, &refused)) {
+		return why
 	}
 	if err != nil {
 		return err
