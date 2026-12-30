@@ -239,6 +239,15 @@ func TestCheckStates(t *testing.T) {
 		step("fail of the holder", set(t, s, other, "ana/shop", h, "test", "fail"), "fail", 1)
 		step("a product after two claims", set(t, s, run, "ana/shop", h, "test", "pass"), "pass", 1)
 
+		// A row that is gone has no last claim: a report that names a job
+		// makes none.
+		i := commit(t, s, repo, "i", map[string]string{"i": "1"})
+		refusedSet(t, s, run, CheckSetInput{Repo: "ana/shop", ChangesetID: i.String(), Name: "test", State: "pass",
+			Attempt: 1, RequestedAt: 5}, access.ErrConflict)
+		if n := one[int](t, s, `SELECT count(*) FROM checks WHERE changeset_id=$1`, i[:]); n != 0 {
+			t.Error("a report made a row:", n)
+		}
+
 		// The end of a long log, cut at a character.
 		long := strings.Repeat("é", maxCheckOutput) + "x"
 		_, err = s.CheckSet(ctx, run, CheckSetInput{Repo: "ana/shop", ChangesetID: c.String(), Name: "test", State: "pass", Output: long})
