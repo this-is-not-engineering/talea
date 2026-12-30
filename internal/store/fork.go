@@ -213,7 +213,8 @@ func (s *Store) BaseOf(ctx context.Context, pool, repo format.RowID) (base *Base
 }
 
 // AddBase writes the row of a base that repo built. Nothing is written if the
-// pool is gone or has one.
+// pool is gone or has one, or while a removal holds repo: what it was built
+// from may hold the removed text.
 func (s *Store) AddBase(ctx context.Context, repo, pool, id format.RowID, epoch int64, files []SnapshotFile, tips []format.GitID, bytes int64) error {
 	b, err := json.Marshal(snapshotFiles{files, tips})
 	if err != nil {
@@ -223,7 +224,7 @@ func (s *Store) AddBase(ctx context.Context, repo, pool, id format.RowID, epoch 
 		_, err := tx.ExecContext(ctx, `INSERT INTO snapshots
 			(snapshot_id, repo_id, pool_id, kind, epoch, event_no, removal_no, files, bytes, created_at)
 			SELECT $1, repo_id, pool_id, 'base', $2, event_shown, removal_no, $3, $4, $5 FROM repos
-			WHERE repo_id=$6 AND pool_id=$7 ON CONFLICT DO NOTHING`,
+			WHERE repo_id=$6 AND pool_id=$7 AND mode<>'removing' ON CONFLICT DO NOTHING`,
 			id[:], epoch, string(b), bytes, now(), repo[:], pool[:])
 		return err
 	})

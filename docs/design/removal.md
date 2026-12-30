@@ -204,7 +204,7 @@ SELECT pg_advisory_xact_lock($1);         -- this transaction, `hold` and `switc
 
 The first is in `LockPool` (`storage.md`). Every transaction that takes the row `FOR KEY SHARE` calls it. Both stand before the first lock on the pool row in their transaction, else a `land` that creates and moves could deadlock with the removal. `$1` is the first 8 bytes of `pool_id` as a signed number. Two pools with the same number only wait for each other. A create that comes later now waits behind the removal, which gets its turn when the open creates have ended: about 100 ms in the same test `[P]`. For this lock `lock_timeout` does fire `[P]`. The three transactions of the removal set it to 30 seconds and try again, up to 5 times. The row lock stays: it is what makes the exchange correct, and the second lock only gives the order. SQLite has one writer and needs neither.
 
-While a removal of a whole pool is open, no repository joins the pool and none leaves it. `repo_fork` answers `unavailable`, also for a source that is open again: the fork would borrow from the old base. A job `split_pool` deletes the half-filled new pool, which may hold the secret, and starts again when the removal has ended. It does the same while a block holds the repository that it moves.
+While a removal of a whole pool is open, no repository joins the pool and none leaves it. `repo_fork` answers `unavailable`, also for a source that is open again: the fork would borrow from the old base. A job `split_pool` deletes the half-filled new pool, which may hold the secret, and starts again when the removal has ended. It does the same while a block holds the repository that it moves. A job `base` writes no row while a removal holds the source that it built from.
 
 Then:
 
@@ -230,7 +230,7 @@ A job, `removal_scan`. It goes on from `position` after a crash. `position` also
 3. For each target, find the changesets that hold it (`changeset_files_by_content`), and the repositories that reach them (`reached`, `drafts`).
 4. Find the affected changesets: read all changesets of the pool with their parents in the order of `generation`, and mark each one that holds a target or has a marked parent. One pass over 200,000 rows took 2 to 6 seconds `[P]`.
 5. Search the tails of all other changesets and tags for old ids of affected ones, whole or shortened. They are for the plan only.
-6. Open every repository that has no affected changeset and whose git copy has none of the old objects (`git cat-file --batch-check`), as in the phase `open`. If only drafts are affected, git is often open again at this point. A repository whose git copy cannot be read stays closed, and the scan goes on.
+6. Open every repository that has no affected changeset and whose git copy has none of the old objects (`git cat-file --batch-check`), as in the phase `open`. If only drafts are affected, git is often open again at this point. A repository whose git copy cannot be read stays closed, and the scan goes on. After the switch its copy is built anew all the same (see "Step 7").
 7. Compute `plan_id`. Keep the plan in `removals.position` and write the phase `ready`.
 
 The plan in `removal_get` lists, without ever repeating the literal: the paths with the number of versions, the first changeset with date and author, the branches where it is **still in the present files**, messages, tags, names, LFS objects, refs and rules that contain it, drafts, all repositories with their owners, the number of git ids that will change, how many of those commits lose a signature, the messages from step 5, and a time estimate from the speed of the scan.
@@ -308,7 +308,7 @@ If the old directory is lost or damaged, the copy is built from the native rows 
 3. Insert the old git ids into `retired_git_ids`.
 4. Copy record and salts from `removal_rewrites` into `erased`, with this `removal_id`.
 5. Update `changesets` (`git_id`, `tree_id`, `git_tree_fix`, `tail`), the rows in `changeset_files` and `changeset_trees` where they changed, and `tags`.
-6. For each repository that is still `closed` or `built`: raise `repos.removal_no`, and delete its rows in `snapshots`. Delete the row of the old base, which is found by `pool_id`, because its `repo_id` may be gone. Register the new base under the new number. Set the phase `open`.
+6. For each repository of the removal: raise `repos.removal_no`, and delete its rows in `snapshots`. That includes one that the scan opened: since then a push may have left objects in its copy that no row tells of, so the copy is built anew before its next use, and the purge deletes the old one. Delete the row of the old base, which is found by `pool_id`, because its `repo_id` may be gone. Register the new base under the new number. Set the phase `open`.
 
 It took 40 to 45 seconds for 200,000 changesets, on a busy machine `[P]`. The transaction sets `statement_timeout = 0` for itself. Writers wait 5 seconds, on SQLite 10, and then get `unavailable`. Readers do not wait.
 

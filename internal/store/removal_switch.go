@@ -655,10 +655,9 @@ func (s *Store) exchangeRows(ctx context.Context, tx *sql.Tx, j *job, dirs map[f
 	if err != nil {
 		return err
 	}
+	// Also of a repository that the scan opened: since then its copy may have got
+	// the text in objects that no row tells of, so it is built anew.
 	for _, x := range repos {
-		if x.state == "open" {
-			continue
-		}
 		if err := do(`UPDATE repos SET removal_no=removal_no+1 WHERE repo_id=$1`, x.repo[:]); err != nil {
 			return err
 		}

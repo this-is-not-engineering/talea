@@ -252,20 +252,7 @@ func (e *served) forkOfClean(secret string) (app, fork format.RowID, clean forma
 	e.set(app, "refs/heads/main", format.ID{}, clean)
 	made, err := e.s.RepoFork(bg, e.ana, e.server, store.RepoForkInput{Repo: "ana/app", To: "ana/fork"})
 	e.must(err)
-	for _, x := range []struct {
-		kind string
-		work func(context.Context, *store.Job) (time.Duration, error)
-	}{{"base", e.c.Base}, {"git_copy", e.c.ForkCopy}} {
-		e.exec(`UPDATE jobs SET run_after=0 WHERE kind=$1`, x.kind)
-		for {
-			j, err := e.s.TakeJob(bg, x.kind)
-			e.must(err)
-			if j == nil {
-				break
-			}
-			e.must(e.s.RunJob(bg, j, x.work))
-		}
-	}
+	e.forkJobs("base", "git_copy")
 	e.set(app, "refs/heads/main", clean, e.commit(app, "secret", map[string]string{"s.env": "S=" + secret}, clean))
 	return app, made.ID, clean
 }
@@ -331,43 +318,70 @@ func TestRemovalDamagedForkCopy(t *testing.T) {
 	})
 }
 
-// A fork that the scan opened, that gets the text and drops it again before the
-// start, keeps nothing of it on disk.
+// A fork that the scan opened and that gets the text before the start keeps
+// nothing of it on disk: also when it drops it again, when the move is refused
+// or when the draft ends.
 func TestRemovalForkDropsBeforeStart(t *testing.T) {
 	const secret = "pw-4711-abc"
-	for _, c := range []struct {
-		name string
-		add  []string
-		ref  string
-	}{
-		{"branch", []string{"-c", "user.name=ana", "-c", "user.email=ana@example.com", "commit", "--quiet", "--allow-empty", "-m", secret}, "refs/heads/more"},
-		{"tag", []string{"-c", "user.name=ana", "-c", "user.email=ana@example.com", "tag", "-m", secret, "more"}, "refs/tags/more"},
+	commit := []string{"commit", "--quiet", "--allow-empty", "-m", secret}
+	for _, c := range []struct{ name, ref string }{
+		{"branch", "refs/heads/more"},
+		{"tag", "refs/tags/more"},
+		{"refused tag", "refs/tags/more"},
+		{"ended draft", "refs/heads/more"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			eachServed(t, func(t *testing.T, e *served) {
-				e.forkOfClean(secret)
+				_, fork, _ := e.forkOfClean(secret)
 				e.must(e.c.Hooks())
-				was := t.TempDir()
-				trimmed(t, was, "clone", "--quiet", e.url("ana/fork"), "was")
+				dir := t.TempDir()
+				trimmed(t, dir, "clone", "--quiet", e.url("ana/fork"), "was")
+				was := dir + "/was"
+				if c.name == "refused tag" {
+					trimmed(t, was, "tag", "-m", "clean", "more")
+					trimmed(t, was, "push", "--quiet", "origin", c.ref)
+				}
 				id := e.block(secret)
 				if mode := e.repoNow("ana/fork").Mode; mode != "normal" {
 					t.Fatal("the scan did not open the fork:", mode)
 				}
-				trimmed(t, was+"/was", c.add...)
-				from := "HEAD"
-				if c.name == "tag" {
-					from = c.ref
+				if c.ref == "refs/tags/more" {
+					trimmed(t, was, "tag", "--force", "-m", secret, "more")
+				} else {
+					trimmed(t, was, commit...)
+					trimmed(t, was, "update-ref", c.ref, "HEAD")
 				}
-				trimmed(t, was+"/was", "push", "--quiet", "origin", from+":"+c.ref)
-				trimmed(t, was+"/was", "push", "--quiet", "origin", ":"+c.ref)
+				var pushed format.GitID
+				e.must(pushed.UnmarshalText([]byte(trimmed(t, was, "rev-parse", c.ref))))
+				if c.name == "refused tag" {
+					// git exits with 1 for a refused ref.
+					out := trimmed(t, was, "-c", "alias.try=!git push --force origin "+c.ref+" 2>&1 || true", "try")
+					if !strings.Contains(out, "a tag is never moved") {
+						t.Fatal("the push:", out)
+					}
+				} else {
+					trimmed(t, was, "push", "--quiet", "origin", c.ref)
+					trimmed(t, was, "push", "--quiet", "origin", ":"+c.ref)
+				}
+				if c.name == "ended draft" {
+					e.exec(`UPDATE drafts SET expires_at=1 WHERE repo_id=$1`, fork[:])
+					_, err := e.s.Expire(bg)
+					e.must(err)
+				}
 				e.startRemoval(id)
 				e.removalJobs()
 				e.removalDone(id)
+				has, err := e.c.holds(bg, fork, []format.GitID{pushed})
+				e.must(err)
+				if has {
+					t.Error("the fork still has the object")
+				}
 				faults, err := NoRetired(bg, e.s, e.c.DataDir, func(f store.Fault) { t.Error(f) })
 				e.must(err)
 				if faults != 0 {
 					t.Error(faults, "faults")
 				}
+				trimmed(t, t.TempDir(), "clone", "--quiet", e.url("ana/fork"), "now")
 			})
 		})
 	}
@@ -408,4 +422,70 @@ func TestRemovalDamagedOldCopy(t *testing.T) {
 			t.Error("the clone:", log)
 		}
 	})
+}
+
+// forkJobs runs the jobs of new forks, also those that wait.
+func (e *served) forkJobs(kinds ...string) {
+	e.t.Helper()
+	work := map[string]func(context.Context, *store.Job) (time.Duration, error){"base": e.c.Base, "git_copy": e.c.ForkCopy}
+	for _, kind := range kinds {
+		e.exec(`UPDATE jobs SET run_after=0 WHERE kind=$1`, kind)
+		for {
+			j, err := e.s.TakeJob(bg, kind)
+			e.must(err)
+			if j == nil {
+				break
+			}
+			e.must(e.s.RunJob(bg, j, work[kind]))
+		}
+	}
+}
+
+// A fork without a copy, which the scan opens, borrows no base with the text:
+// neither one that is built during the removal, also just before the switch, nor
+// one from before it.
+func TestRemovalForkWithoutCopy(t *testing.T) {
+	const secret = "leaked-0123456789-abcdefgh"
+	for _, c := range []struct {
+		name         string
+		before, then, atSwitch []string
+	}{
+		{"base during the removal", nil, []string{"base", "git_copy"}, nil},
+		{"base from before", []string{"base"}, []string{"git_copy"}, nil},
+		{"base during the switch", nil, nil, []string{"base"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			eachServed(t, func(t *testing.T, e *served) {
+				app := e.repo("ana/app")
+				clean := e.commit(app, "clean", map[string]string{"f": "1\n"})
+				e.set(app, "refs/heads/main", format.ID{}, clean)
+				_, err := e.s.RepoFork(bg, e.ana, e.server, store.RepoForkInput{Repo: "ana/app", To: "ana/fork"})
+				e.must(err)
+				e.set(app, "refs/heads/main", clean, e.commit(app, "secret", map[string]string{"s.env": "S=" + secret}, clean))
+				e.forkJobs(c.before...)
+				id := e.block(secret)
+				e.forkJobs(c.then...)
+				e.startRemoval(id)
+				fault.Hook = func(point string) {
+					if point == "removal.switch_round" {
+						e.forkJobs(c.atSwitch...)
+					}
+				}
+				defer func() { fault.Hook = nil }()
+				e.removalJobs()
+				fault.Hook = nil
+				e.removalDone(id)
+				e.forkJobs("base", "git_copy")
+				trimmed(t, t.TempDir(), "clone", "--quiet", e.url("ana/fork"), "now")
+				faults, err := NoRetired(bg, e.s, e.c.DataDir, func(f store.Fault) { t.Error(f) })
+				e.must(err)
+				if faults != 0 {
+					t.Error(faults, "faults")
+				}
+				if found := holding(t, e.c.DataDir, secret); len(found) > 0 {
+					t.Error("the text is still in", found)
+				}
+			})
+		})
+	}
 }
