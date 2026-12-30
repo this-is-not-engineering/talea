@@ -151,7 +151,7 @@ func (s *Store) restore(ctx context.Context, records []RemovalRecord) error {
 			created_by, created_at, started_at) VALUES ($1,$2,$3,$4,'running','scan',$5,$6,$7,$8,$9,$10)
 			ON CONFLICT (removal_id) DO UPDATE SET pool_id=excluded.pool_id, state='running', phase='scan', position=NULL,
 			plan_id=NULL, request=excluded.request, started_at=excluded.started_at`, f.RemovalID[:], f.CaseID[:], pool[:], scope,
-			whole, stored, f.Reason, f.CreatedBy[:], f.CreatedAt, f.StartedAt); err != nil {
+			whole, stored, "", f.CreatedBy[:], f.CreatedAt, f.StartedAt); err != nil {
 			return err
 		}
 		for _, c := range contents {

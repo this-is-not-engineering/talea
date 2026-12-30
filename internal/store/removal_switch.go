@@ -190,14 +190,14 @@ func (v *RemovalView) Blob(ctx context.Context, id format.ID) (io.ReadCloser, in
 }
 
 // RemovalRecord is what removals/<removal_id>.json holds: enough to run the
-// removal again on a database from before it. It has no literal.
+// removal again on a database from before it. It has no literal, and neither a
+// new tail nor the reason: it stays when a later removal takes a text out.
 type RemovalRecord struct {
 	RemovalID    format.RowID      `json:"removal_id"`
 	CaseID       format.RowID      `json:"case_id"`
 	Pool         format.RowID      `json:"pool_id"`
 	Repo         *format.RowID     `json:"repo_id,omitempty"`
 	WholeRepo    bool              `json:"whole_repo"`
-	Reason       string            `json:"reason"`
 	CreatedBy    format.RowID      `json:"created_by"`
 	CreatedAt    int64             `json:"created_at"`
 	StartedAt    int64             `json:"started_at"`
@@ -326,7 +326,7 @@ func (s *Store) RemovalWriteFile(ctx context.Context, id format.RowID) error {
 	if err != nil {
 		return err
 	}
-	f := RemovalRecord{RemovalID: j.id, CaseID: j.caseID, Pool: j.pool, Repo: j.repo, WholeRepo: j.whole, Reason: j.reason,
+	f := RemovalRecord{RemovalID: j.id, CaseID: j.caseID, Pool: j.pool, Repo: j.repo, WholeRepo: j.whole,
 		CreatedBy: j.createdBy, CreatedAt: j.createdAt, StartedAt: j.startedAt.Int64, Edits: map[string][]edit{}}
 	repos, err := removalRepos(ctx, s.db.Read, id)
 	if err != nil {
@@ -340,7 +340,11 @@ func (s *Store) RemovalWriteFile(ctx context.Context, id format.RowID) error {
 		return err
 	}
 	for _, t := range targets {
-		f.Targets = append(f.Targets, fileTarget{t.kind, slices.Clone(t.id[:]), t.replacement})
+		x := fileTarget{Kind: t.kind, ID: slices.Clone(t.id[:])}
+		if t.kind == "name" || t.kind == "content" {
+			x.Replacement = t.replacement
+		}
+		f.Targets = append(f.Targets, x)
 		if t.replacement == nil {
 			continue
 		}

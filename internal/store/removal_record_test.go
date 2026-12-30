@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"io/fs"
@@ -15,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/this-is-not-engineering/talea/internal/db"
 	"github.com/this-is-not-engineering/talea/internal/fault"
@@ -47,7 +49,8 @@ func restoredStore(t *testing.T, s *Store, dsn, backup string) *Store {
 // noTrace looks for the texts in every column of every table and in every file.
 func noTrace(t *testing.T, s *Store, texts ...string) {
 	t.Helper()
-	look := func(where string, b []byte) {
+	var look func(where string, b []byte)
+	look = func(where string, b []byte) {
 		if z, err := gzip.NewReader(bytes.NewReader(b)); err == nil {
 			if raw, err := io.ReadAll(z); err == nil {
 				b = raw
@@ -58,7 +61,21 @@ func noTrace(t *testing.T, s *Store, texts ...string) {
 				t.Errorf("%s holds %q", where, text)
 			}
 		}
+		var v any
+		if json.Unmarshal(b, &v) == nil {
+			eachString(v, func(s string) {
+				if raw, err := base64.StdEncoding.DecodeString(s); err == nil && len(raw) > 0 {
+					look(where+" (decoded)", raw)
+				}
+			})
+		}
 	}
+	// The records hold their texts in base64, also those in a bucket.
+	must(t, s.objects().List(ctx, "removals/", func(name string, _ int64, _ time.Time) error {
+		b, err := s.readObject(ctx, name)
+		look(name, b)
+		return err
+	}))
 	q := `SELECT name FROM sqlite_master WHERE type='table'`
 	if s.db.Postgres() {
 		q = `SELECT table_name FROM information_schema.tables WHERE table_schema=current_schema()`
@@ -123,7 +140,7 @@ func gitOfChangeset(t *testing.T, s *Store, id format.ID) format.GitID {
 // removal must fit all the same.
 func TestRestoreSignedCommitAfterTwoRemovals(t *testing.T) {
 	quick(t)
-	for _, how := range []string{"long message", "named commit"} {
+	for _, how := range []string{"long message", "named commit", "named tag"} {
 		t.Run(how, func(t *testing.T) {
 			eachBackup(t, func(t *testing.T, s *Store, dsn string) {
 				inBucket(t, s)
@@ -143,6 +160,11 @@ func TestRestoreSignedCommitAfterTwoRemovals(t *testing.T) {
 					[]byte("-----BEGIN PGP SIGNATURE-----\nmade-up\n-----END PGP SIGNATURE-----"))
 				signed := store(t, s, in).ID
 				move(t, s, repo, "refs/heads/main", signed)
+				if how == "named tag" {
+					const sig = "-----BEGIN PGP SIGNATURE-----\nmade-up\n-----END PGP SIGNATURE-----\n"
+					taggedAs(t, s, repo, signed, "tag v1\ntagger ana <ana@example.com> 1700000000 +0000\n\nthe private words of the tag\n"+sig+sig)
+					gone = append(gone, "private words")
+				}
 				backup, err := s.Backup(ctx, dsn, filepath.Join(t.TempDir(), "backups"))
 				must(t, err)
 
@@ -150,6 +172,9 @@ func TestRestoreSignedCommitAfterTwoRemovals(t *testing.T) {
 				second := RemovalCreateInput{Repo: "ana/app", Literals: []RemovalLiteral{{Find: secondSecret}}}
 				if how == "named commit" {
 					second.Changesets = []format.ID{signed}
+				}
+				if how == "named tag" {
+					second.Tags = []string{"v1"}
 				}
 				made, err := s.RemovalCreate(ctx, ana, second)
 				must(t, err)
@@ -192,28 +217,18 @@ func TestRecordHoldsNoLaterText(t *testing.T) {
 			"log in with " + secondSecret + "\n" + key + "\nReviewed-by: " + ident + "\n")
 		head := store(t, s, in).ID
 		move(t, s, repo, "refs/heads/main", head)
+		tag := taggedAs(t, s, repo, head, "tag v1\ntagger "+ident+" 3 +0000\n\nlog in with "+secondSecret+"\n")
 		backup, err := s.Backup(ctx, dsn, filepath.Join(t.TempDir(), "backups"))
 		must(t, err)
 
 		made, err := s.RemovalCreate(ctx, ana, RemovalCreateInput{Repo: "ana/app",
-			Literals: []RemovalLiteral{{Find: ident}, {Find: key}}})
+			Literals: []RemovalLiteral{{Find: ident}, {Find: key}}, Reason: "eve leaked " + secondSecret})
 		must(t, err)
 		atSwitch(t, s, made.RemovalID, func() { must(t, s.RemovalWriteFile(ctx, made.RemovalID)) })
 		ended(t, s, repo, made.RemovalID)
 		removed(t, s, repo, secondSecret)
 
-		records, err := s.removalFiles(ctx)
-		must(t, err)
-		for _, f := range records {
-			for id, edits := range f.Edits {
-				for _, e := range edits {
-					if bytes.Contains(e.New, []byte(secondSecret)) {
-						b, _ := json.Marshal(f.RemovalID)
-						t.Errorf("the record %s holds the password in the edits of %s", b, id)
-					}
-				}
-			}
-		}
+		noTrace(t, s, secondSecret, "eve@example.com", "made-up-key")
 
 		again := restoredStore(t, s, dsn, backup)
 		ran(t, again, repo)
@@ -226,6 +241,9 @@ func TestRecordHoldsNoLaterText(t *testing.T) {
 		must(t, err)
 		if string(got) != string(want) {
 			t.Errorf("the tail %q, the removals made %q", got, want)
+		}
+		if got, want := tagGit(t, again, pool, tag), tagGit(t, s, pool, tag); got != want {
+			t.Errorf("tag git id %s, the removals made %s", got, want)
 		}
 		noTrace(t, again, secondSecret, "eve@example.com", "made-up-key")
 		noFaults(t, again)
@@ -334,4 +352,36 @@ func TestTailEdits(t *testing.T) {
 			t.Errorf("%q: got %q, want %q", x.old, got, x.want)
 		}
 	}
+}
+
+// eachString calls f with every string of a decoded JSON value.
+func eachString(v any, f func(string)) {
+	switch v := v.(type) {
+	case string:
+		f(v)
+	case []any:
+		for _, x := range v {
+			eachString(x, f)
+		}
+	case map[string]any:
+		for _, x := range v {
+			eachString(x, f)
+		}
+	}
+}
+
+// taggedAs stores an annotated tag on a changeset and lets refs/tags/v1 name it.
+func taggedAs(t *testing.T, s *Store, repo format.RowID, target format.ID, tail string) format.ID {
+	t.Helper()
+	git := gitOfChangeset(t, s, target)
+	id := format.GitHash("tag", format.TagBytes(git, format.TargetChangeset, []byte(tail)))
+	b, err := s.NewBulk(ctx, repo, nil)
+	must(t, err)
+	ids, _, err := b.Tags(ctx, []Tag{{Git: id, Target: git, Kind: format.TargetChangeset, Tail: []byte(tail)}})
+	must(t, err)
+	tag := ids[id]
+	call := callOf(repo, to("refs/tags/v1", format.ID{}, tag))
+	call.JustStored = []format.ID{tag}
+	moveAll(t, s, call)
+	return tag
 }
