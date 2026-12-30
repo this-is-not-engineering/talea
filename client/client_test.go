@@ -168,6 +168,52 @@ func TestAgainstAServer(t *testing.T) {
 		_, err = anonymous.Upload(ctx, repo.Repo, 1, strings.NewReader("x"))
 		refused(t, err, client.CodeDenied, 401)
 
+		// A forgotten To or Scope is refused here: it would delete the branch, or
+		// give a token without limits.
+		tip := first.ChangesetID
+		if _, err := c.RefSet(ctx, client.RefSetInput{Repo: repo.Repo, Ref: "topic", Expect: &tip}); err == nil || !strings.Contains(err.Error(), "Delete") {
+			t.Error("a nil To:", err)
+		}
+		if _, err := c.RefSet(ctx, client.RefSetInput{Repo: repo.Repo, Ref: "topic", Expect: &tip, To: &main, Delete: true}); err == nil {
+			t.Error("To and Delete")
+		}
+		if gone := must[client.RefSetOutput](t)(c.RefSet(ctx, client.RefSetInput{Repo: repo.Repo, Ref: "topic", Expect: &tip, Delete: true})); gone.New != nil {
+			t.Error(gone)
+		}
+		if _, err := c.TokenCreate(ctx, client.TokenCreateInput{Label: "bot"}); err == nil || !strings.Contains(err.Error(), "FullScope") {
+			t.Error("a nil Scope:", err)
+		}
+		made := must[client.NewToken](t)(c.TokenCreate(ctx, client.TokenCreateInput{Label: "bot", FullScope: true}))
+		narrow := must[client.NewToken](t)(c.TokenCreate(ctx, client.TokenCreateInput{Label: "narrow", Scope: []client.ScopeItem{{In: []string{repo.Repo}, Rights: []string{"read"}}}}))
+		for _, info := range must[client.TokenListOutput](t)(c.TokenList(ctx, client.TokenListInput{})).Tokens {
+			if info.ID == made.ID && info.Scope != nil || info.ID == narrow.ID && (len(info.Scope) != 1 || info.Scope[0].Rights[0] != "read") {
+				t.Error(info)
+			}
+		}
+
+		// A conflict of Land and of ChangesetCombine has types.
+		ours, theirs := "ours\n", "theirs\n"
+		var drafts []string
+		for _, text := range []*string{&ours, &theirs} {
+			drafts = append(drafts, must[client.ChangesetCreateOutput](t)(c.ChangesetCreate(ctx, client.ChangesetCreateInput{Repo: repo.Repo, ParentID: &tip,
+				Message: "edit", Changes: []client.FileChange{{Path: "docs/b.txt", Text: text, BaseContentID: contentOf(t, c, repo.Repo, tip, "docs/b.txt")}}})).ChangesetID)
+		}
+		must[client.LandOutput](t)(c.Land(ctx, client.LandInput{Repo: repo.Repo, Ref: "main", Source: drafts[0]}))
+		_, err = c.Land(ctx, client.LandInput{Repo: repo.Repo, Ref: "main", Source: drafts[1]})
+		conflict := refused(t, err, client.CodeConflict, 409).Conflict()
+		if conflict == nil || len(conflict.Conflicts) != 1 || conflict.Conflicts[0].Path != "docs/b.txt" || len(conflict.Conflicts[0].Hunks) != 1 ||
+			conflict.Conflicts[0].Hunks[0].Change != theirs || conflict.Onto != drafts[0] {
+			t.Fatal(conflict, err)
+		}
+		again := conflict.Next.Arguments
+		_, err = c.ChangesetCombine(ctx, again)
+		if again := refused(t, err, client.CodeConflict, 409).Conflict(); again == nil || again.At != drafts[1] {
+			t.Fatal(again, err)
+		}
+		if (&client.Error{Code: client.CodeInvalid}).Conflict() != nil {
+			t.Error("a conflict of another error")
+		}
+
 		// A bundle of a git repository.
 		source := t.TempDir()
 		taltest.Git(t, source, "init", "-q", "-b", "main")
@@ -211,7 +257,14 @@ func TestAgainstAServer(t *testing.T) {
 				continue
 			}
 			called++
-			out := m.Call([]reflect.Value{reflect.ValueOf(ctx), reflect.Zero(m.Type().In(1))})
+			in := reflect.New(m.Type().In(1)).Elem()
+			// Their nil is refused here without it.
+			for _, flag := range []string{"FullScope", "Delete"} {
+				if f := in.FieldByName(flag); f.IsValid() {
+					f.SetBool(true)
+				}
+			}
+			out := m.Call([]reflect.Value{reflect.ValueOf(ctx), in})
 			if err, _ := out[1].Interface().(error); err != nil {
 				var e *client.Error
 				if !errors.As(err, &e) || e.Code == "" || strings.Contains(e.Message, "no such operation") {
@@ -363,4 +416,11 @@ func main() {
 	if err != nil || strings.TrimSpace(string(out)) != "ana/product invalid" {
 		t.Errorf("%v: %s", err, out)
 	}
+}
+
+// contentOf is the content_id of a file, as a change that replaces it needs it.
+func contentOf(t *testing.T, c *client.Client, repo, rev, path string) string {
+	t.Helper()
+	read := must[client.FileReadOutput](t)(c.FileRead(context.Background(), client.FileReadInput{Repo: repo, Rev: rev, Files: []client.FileReq{{Path: path}}}))
+	return *read.Files[0].ContentID
 }

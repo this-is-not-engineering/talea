@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/json/jsontext"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -345,6 +347,10 @@ func changesetCreate(ctx context.Context, args []string) error {
 		}
 		if err != nil {
 			return err
+		}
+		// The decoder would make U+FFFD of a byte that is no UTF-8.
+		if !jsontext.Value(b).IsValid() {
+			return errors.New("--input is a JSON list of changes, in UTF-8")
 		}
 		var more []merge.Change
 		d := json.NewDecoder(bytes.NewReader(b))

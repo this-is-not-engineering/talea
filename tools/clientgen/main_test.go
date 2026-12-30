@@ -73,7 +73,7 @@ func TestGoldenAnswersFit(t *testing.T) {
 			t.Errorf("%s, the answer: %v", file, err)
 		}
 	}
-	ops, _, _ := api.Table()
+	ops, _, _, _ := api.Table()
 	for _, o := range ops {
 		if m, ok := reflect.TypeFor[*client.Client]().MethodByName(method(o.Name)); !ok || !answered[m.Type.Out(0)] {
 			t.Error("no golden answer checks the types of", o.Name)
