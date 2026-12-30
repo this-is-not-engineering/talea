@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"time"
 
 	"github.com/this-is-not-engineering/talea/internal/db"
 	"github.com/this-is-not-engineering/talea/internal/fault"
@@ -30,6 +31,20 @@ type NewBase struct {
 	Files []SnapshotFile `json:"files"`
 	Tips  []format.GitID `json:"tips"`
 	Size  int64          `json:"size"`
+}
+
+// RemovalNextNo is the removal number that repo will have after the switch of
+// this removal: the files of a new base are named with it.
+func (s *Store) RemovalNextNo(ctx context.Context, id, repo format.RowID) (int64, error) {
+	n, err := s.RemovalNo(ctx, repo)
+	if err != nil {
+		return 0, err
+	}
+	repos, err := removalRepos(ctx, s.db.Read, id)
+	if slices.ContainsFunc(repos, func(x removalRepo) bool { return x.repo == repo }) {
+		n++
+	}
+	return n, err
 }
 
 // RemovalBase reads and stores what the copies phase made of the base.
@@ -159,12 +174,12 @@ func (v *RemovalView) Tail(ctx context.Context, id format.ID, tag bool) ([]byte,
 
 // Blob reads a content for such a copy.
 func (v *RemovalView) Blob(ctx context.Context, id format.ID) (io.ReadCloser, int64, error) {
-	c := Content{pool: v.pool}
+	c := Content{pool: v.pool, ID: id}
 	if err := v.s.db.Read.QueryRowContext(ctx, `SELECT file_name, size FROM contents WHERE pool_id=$1 AND content_id=$2`,
 		v.pool[:], id[:]).Scan(&c.name, &c.Size); err != nil {
 		return nil, 0, fmt.Errorf("content %s: %w", id, err)
 	}
-	r, err := openFile(v.s.contentPath(&c), c.Size)
+	r, err := v.s.open(ctx, &c)
 	if err != nil {
 		return nil, 0, disk(err)
 	}
@@ -233,16 +248,13 @@ func difference(old, new []byte) []edit {
 	return []edit{{At: a, Len: len(old) - a - b, New: new[a : len(new)-b]}}
 }
 
-func (s *Store) removalsDir() string { return filepath.Join(s.dir, "removals") }
-
 // RemovalWriteFile writes the file for a restore, outside the database, before
 // anything changes. A file that is there stays as it is.
 func (s *Store) RemovalWriteFile(ctx context.Context, id format.RowID) error {
-	path := filepath.Join(s.removalsDir(), id.String()+".json")
-	if _, err := os.Stat(path); err == nil {
-		return nil
-	} else if !errors.Is(err, fs.ErrNotExist) {
-		return disk(err)
+	object := "removals/" + id.String() + ".json"
+	found := false
+	if err := s.objects().List(ctx, object, func(string, int64, time.Time) error { found = true; return nil }); err != nil || found {
+		return err
 	}
 	j, err := s.loadJob(ctx, id)
 	if err != nil {
@@ -326,7 +338,7 @@ func (s *Store) RemovalWriteFile(ctx context.Context, id format.RowID) error {
 	if err != nil {
 		return err
 	}
-	return disk(s.writeAtomic(path, b))
+	return disk(s.writeObject(ctx, object, b))
 }
 
 func (s *Store) writeAtomic(path string, b []byte) error {
@@ -444,7 +456,7 @@ func (s *Store) unswitched(ctx context.Context, tx *sql.Tx, j *job, since int64)
 		if found {
 			break
 		}
-		at, err := s.searchFile(&c, j.ns)
+		at, err := s.searchFile(ctx, &c, j.ns)
 		if err != nil {
 			return false, err
 		}
@@ -707,7 +719,7 @@ func (s *Store) exchangeRows(ctx context.Context, tx *sql.Tx, j *job, dirs map[f
 		if err := do(`DELETE FROM snapshots WHERE pool_id=$1 AND kind='base'`, j.pool[:]); err != nil {
 			return err
 		}
-		b, err := json.Marshal(snapshotFiles{base.Files, base.Tips})
+		b, err := json.Marshal(snapshotFiles{Files: base.Files, Tips: base.Tips})
 		if err != nil {
 			return err
 		}

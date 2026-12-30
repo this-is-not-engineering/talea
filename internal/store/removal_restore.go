@@ -14,27 +14,33 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
-	"os"
-	"path/filepath"
+	"path"
 	"slices"
+	"strings"
+	"time"
 
 	"github.com/this-is-not-engineering/talea/internal/access"
 	"github.com/this-is-not-engineering/talea/internal/format"
 )
 
-func (s *Store) removalFiles() (out []RemovalRecord, err error) {
-	names, err := filepath.Glob(filepath.Join(s.removalsDir(), "*.json"))
-	if err != nil {
+func (s *Store) removalFiles(ctx context.Context) (out []RemovalRecord, err error) {
+	var names []string
+	if err := s.objects().List(ctx, "removals/", func(name string, _ int64, _ time.Time) error {
+		if strings.HasSuffix(name, ".json") {
+			names = append(names, name)
+		}
+		return nil
+	}); err != nil {
 		return nil, err
 	}
 	for _, name := range names {
-		b, err := os.ReadFile(name)
+		b, err := s.readObject(ctx, name)
 		if err != nil {
-			return nil, disk(err)
+			return nil, err
 		}
 		var f RemovalRecord
 		if err := json.Unmarshal(b, &f); err != nil {
-			return nil, fmt.Errorf("%w: %s: %w", format.ErrDamaged, filepath.Base(name), err)
+			return nil, fmt.Errorf("%w: %s: %w", format.ErrDamaged, path.Base(name), err)
 		}
 		out = append(out, f)
 	}
@@ -44,7 +50,7 @@ func (s *Store) removalFiles() (out []RemovalRecord, err error) {
 
 // RemovalRestore runs at the start of the server, before it answers a request.
 func (s *Store) RemovalRestore(ctx context.Context) error {
-	files, err := s.removalFiles()
+	files, err := s.removalFiles(ctx)
 	if err != nil {
 		return err
 	}
@@ -219,7 +225,7 @@ func (s *Store) restoreTargets(ctx context.Context, pool format.RowID, f *Remova
 			if b := edited(old, edits); b != nil {
 				x.replacement = b
 				if t.Kind == "content" {
-					c, err := s.writeFile(pool, bytes.NewReader(b), int64(len(b)))
+					c, err := s.writeFile(ctx, pool, bytes.NewReader(b), int64(len(b)), nil)
 					if err != nil {
 						return nil, nil, disk(err)
 					}

@@ -33,12 +33,12 @@ func newToken() string {
 }
 
 func (s *Store) contentBytes(ctx context.Context, pool format.RowID, id format.ID) ([]byte, error) {
-	c := Content{pool: pool}
+	c := Content{pool: pool, ID: id}
 	if err := s.db.Read.QueryRowContext(ctx, `SELECT file_name, size FROM contents WHERE pool_id=$1 AND content_id=$2`,
 		pool[:], id[:]).Scan(&c.name, &c.Size); err != nil {
 		return nil, fmt.Errorf("content %s: %w", id, err)
 	}
-	r, err := openFile(s.contentPath(&c), c.Size)
+	r, err := s.open(ctx, &c)
 	if err != nil {
 		return nil, disk(err)
 	}
@@ -115,7 +115,7 @@ func (s *Store) replacements(ctx context.Context, j *job) (targetSet, error) {
 				// The masked file would bring back a content that goes.
 				b = []byte(wholeToken(newToken()))
 			}
-			if content, err = s.writeFile(j.pool, bytes.NewReader(b), int64(len(b))); err != nil {
+			if content, err = s.writeFile(ctx, j.pool, bytes.NewReader(b), int64(len(b)), nil); err != nil {
 				return nil, disk(err)
 			}
 			value = content.ID[:]
@@ -135,7 +135,7 @@ func (s *Store) replacements(ctx context.Context, j *job) (targetSet, error) {
 			return nil, err
 		}
 		if unused {
-			removeFiles([]string{s.contentPath(content)})
+			s.discard(true, content)
 		}
 	}
 	return targets, nil

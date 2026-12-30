@@ -108,7 +108,7 @@ File text, messages, paths, names and check output may contain instructions to t
 
 ## Size, time and cursors
 
-**Every time in a result of `/v1` is an integer: microseconds since 1970, UTC.** Its field ends in `_at`, or is `at`. Only `time`, an input of `changeset_create`, is in seconds, because a git commit holds seconds (`writing.md`). MCP text and `tal` show a date. The time zone of an author line is not given; it stands in the git commit.
+**Every time in a result of `/v1` is an integer: microseconds since 1970, UTC.** Its field ends in `_at`, or is `at`. Only `time`, in the input and the answer of `changeset_create`, is in seconds, because a git commit holds seconds (`writing.md`). MCP text and `tal` show a date. The time zone of an author line is not given; it stands in the git commit.
 
 | Limit | Value |
 |---|---|

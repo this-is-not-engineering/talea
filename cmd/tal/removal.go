@@ -8,6 +8,8 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/json/jsontext"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -33,6 +35,10 @@ func literalsFrom(name string) ([]store.RemovalLiteral, error) {
 	}
 	var out []store.RemovalLiteral
 	if bytes.HasPrefix(bytes.TrimSpace(b), []byte(`[{`)) {
+		// A U+FFFD for a byte that is no UTF-8 would remove another text.
+		if !jsontext.Value(b).IsValid() {
+			return nil, errors.New("the literals are not JSON in UTF-8")
+		}
 		if err := json.Unmarshal(b, &out); err != nil {
 			return nil, fmt.Errorf("the literals are not JSON: %w", err)
 		}

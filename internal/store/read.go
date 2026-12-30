@@ -92,7 +92,7 @@ func (s *Store) OpenContent(ctx context.Context, repo, pool format.RowID, conten
 	if err != nil {
 		return nil, 0, err
 	}
-	c := Content{pool: pool}
+	c := Content{pool: pool, ID: content}
 	err = s.db.Read.QueryRowContext(ctx, `SELECT file_name, size FROM contents WHERE pool_id=$1 AND content_id=$2`,
 		pool[:], content[:]).Scan(&c.name, &c.Size)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -101,7 +101,7 @@ func (s *Store) OpenContent(ctx context.Context, repo, pool format.RowID, conten
 	if err != nil {
 		return nil, 0, err
 	}
-	r, err := openFile(s.contentPath(&c), c.Size)
+	r, err := s.open(ctx, &c)
 	if err != nil {
 		return nil, 0, fmt.Errorf("%w: content %s: %w", db.ErrUnavailable, content, err)
 	}
@@ -135,18 +135,27 @@ func openFile(path string, size int64) (io.ReadSeekCloser, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !strings.HasSuffix(path, ".gz") {
+	gz := strings.HasSuffix(path, ".gz")
+	r, err := decode(f, gz, size)
+	if err != nil || gz {
+		f.Close()
+	}
+	return r, err
+}
+
+// decode gives the raw bytes of a stored file: f itself, or what a compressed
+// one holds. It does not close f.
+func decode(f *os.File, gz bool, size int64) (io.ReadSeekCloser, error) {
+	if !gz {
 		info, err := f.Stat()
 		if err == nil && info.Size() != size {
 			err = fmt.Errorf("%w: the file has another size", format.ErrDamaged)
 		}
 		if err != nil {
-			f.Close()
 			return nil, err
 		}
 		return f, nil
 	}
-	defer f.Close()
 	if size > compressUpTo {
 		return nil, fmt.Errorf("%w: a compressed file above the limit", format.ErrDamaged)
 	}

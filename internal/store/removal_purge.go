@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"io/fs"
 	"maps"
-	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -239,6 +238,40 @@ func (s *Store) exchangeOnce(ctx context.Context, j *job, col textColumn, stmt s
 	return lost, nil
 }
 
+// purgeBucket deletes what a bucket keeps of the removed text beyond the files
+// that are deleted by name: old versions, the files of the old snapshots and of
+// the old base, and the cache of the pool.
+func (s *Store) purgeBucket(ctx context.Context, j *job) error {
+	if s.bucket == nil {
+		return nil
+	}
+	if err := s.cache.dropPool(j.pool); err != nil {
+		return disk(err)
+	}
+	// A file that was deleted before may hold the text too.
+	if err := s.bucket.wipeDeleted(ctx, "contents/"+j.pool.String()+"/"); err != nil {
+		return err
+	}
+	rows, err := removalRepos(ctx, s.db.Read, j.id)
+	if err != nil {
+		return err
+	}
+	var repos []format.RowID
+	for _, x := range rows {
+		repos = append(repos, x.repo)
+	}
+	if j.p.Base != nil {
+		repos = append(repos, j.p.Base.Repo)
+	}
+	if err := s.wipeGit(ctx, repos); err != nil {
+		return err
+	}
+	// Once more a day later, for what a snapshot that was on its way sent late.
+	return s.update(ctx, func(tx *sql.Tx) error {
+		return s.AddJob(ctx, tx, wipeKind+"/"+j.id.String(), wipeKind, format.RowID{}, wipeWork{repos}, snapshotUpload)
+	})
+}
+
 // dropTreesAndContents deletes the contents that were targets and every tree
 // that nothing names now, without the wait of the collector.
 func (s *Store) dropTreesAndContents(ctx context.Context, j *job, targets targetSet) error {
@@ -286,7 +319,7 @@ func (s *Store) dropTreesAndContents(ctx context.Context, j *job, targets target
 					return err
 				}
 			}
-			files = append(files, s.contentPath(&Content{pool: j.pool, name: name}))
+			files = append(files, name)
 		}
 		return s.dropDeadTrees(ctx, tx, j.pool)
 	})
@@ -294,9 +327,9 @@ func (s *Store) dropTreesAndContents(ctx context.Context, j *job, targets target
 		return err
 	}
 	s.dropTrees()
-	for _, f := range files {
-		if err := os.Remove(f); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return disk(err)
+	for _, name := range files {
+		if err := s.deleteFile(ctx, j.pool, name, true); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -385,7 +418,6 @@ func (s *Store) dropStrays(ctx context.Context, j *job, targets targetSet) error
 		if f.pool != j.pool.String() {
 			continue
 		}
-		path := s.contentPath(&Content{pool: j.pool, name: f.name})
 		_, file, _ := strings.Cut(f.name, "/")
 		hexID, _, _ := strings.Cut(file, ".")
 		var id format.ID
@@ -396,37 +428,46 @@ func (s *Store) dropStrays(ctx context.Context, j *job, targets targetSet) error
 			removed = content || lfs
 		}
 		if !removed && len(j.ns) > 0 {
-			info, err := os.Stat(path)
+			removed, err = s.strayHolds(ctx, j.pool, f.name, j.ns)
 			if errors.Is(err, fs.ErrNotExist) {
 				continue
 			}
 			if err != nil {
-				return disk(err)
-			}
-			size := info.Size()
-			if strings.HasSuffix(path, ".gz") {
-				size = compressUpTo
-			}
-			// A half-written or damaged file cannot be read; it goes too.
-			r, err := openFile(path, size)
-			if err != nil {
-				removed = true
-			} else {
-				at, err := j.ns.inReader(r)
-				removed = at >= 0
-				r.Close()
-				if err != nil {
-					return disk(err)
-				}
+				return err
 			}
 		}
 		if removed {
-			if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
-				return disk(err)
+			if err := s.deleteFile(ctx, j.pool, f.name, true); err != nil {
+				return err
 			}
 		}
 	}
 	return nil
+}
+
+// strayHolds tells whether a file without a row has a needle. A half-written or
+// damaged one cannot be read and counts as one that has.
+func (s *Store) strayHolds(ctx context.Context, pool format.RowID, name string, ns needles) (bool, error) {
+	at, damaged, err := s.searchStored(ctx, &Content{pool: pool, name: name}, ns)
+	return at >= 0 || damaged, err
+}
+
+// searchStored searches a file straight in the object store, without the cache
+// and the check of its hash. A missing file is fs.ErrNotExist.
+func (s *Store) searchStored(ctx context.Context, c *Content, ns needles) (at int, damaged bool, err error) {
+	f, err := s.stored(ctx, c)
+	if errors.Is(err, format.ErrDamaged) {
+		return -1, true, nil
+	}
+	if err != nil {
+		return -1, false, err
+	}
+	defer f.Close()
+	at, err = ns.inReader(f)
+	if lost := f.lost(); lost != nil {
+		return -1, false, lost
+	}
+	return at, err != nil, nil
 }
 
 // runUnlinks runs the waiting unlink jobs of the pool now: a content that the
@@ -451,7 +492,7 @@ func (s *Store) runUnlinks(ctx context.Context, pool format.RowID) error {
 		return err
 	}
 	for _, j := range waiting {
-		if err := s.unlink(ctx, j); err != nil {
+		if err := s.unlinkFiles(ctx, j, true); err != nil {
 			return err
 		}
 		if err := s.update(ctx, func(tx *sql.Tx) error {
@@ -521,6 +562,9 @@ func (s *Store) RemovalPurge(ctx context.Context, id format.RowID) error {
 		return err
 	}
 	if err := s.dropStrays(ctx, j, targets); err != nil {
+		return err
+	}
+	if err := s.purgeBucket(ctx, j); err != nil {
 		return err
 	}
 	if err := s.exchangeTexts(ctx, j); err != nil {

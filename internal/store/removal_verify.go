@@ -6,6 +6,8 @@ import (
 	"context"
 	"database/sql"
 	"encoding/binary"
+	"errors"
+	"io/fs"
 	"slices"
 
 	"github.com/this-is-not-engineering/talea/internal/format"
@@ -62,8 +64,8 @@ func (s *Store) noErasedText(ctx context.Context, sum *Summary, report func(Faul
 			return err
 		}
 		for _, c := range contents {
-			has, err := s.searchFile(&c, ns)
-			if err != nil && !damage(err) { // content_bytes reports the damage
+			has, _, err := s.searchStored(ctx, &c, ns)
+			if err != nil && !errors.Is(err, fs.ErrNotExist) { // content_bytes reports a missing or damaged file
 				return err
 			}
 			if has >= 0 {

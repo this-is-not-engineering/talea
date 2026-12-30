@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 
@@ -221,16 +222,20 @@ func (x *searched) check(ctx context.Context, tx *sql.Tx, pool, repo format.RowI
 }
 
 // refuseBytes is check 3 for a content that is being stored.
-func (s *Store) refuseBytes(ctx context.Context, repo format.RowID, c *Content) error {
+func (s *Store) refuseBytes(ctx context.Context, repo format.RowID, c *Content, f *os.File) error {
 	ns, from, err := keptPrints(ctx, s.db.Read, c.pool, repo)
 	if err != nil || len(ns) == 0 {
 		return err
 	}
-	found, err := s.searchFile(c, ns)
-	if err == nil && found >= 0 {
-		err = &RemovedError{Removal: from[found]}
+	r, err := decode(f, c.gzipped(), c.Size)
+	if err != nil {
+		return disk(err)
 	}
-	return err
+	found, err := ns.inReader(r)
+	if err == nil && found >= 0 {
+		return &RemovedError{Removal: from[found]}
+	}
+	return disk(err)
 }
 
 // An account and its agents; an agent has none.

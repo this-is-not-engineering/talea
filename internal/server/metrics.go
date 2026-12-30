@@ -169,7 +169,10 @@ func (s *instance) measureSizes(ctx context.Context) {
 		})
 		return sum
 	}
-	db.StoreBytes.Set(float64(sizes(filepath.Join(s.cfg.DataDir, "contents"))), "contents")
+	// Of a bucket the list says it; a failed one leaves the last value.
+	if contents, err := s.store.ContentBytes(ctx); err == nil {
+		db.StoreBytes.Set(float64(contents), "contents")
+	}
 	db.StoreBytes.Set(float64(sizes(filepath.Join(s.cfg.DataDir, "git"))), "git_copies")
 	var database int64
 	if s.db.Postgres() {

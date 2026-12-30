@@ -25,6 +25,9 @@ type Store struct {
 	db  *db.DB
 	dir string // data_dir
 
+	bucket *Bucket       // nil: the files that never change are below dir
+	cache  *contentCache // of the bucket
+
 	objectsSwept atomic.Int64 // when expireObjects last ran, in microseconds
 
 	durable sync.Map // directories whose own entry is on disk

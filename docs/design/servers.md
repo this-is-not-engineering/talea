@@ -139,7 +139,7 @@ There are two implementations: a directory (write to `tmp/`, fsync, rename, fsyn
 
 1. Up to 5 GiB: one `PUT`, with `DisableMultipart: true`, `If-None-Match: *`, and our hash in `x-amz-checksum-sha256`. The store compares the hash and refuses damaged bytes `[P]`. The client needs `TrailingHeaders: true` for this.
 2. Above 5 GiB, which only a pack can be: multipart with parts of 64 MiB. The client checks each part.
-3. Status 412: the name exists. For a `git/` name the bytes are the same, so this is success. For a `contents/` name it cannot happen, because `file_name` is random.
+3. Status 412: the name exists. This is success. A `git/` name is the hash of its bytes. A `contents/` name is random, so a 412 there means that the answer to an earlier try was lost: the file is ours.
 4. Status 409, 500, 503 or a lost connection: try again, at most 5 times in one minute, then `unavailable`.
 
 A store that ignores `If-None-Match` is no danger: the same name always carries the same bytes. **No other part may use a conditional write as a lock.** In the probe 12 writers sent 12 different files of 80 MB under one name. With one `PUT` each, exactly one won. With multipart all 12 "won", because minio-go 7.4.1 drops the condition when it completes the upload `[P]`.
@@ -361,14 +361,16 @@ The home does it, as the job `snapshot`.
 
 1. Take the maintenance lock of the repository. Repack uses the same lock, so no pack disappears.
 2. Under the mutex of `syncCopy`, note `event_shown`, `removal_no` and all refs. Release the mutex. Pushes may go on; a newer pack in the list does no harm.
-3. List and hash the files. Hashes of files that an earlier row names are taken from there.
-4. `Put` each file that no earlier row names.
+3. List and hash the files. The hash of a `.pack` that an earlier row names is taken from there. The other files can change under their name and are hashed again.
+4. `Put` each file, unless an earlier row names it and the bucket has it.
 5. In one transaction with the epoch check: refuse if `removal_no` changed; insert the row; delete all rows of this repository with `kind = 'copy'` but the newest two.
 6. List `git/<repo_id>/` and delete what no row names and what is older than one day. A slower snapshot of a lost home may still send files; one day is longer than any upload.
 
 Names are never overwritten, because a name is a hash. If a file that a row names is missing after all, the restore uses an older snapshot or the rows. That costs time and no data.
 
-**When.** After the first import. Then, when something has moved since the last one, and one hour has passed or 1,000 new changesets have come. After each full repack. When `repo_place` asks.
+**When.** After the first import. Then, when something has moved since the last one, and one hour has passed or 1,000 new changesets have come. After each full repack. When `repo_place` asks. The job starts when a copy is first opened and looks every five minutes. The first import ends with a full repack, which makes it due at once.
+
+**Restore.** The newest snapshot is tried first, then the older one, then the rows. A snapshot of a fork is used only when the base that it names is there, because its packs lack what the base holds.
 
 Snapshots of the kind `copy` exist only when the contents are in object storage. With local disks a snapshot would lie on the disk that it protects against, and the files of a base stay in `git/base/` alone. There a lost git copy is derived from the rows, also after a restore of a backup.
 
@@ -403,7 +405,7 @@ Reads through the tool API do not stop during this time.
 
 - While it runs, `repos.mode` is `removing`. No server starts a git run for the repository. Every server that sends from it asks for the mode every 2 seconds, and stops its git processes, long downloads and running mirror pushes. No repack, prune, snapshot or `base` job runs.
 - At the end the new git copy takes the place of the old one. The same transaction raises `repos.removal_no` and deletes the rows in `snapshots`. The number is in the row of every snapshot, in the names of the files, in the file `removal_no` beside every copy, and in memory.
-- The files under the old numbers are deleted with `Delete(all = true)`, which also removes old versions. A snapshot that was on its way cannot register, because step 5 of "Making one" compares the number. One day later a job deletes the old prefix a second time, for files that such a snapshot sent late.
+- The files of the repository that no row names are deleted with `Delete(all = true)`, which also removes old versions. A snapshot that was on its way cannot register, because step 5 of "Making one" compares the number. One day later a job does this a second time, for files that such a snapshot sent late.
 - A read copy or a restored directory with the old number is thrown away, never served.
 - The base of the pool is replaced in the same way if it holds the secret.
 - If the home is lost in the middle, the new home finds no usable snapshot and derives the copy from the rows. That takes the full rebuild time.
@@ -891,4 +893,6 @@ All on 2026-12-27, on Linux with 4 processors that other work loaded heavily (lo
 
 **Not checked:** object storage in a cloud; a move with `repo_place`, `tal admin init`, `tal db copy` and `tal contents copy`, which are text only; read copies over HTTP; real servers on several machines; a failover of PostgreSQL; the systemd unit and the first start; `oom_score_adj` in real shortage; the memory limit with an import of ten million objects; `core.bigFileThreshold` and the memory settings; a whole land or push with real conversion, and so every number about them; the pack cache with git 2.98; the slot limits and the machine sizes, which are guesses.
 
-**Built (2026-12-29):** the base of a pool and `unborrow` with git on one machine. Not built: object storage, so no snapshot is made after `unborrow` and a missing base is not fetched.
+**Built (2026-12-29):** the base of a pool and `unborrow` with git on one machine.
+
+**Built (2026-12-30):** shape C with one server, on SQLite and on PostgreSQL: `Objects` for a directory and a bucket, the read cache, the sweep, backup and restore, `tal verify`, removal, `tal contents copy`, and snapshots with their restore. The tests ran against a small S3 server in Go (`internal/taltest`) that checks signatures and can fail on demand. No run used another S3 server or a cloud, and the multipart upload ran only with a lowered limit. Not built: homes, leases, moves of a home, gRPC between servers, the pack cache, read copies, `tal db copy` and the snapshot that `repo_place` asks for. The read cache is cleared by the removal job itself; the look once a minute at `removal_no` comes with several servers. Of the tests above, parts of 6, 7, 19 and 20 ran.

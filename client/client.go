@@ -23,6 +23,8 @@
 // No method repeats a call by itself. An Error with Retry says that the same
 // call can succeed later.
 //
+// A conflict of Land or ChangesetCombine says what to decide: Error.Conflict.
+//
 // # Lists
 //
 // A long answer comes in pages. An answer with a Cursor has more: send the same
@@ -32,13 +34,17 @@
 //
 // Events gives the events of up to 100 repositories after a position. With WaitS
 // it waits for the next one, so a loop over it is a stream. Keep the position of
-// the last event that was handled: Repos[].After of an answer is the next one.
+// the last event that was handled: Repos[].After of an answer is the next one. A
+// repository with an Error there makes every later call return at once: leave it
+// out, or read it anew.
 //
 // # Values
 //
 // An id is opaque text: compare it only for equality. A time in an answer is in
-// microseconds since 1970, UTC. A path that is not clean UTF-8 begins with "/"
-// and has its bytes as %XX.
+// microseconds since 1970, UTC; only Time of ChangesetCreate is in seconds, in
+// its input and its answer. A string in the input of an operation is UTF-8, else
+// the call fails and nothing is sent. A path that is not clean UTF-8 begins with
+// "/" and has its bytes as %XX.
 package client
 
 //go:generate go run ../tools/clientgen
@@ -47,6 +53,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -134,6 +142,16 @@ func (e *Error) Error() string {
 	return s
 }
 
+// Conflict is the typed form of the Details of a conflict of Land or
+// ChangesetCombine; nil for another error.
+func (e *Error) Conflict() *Conflict {
+	c := new(Conflict)
+	if e.Code != CodeConflict || json.Unmarshal(e.Details, c) != nil || len(c.Conflicts) == 0 {
+		return nil
+	}
+	return c
+}
+
 // Answer reads and closes an answer. It gives the body of an answer of 200, else
 // the *Error that it holds.
 func Answer(res *http.Response) ([]byte, error) {
@@ -165,7 +183,14 @@ func Answer(res *http.Response) ([]byte, error) {
 // out is not nil, and returns the answer as it came. The method of an operation
 // is the typed form of it.
 func (c *Client) Call(ctx context.Context, op string, in, out any) ([]byte, error) {
-	data, err := json.Marshal(in)
+	if v, ok := in.(interface{ check() error }); ok {
+		if err := v.check(); err != nil {
+			return nil, err
+		}
+	}
+	// Bytes that are no UTF-8 would arrive as U+FFFD, which the server cannot
+	// see. Without HTML escapes a text of markup does not grow to the body limit.
+	data, err := jsonv2.Marshal(in, json.DefaultOptionsV1(), jsontext.AllowInvalidUTF8(false), jsontext.EscapeForHTML(false))
 	if err != nil {
 		return nil, err
 	}
@@ -190,4 +215,21 @@ func (in *ChangesetCreateInput) setTime() {
 		now := time.Now().Unix()
 		in.Time = &now
 	}
+}
+
+// A nil Scope or To is valid and drastic, and also what a caller has who forgot
+// the field. So the caller says that it is meant.
+
+func (in TokenCreateInput) check() error {
+	if (in.Scope == nil) != in.FullScope {
+		return errors.New("token_create: set Scope, or FullScope for a token without limits")
+	}
+	return nil
+}
+
+func (in RefSetInput) check() error {
+	if (in.To == nil) != in.Delete {
+		return errors.New("ref_set: set To, or Delete to delete the ref")
+	}
+	return nil
 }
