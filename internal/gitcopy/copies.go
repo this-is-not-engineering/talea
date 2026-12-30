@@ -73,6 +73,7 @@ type gitCopy struct {
 	epoch int64
 	runs  *sync.WaitGroup  // of Reading
 	live  map[*gitRun]bool // the register of running
+	lost  bool             // by Lose, until the copy is open again
 }
 
 func (g *gitCopy) opened() (dir string, epoch int64) {
@@ -85,6 +86,9 @@ func (g *gitCopy) set(dir string, epoch int64) {
 	g.at.Lock()
 	defer g.at.Unlock()
 	g.dir, g.epoch = dir, epoch
+	if dir != "" {
+		g.lost = false
+	}
 }
 
 // How often KeepCurrent looks. A test sets it shorter.

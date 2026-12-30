@@ -24,8 +24,8 @@ import (
 // gitRun is one entry of the register: a clone, a fetch, a push, a job of a home
 // or work on the copy.
 type gitRun struct {
-	push bool
-	stop context.CancelCauseFunc
+	push, cut bool // cut: Lose stopped it
+	stop      context.CancelCauseFunc
 }
 
 // running registers work on the git copy of repo. The context ends when the home
@@ -36,7 +36,7 @@ type gitRun struct {
 func (c *Copies) running(ctx context.Context, repo format.RowID, push bool) (context.Context, func()) {
 	g := c.copyOf(repo)
 	ctx, stop := context.WithCancelCause(ctx)
-	run := &gitRun{push, stop}
+	run := &gitRun{push: push, stop: stop}
 	g.at.Lock()
 	defer g.at.Unlock()
 	if g.live == nil {
@@ -44,35 +44,48 @@ func (c *Copies) running(ctx context.Context, repo format.RowID, push bool) (con
 	}
 	g.live[run] = true
 	return ctx, sync.OnceFunc(func() {
-		lost := errors.Is(context.Cause(ctx), store.ErrNotHome)
 		stop(nil)
 		g.at.Lock()
 		delete(g.live, run)
-		last := len(g.live) == 0
+		last := run.cut && !g.usedLocked()
 		g.at.Unlock()
-		if lost && last {
+		if last {
 			c.dropSoon(repo)
 		}
 	})
 }
 
-// end stops the runs of one copy, all or the pushes, and counts those that are
-// still in the register.
+// end stops the runs of one copy and counts those that are still in the
+// register: the pushes only, or all of them because the home is lost.
 func (g *gitCopy) end(pushesOnly bool) (left int) {
 	g.at.Lock()
 	defer g.at.Unlock()
 	for run := range g.live {
 		if run.push || !pushesOnly {
 			run.stop(store.ErrNotHome)
+			run.cut = run.cut || !pushesOnly
 		}
 	}
+	g.lost = g.lost || !pushesOnly
 	return len(g.live)
 }
 
+// used says whether a run may use the directory. After a loss only the runs that
+// Lose stopped may: a later one is refused at the epoch, and callers that ask on
+// and on must not keep the directory.
 func (g *gitCopy) used() bool {
 	g.at.Lock()
 	defer g.at.Unlock()
-	return len(g.live) > 0
+	return g.usedLocked()
+}
+
+func (g *gitCopy) usedLocked() bool {
+	for run := range g.live {
+		if run.cut || !g.lost {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *Copies) all() map[format.RowID]*gitCopy {
@@ -181,6 +194,10 @@ func (c *Copies) dropForeign(ctx context.Context, repo format.RowID) error {
 	}
 	if err != nil {
 		return err
+	}
+	// An epoch that rose by two takes the open directory too.
+	if _, open := g.opened(); open != epoch {
+		g.set("", 0)
 	}
 	paths, err := c.foreign(repo, epoch)
 	for _, path := range paths {
