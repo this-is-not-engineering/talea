@@ -645,7 +645,7 @@ From memory, not read again: `CREATE INDEX CONCURRENTLY`, `syncfs`, advisory loc
 - A forced push that drops very many commits. It writes one draft for each.
 - The speed of "create and move" with the join of chains and the drafts of step 8. The table has it without them.
 - The other parts' share of `moveRefs`, `repo_fork`, `expire` and `purge_repo`.
-- A real power loss. A cloud object store other than one run against R2 (see `servers.md`). Several servers.
+- A real power loss. A cloud object store other than one run by hand (see `servers.md`). Several servers.
 - `forced`, the walk over chains for protected branches, `draft_keep`, the daily limit in step 9 of create, the renewal of leases.
 - The delay before `unlink`. The probe deleted at once, which is harder for the races.
 - The answers for SHA-1 collisions. They follow from the unique indexes.

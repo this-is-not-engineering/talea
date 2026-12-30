@@ -286,7 +286,7 @@ func TestBucketDeleteAll(t *testing.T) {
 	}
 }
 
-// R2 and Garage have no versions and answer 501 to a list of them.
+// A service without versions answers 501 to a list of them.
 func TestBucketWithoutVersions(t *testing.T) {
 	quick(t)
 	ctx := t.Context()
