@@ -356,7 +356,7 @@ func (s *Store) restoreTargets(ctx context.Context, pool format.RowID, records [
 		switch t.Kind {
 		case "name":
 			x.replacement = t.Replacement
-		case "content", "dropped":
+		case "content", "dropped", "lfs":
 			lost, pointer, err := s.lostContent(ctx, pool, x.id)
 			if err != nil {
 				return nil, nil, err
@@ -364,6 +364,11 @@ func (s *Store) restoreTargets(ctx context.Context, pool format.RowID, records [
 			// A dropped file that is still there is as any other.
 			if t.Kind == "dropped" && !lost {
 				continue
+			}
+			// The bytes of an object stay one, except where the backup has them
+			// as a file that is gone: that one is replaced as any content.
+			if t.Kind == "lfs" && (!lost || pointer) {
+				break
 			}
 			x.kind = "content"
 			switch {

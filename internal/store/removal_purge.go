@@ -280,9 +280,19 @@ func (s *Store) purgeBucket(ctx context.Context, j *job, targets targetSet) erro
 	if err := s.cache.dropPool(j.pool); err != nil {
 		return disk(err)
 	}
+	other, err := s.otherPools(ctx, j.pool)
+	if err != nil {
+		return err
+	}
 	// A file that was deleted before may hold the text too.
-	if err := s.bucket.wipeDeleted(ctx, "contents/"+j.pool.String()+"/", func(object string, open func() (io.ReadCloser, error)) (bool, error) {
+	// shortcut: the versions of all pools are listed at once, to find those of
+	// gone pools; list by pool when that takes too much memory.
+	if err := s.bucket.wipeDeleted(ctx, "contents/", func(object string, open func() (io.ReadCloser, error)) (bool, error) {
 		c, ok := fileContent(object)
+		own := strings.HasPrefix(object, "contents/"+j.pool.String()+"/")
+		if !own && (!ok || other[c.pool.String()]) {
+			return false, nil
+		}
 		if !ok || j.everyDropped() {
 			return true, nil
 		}
@@ -453,11 +463,15 @@ func (s *Store) dropStrays(ctx context.Context, j *job, targets targetSet) error
 	if err != nil {
 		return err
 	}
+	other, err := s.otherPools(ctx, j.pool)
+	if err != nil {
+		return err
+	}
 	for _, f := range found {
-		if f.pool != j.pool.String() {
+		c, ok := fileContent("contents/" + f.pool + "/" + f.name)
+		if other[f.pool] || !ok && f.pool != j.pool.String() {
 			continue
 		}
-		c, ok := fileContent("contents/" + f.pool + "/" + f.name)
 		removed := f.unlinked && j.everyDropped()
 		if ok && !removed {
 			removed, err = s.holdsRemoved(j, targets, &c, func() (io.ReadCloser, error) {
@@ -471,12 +485,24 @@ func (s *Store) dropStrays(ctx context.Context, j *job, targets targetSet) error
 			}
 		}
 		if removed {
-			if err := s.deleteFile(ctx, j.pool, f.name, true); err != nil {
+			if err := s.deleteFile(ctx, c.pool, f.name, true); err != nil {
 				return err
 			}
 		}
 	}
 	return nil
+}
+
+// otherPools gives, by name, the pools that stand beside pool. A removal takes
+// the files of pool and of the pools that are gone, as that of a deleted fork
+// that was split off: nobody else takes those.
+func (s *Store) otherPools(ctx context.Context, pool format.RowID) (map[string]bool, error) {
+	ids, err := rowIDs(ctx, s.db.Read, `SELECT pool_id FROM pools WHERE pool_id<>$1`, pool[:])
+	out := map[string]bool{}
+	for _, id := range ids {
+		out[id.String()] = true
+	}
+	return out, err
 }
 
 // searchStored searches a file straight in the object store, without the cache
@@ -544,12 +570,23 @@ func (s *Store) RemovalPurge(ctx context.Context, id format.RowID) error {
 	if err != nil || j.state != "running" || j.phase != "purge" {
 		return err
 	}
-	var splitting int
-	if err := s.db.Read.QueryRowContext(ctx, `SELECT count(*) FROM jobs j JOIN repos r ON r.repo_id=j.repo_id
-		WHERE j.kind='split_pool' AND r.pool_id=$1`, j.pool[:]).Scan(&splitting); err != nil {
+	// Only a half-made pool is waited for: a split that has none waits for the
+	// removal itself.
+	half := false
+	if err := each(ctx, s.db.Read, func(rows *sql.Rows) error {
+		var payload []byte
+		var w splitWork
+		err := rows.Scan(&payload)
+		if err == nil {
+			err = json.Unmarshal(payload, &w)
+		}
+		half = half || w.Pool != (format.RowID{}) && w.Pool != j.pool
+		return err
+	}, `SELECT j.payload FROM jobs j JOIN repos r ON r.repo_id=j.repo_id
+		WHERE j.kind='split_pool' AND r.pool_id=$1`, j.pool[:]); err != nil {
 		return err
 	}
-	if splitting > 0 {
+	if half {
 		return ErrSplitting
 	}
 	targets, _, err := s.targetSet(ctx, s.db.Read, id)
@@ -575,7 +612,10 @@ func (s *Store) RemovalPurge(ctx context.Context, id format.RowID) error {
 	if err := s.update(ctx, func(tx *sql.Tx) error {
 		for _, stmt := range []string{`UPDATE removal_targets SET replacement=NULL WHERE removal_id=$1 AND kind IN ('tail','tag')`,
 			`DELETE FROM removal_rewrites WHERE removal_id=$1`,
-			`UPDATE removals SET request=NULL WHERE removal_id=$1`} {
+			`UPDATE removals SET request=NULL WHERE removal_id=$1`,
+			// The plan of another one can name what this one takes out.
+			`UPDATE removals SET position=NULL WHERE state<>'running' AND (pool_id=(SELECT pool_id FROM removals WHERE removal_id=$1)
+				OR NOT EXISTS (SELECT 1 FROM pools p WHERE p.pool_id=removals.pool_id))`} {
 			if _, err := tx.ExecContext(ctx, stmt, id[:]); err != nil {
 				return err
 			}

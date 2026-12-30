@@ -67,6 +67,8 @@ type S3Fault struct {
 	Lose   bool          // do the write, then drop the connection
 	// Stall holds a body that long: a PUT is not read, a GET stops in the middle.
 	Stall time.Duration
+	// Versions takes only the lists of versions.
+	Versions bool
 }
 
 // NewS3 makes an empty bucket with versions. The credentials are put into the
@@ -331,12 +333,13 @@ func (s *S3) Requests(method, part string) (n int) {
 }
 
 // fault notes the request and gives the fault for it, or an empty one.
-func (s *S3) fault(method, key string) S3Fault {
+func (s *S3) fault(method, key string, versions bool) S3Fault {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.log = append(s.log, method+" "+key)
 	for _, f := range s.faults {
-		if f.Times != 0 && (f.Method == "" || f.Method == method) && strings.Contains(key, f.Key) {
+		if f.Times != 0 && (f.Method == "" || f.Method == method) && strings.Contains(key, f.Key) &&
+			(versions || !f.Versions) {
 			if f.Times > 0 {
 				f.Times--
 			}
@@ -347,7 +350,7 @@ func (s *S3) fault(method, key string) S3Fault {
 }
 
 var s3Codes = map[int]string{403: "AccessDenied", 409: "ConditionalRequestConflict", 412: "PreconditionFailed",
-	500: "InternalError", 503: "SlowDown"}
+	500: "InternalError", 501: "NotImplemented", 503: "SlowDown"}
 
 // Without compression the proxy passes on what the client and MinIO said.
 var s3Transport = &http.Transport{DisableCompression: true, MaxIdleConnsPerHost: 64}
@@ -360,7 +363,7 @@ func (s *S3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if key == "" {
 		key = r.URL.Query().Get("prefix")
 	}
-	f := s.fault(r.Method, key)
+	f := s.fault(r.Method, key, r.URL.Query().Has("versions"))
 	if r.Method == http.MethodPut {
 		time.Sleep(f.Stall)
 	}
