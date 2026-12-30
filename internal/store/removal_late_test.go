@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -699,5 +700,254 @@ func TestRestoreTakesFileOfOtherPool(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+// What a repository has dropped since the backup is in the restored pool again,
+// and only the record of the other pool, whose row has nothing to run for, has
+// the edits.
+func TestRestoreOfDroppedChangesetBesideSplit(t *testing.T) {
+	quick(t)
+	const secret = "hunter2 and the diagnosis of eve"
+	for _, what := range []string{"changeset", "tag", "changeset, other row first", "tag, other row first"} {
+		kind, reversed := strings.CutSuffix(what, ", other row first")
+		t.Run(what, func(t *testing.T) {
+			eachBackup(t, func(t *testing.T, s *Store, dsn string) {
+				app := appRepo(t, s)
+				serverAdminAccount(t, s, ana)
+				_, err := visibility(t, s, "ana/app", "public")
+				must(t, err)
+				base := commit(t, s, app, "one", map[string]string{"a": "1"})
+				move(t, s, app, main_, base)
+				var own, tag format.ID
+				if kind == "tag" {
+					own = commit(t, s, app, "three", map[string]string{"a": "1"}, base)
+					move(t, s, app, "refs/heads/old", own)
+					tag = taggedAs(t, s, app, own, "tag v1\ntagger ana <ana@example.com> 1700000000 +0000\n\n"+secret+"\n")
+				} else {
+					own = commit(t, s, app, secret, map[string]string{"a": "1"}, base)
+					move(t, s, app, "refs/heads/old", own)
+				}
+				backup, err := s.Backup(ctx, dsn, filepath.Join(t.TempDir(), "backups"))
+				must(t, err)
+				_, err = s.RepoFork(ctx, ana, format.RowID{}, RepoForkInput{Repo: "ana/app", To: "ana/copy"})
+				must(t, err)
+				_, err = visibility(t, s, "ana/copy", "private", app.String())
+				must(t, err)
+				runJobs(t, s, "split_pool")
+				runJobs(t, s, "collect")
+				in := RemovalCreateInput{Repo: "ana/copy", Literals: []RemovalLiteral{{Find: "hunter2"}}}
+				if kind == "tag" {
+					moveAll(t, s, callOf(app, to("refs/tags/v1", tag, format.ID{}), to("refs/heads/old", own, format.ID{})))
+					in.Tags = []string{"v1"}
+				} else {
+					moveAll(t, s, callOf(app, to("refs/heads/old", own, format.ID{})))
+					in.Changesets = []format.ID{own}
+				}
+				exec(t, s, `UPDATE drafts SET expires_at=1`)
+				runExpire(t, s)
+				runJobs(t, s, "collect")
+				made, err := s.RemovalCreate(ctx, ana, in)
+				must(t, err)
+				if len(made.Blocked) != 2 {
+					t.Fatalf("%+v", made)
+				}
+				// The order of the start is the order after the restore.
+				if reversed {
+					slices.Reverse(made.Blocked)
+				}
+				for _, b := range made.Blocked {
+					finishRemoval(t, s, b.RemovalID)
+				}
+				again := restoredStore(t, s, dsn, backup)
+				ran(t, again, app)
+				noTrace(t, again, "hunter2 ", "diagnosis of eve")
+				noFaults(t, again)
+			})
+		})
+	}
+}
+
+// The first removal that runs again makes of the new content of the second one
+// what the second one needs, and does not use it itself.
+func TestRestoreKeepsNewContentOfALaterRemoval(t *testing.T) {
+	quick(t)
+	for _, place := range []string{"disk", "bucket"} {
+		t.Run(place, func(t *testing.T) {
+			eachBackup(t, func(t *testing.T, s *Store, dsn string) {
+				if place == "bucket" {
+					inBucket(t, s)
+				}
+				repo := appRepo(t, s)
+				serverAdminAccount(t, s, ana)
+				other, err := s.RepoCreate(ctx, ana, format.RowID{}, RepoCreateInput{Repo: "ana/other"})
+				must(t, err)
+				const file = "x=hunter2\ny=swordfish\n"
+				head := commit(t, s, repo, "one", map[string]string{"f": file})
+				move(t, s, repo, main_, head)
+				there := commit(t, s, other.ID, "two", map[string]string{"f": file})
+				move(t, s, other.ID, main_, there)
+				backup, err := s.Backup(ctx, dsn, filepath.Join(t.TempDir(), "backups"))
+				must(t, err)
+				removed(t, s, repo, "hunter2")
+				made, err := s.RemovalCreate(ctx, ana, RemovalCreateInput{Repo: "ana/app", AllPools: true,
+					Literals: []RemovalLiteral{{Find: "swordfish"}}})
+				must(t, err)
+				for _, b := range made.Blocked {
+					finishRemoval(t, s, b.RemovalID)
+				}
+				again := restoredStore(t, s, dsn, backup)
+				ran(t, again, repo)
+				for id, h := range map[format.RowID]format.ID{repo: head, other.ID: there} {
+					if got, want := fileAt(t, again, poolID(t, again, id), h, "f"), fileAt(t, s, poolID(t, s, id), h, "f"); got != want {
+						t.Errorf("the file %q, the removals made %q", got, want)
+					}
+				}
+				// The other repository keeps the first text, which only app gave up.
+				noTrace(t, again, "swordfish")
+				noFaults(t, again)
+			})
+		})
+	}
+}
+
+// The collector of a split waits for a removal of the old pool: it would take
+// changesets that the removal has rewritten.
+func TestCollectWaitsForRemoval(t *testing.T) {
+	quick(t)
+	eachStore(t, func(t *testing.T, s *Store) {
+		repo, copied, shared := forkedApp(t, s, "one")
+		own := commit(t, s, copied, "hunter2", map[string]string{"f": "hunter2"}, shared)
+		moveAll(t, s, callOf(copied, to("refs/heads/own", format.ID{}, own)))
+		old := poolID(t, s, repo)
+		_, err := visibility(t, s, "ana/copy", "private", repo.String())
+		must(t, err)
+		runJobs(t, s, "split_pool")
+		made, err := s.RemovalCreate(ctx, ana, RemovalCreateInput{Repo: "ana/app",
+			Literals: []RemovalLiteral{{Find: "hunter2"}}})
+		must(t, err)
+		for _, b := range made.Blocked {
+			if poolOfRemoval := one[[]byte](t, s, `SELECT pool_id FROM removals WHERE removal_id=$1`, b.RemovalID[:]); format.RowID(poolOfRemoval) != old {
+				finishRemoval(t, s, b.RemovalID)
+				continue
+			}
+			atSwitch(t, s, b.RemovalID, func() {
+				runJobs(t, s, "collect")
+				must(t, s.RemovalWriteFile(ctx, b.RemovalID))
+			})
+			ended(t, s, repo, b.RemovalID)
+		}
+		exec(t, s, `UPDATE jobs SET run_after=0 WHERE kind='collect'`)
+		runJobs(t, s, "collect")
+		if n := one[int](t, s, `SELECT count(*) FROM jobs WHERE kind='collect'`); n != 0 {
+			t.Error(n, "jobs collect stay")
+		}
+		if inPool(t, s, "changesets", "changeset_id", old, own[:]) != 0 {
+			t.Error("the changeset of the fork stays in the old pool")
+		}
+		noTrace(t, s, "hunter2")
+		noFaults(t, s)
+	})
+}
+
+// A backup from a removal's copies or hold, restored after a later removal wiped
+// a file: the first one runs again, and does not stop at that file.
+func TestRestoreOfBackupDuringCopiesThenAnother(t *testing.T) {
+	quick(t)
+	for _, place := range []string{"disk", "bucket"} {
+		for _, phase := range []string{"copies", "hold"} {
+			t.Run(place+", "+phase, func(t *testing.T) {
+				eachBackup(t, func(t *testing.T, s *Store, dsn string) {
+					if place == "bucket" {
+						inBucket(t, s)
+					}
+					repo, id, head := removalOf(t, s, map[string]string{"a": bucketSecret, "b": secondSecret},
+						RemovalCreateInput{Literals: []RemovalLiteral{{Find: bucketSecret}}})
+					must(t, s.RemovalScan(ctx, id, nil))
+					startNow(t, s, id)
+					must(t, s.RemovalRewrite(ctx, id))
+					must(t, s.RemovalWriteFile(ctx, id))
+					exec(t, s, `UPDATE removals SET phase=$1 WHERE removal_id=$2`, phase, id[:])
+					backup, err := s.Backup(ctx, dsn, filepath.Join(t.TempDir(), "backups"))
+					must(t, err)
+					must(t, s.RemovalSwitch(ctx, id, nil))
+					ended(t, s, repo, id)
+					removed(t, s, repo, secondSecret)
+
+					again := restoredStore(t, s, dsn, backup)
+					ran(t, again, repo)
+					if got, want := gitOfChangeset(t, again, head), gitOfChangeset(t, s, head); got != want {
+						t.Errorf("git id %s, the removals made %s", got, want)
+					}
+					noTrace(t, again, bucketSecret, secondSecret)
+					noFaults(t, again)
+				})
+			})
+		}
+	}
+}
+
+// Two requests take the same text from two pools, and the rows run mixed. After
+// the restore the edits that the second request made in one pool do not fit
+// what the first one left in the other, and nothing of them is used there.
+func TestRestoreOfTwoRequestsMixed(t *testing.T) {
+	quick(t)
+	const message = "hunter2 was here"
+	for _, when := range []string{"before", "after"} {
+		t.Run(when+" the split", func(t *testing.T) {
+			eachBackup(t, func(t *testing.T, s *Store, dsn string) {
+				repo, copied, shared := forkedApp(t, s, message)
+				var backup string
+				back := func() {
+					var err error
+					backup, err = s.Backup(ctx, dsn, filepath.Join(t.TempDir(), "backups"))
+					must(t, err)
+				}
+				if when == "before" {
+					back()
+				}
+				old := poolID(t, s, repo)
+				_, err := visibility(t, s, "ana/app", "private", copied.String())
+				must(t, err)
+				runJobs(t, s, "split_pool")
+				runJobs(t, s, "collect")
+				if when == "after" {
+					back()
+				}
+				// The rows of a request, that of the old pool first.
+				request := func() []format.RowID {
+					made, err := s.RemovalCreate(ctx, ana, RemovalCreateInput{Repo: "ana/copy", AllPools: true,
+						Literals: []RemovalLiteral{{Find: "hunter2"}}})
+					must(t, err)
+					if len(made.Blocked) != 2 {
+						t.Fatalf("%+v", made)
+					}
+					ids := []format.RowID{made.Blocked[0].RemovalID, made.Blocked[1].RemovalID}
+					if format.RowID(one[[]byte](t, s, `SELECT pool_id FROM removals WHERE removal_id=$1`, ids[0][:])) != old {
+						ids[0], ids[1] = ids[1], ids[0]
+					}
+					return ids
+				}
+				first := request()
+				finishRemoval(t, s, first[0])
+				second := request()
+				for _, id := range []format.RowID{second[0], second[1], first[1]} {
+					finishRemoval(t, s, id)
+				}
+				again := restoredStore(t, s, dsn, backup)
+				ran(t, again, repo)
+				for _, r := range []format.RowID{repo, copied} {
+					want, err := s.ReadTail(ctx, r, poolID(t, s, r), shared)
+					must(t, err)
+					got, err := again.ReadTail(ctx, r, poolID(t, again, r), shared)
+					must(t, err)
+					if string(got) != string(want) {
+						t.Errorf("the message %q, the removals made %q", got, want)
+					}
+				}
+				noTrace(t, again, "hunter2 ")
+				noFaults(t, again)
+			})
+		})
 	}
 }

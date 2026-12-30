@@ -56,8 +56,19 @@ func (s *Store) RemovalRestore(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// A file without a row: the database is from before that removal, and so from
+	// before what it wiped, which an earlier one in copies or hold still reads.
+	older := false
+	for _, f := range files {
+		_, err := readRemoval(ctx, s.db.Read, f.RemovalID)
+		if errors.Is(err, access.ErrNotFound) {
+			older = true
+		} else if err != nil {
+			return err
+		}
+	}
 	for i, f := range files {
-		again, err := s.runsAgain(ctx, f.RemovalID)
+		again, err := s.runsAgain(ctx, f.RemovalID, older)
 		if err != nil {
 			return err
 		}
@@ -73,8 +84,8 @@ func (s *Store) RemovalRestore(ctx context.Context) error {
 }
 
 // runsAgain tells whether the database is from before the removal: else it goes
-// on by itself, or has ended.
-func (s *Store) runsAgain(ctx context.Context, id format.RowID) (bool, error) {
+// on by itself, or has ended. older says that it is from before some removal.
+func (s *Store) runsAgain(ctx context.Context, id format.RowID, older bool) (bool, error) {
 	r, err := readRemoval(ctx, s.db.Read, id)
 	if errors.Is(err, access.ErrNotFound) {
 		return true, nil
@@ -82,7 +93,8 @@ func (s *Store) runsAgain(ctx context.Context, id format.RowID) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	return r.state == "blocked" || r.state == "running" && (r.phase == "scan" || r.phase == "ready" || r.phase == "rewrite"), nil
+	return r.state == "blocked" || r.state == "running" && (r.phase == "scan" || r.phase == "ready" || r.phase == "rewrite" ||
+		older && (r.phase == "copies" || r.phase == "hold")), nil
 }
 
 // poolFor gives the pool in which a record runs again, or sql.ErrNoRows if the

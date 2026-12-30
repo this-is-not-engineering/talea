@@ -22,6 +22,7 @@ import (
 const (
 	expireBatch  = 100
 	collectBatch = 200
+	removalWait  = time.Minute // of a job "collect" for a pool with a removal
 	unlinkBatch  = 1000
 	fileKept     = 14 * 24 * time.Hour  // of a deleted content row
 	strayKept    = 7 * 24 * time.Hour   // of a file without a row
@@ -172,13 +173,24 @@ func (s *Store) collect(ctx context.Context, tx *sql.Tx, pool format.RowID, chan
 
 // collectJob runs one job "collect". Its row goes in the transaction of the
 // work, and with the last one of a pool without repositories goes the pool.
-func (s *Store) collectJob(ctx context.Context, j *Job) error {
+// While the pool has a removal it waits, as Expire does: a changeset that it
+// would take can have a new form that the removal has yet to switch to.
+func (s *Store) collectJob(ctx context.Context, j *Job) (time.Duration, error) {
 	var w collectWork
 	if err := json.Unmarshal(j.Payload, &w); err != nil {
-		return err
+		return 0, err
 	}
+	removing := false
 	err := j.hold(func(lease int64) error {
 		return s.update(ctx, func(tx *sql.Tx) error {
+			// The lock first: a removal cannot begin behind the question.
+			if err := s.lockForCollect(ctx, tx, w.Pool); err != nil {
+				return err
+			}
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM removals
+				WHERE pool_id=$1 AND state IN ('blocked','running'))`, w.Pool[:]).Scan(&removing); err != nil || removing {
+				return err
+			}
 			if err := s.collect(ctx, tx, w.Pool, w.Changesets, w.Contents); err != nil {
 				return err
 			}
@@ -204,11 +216,11 @@ func (s *Store) collectJob(ctx context.Context, j *Job) error {
 			return nil
 		})
 	})
-	if err != nil {
-		return err
+	if err != nil || removing {
+		return removalWait, err
 	}
 	fault.Point("collect.committed")
-	return nil
+	return Once, nil
 }
 
 // unlink deletes the files of one job "unlink". Names are never used again, so

@@ -9,12 +9,9 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
-	"maps"
 	"slices"
 	"strconv"
 
@@ -56,7 +53,7 @@ func (s *Store) contentBytes(ctx context.Context, pool format.RowID, id format.I
 func edited(old []byte, edits []edit) []byte {
 	at := 0
 	for _, e := range edits {
-		if e.At < at || e.Len < 0 || e.At+e.Len > len(old) {
+		if e.At < at || e.Len < 0 || e.At+e.Len > len(old) || e.Of != 0 && e.Of != len(old) {
 			return nil
 		}
 		at = e.At + e.Len
@@ -76,47 +73,45 @@ func plainTail(tail []byte, tag bool) []byte {
 	return format.DropHeader(tail, "x-duplicate")
 }
 
-// recordedEdits gives the edits of the record of this removal. Only a removal
-// that runs again after a restore has one when its new values are chosen. Such a
-// one also takes those of the other rows of its request, its own first: after a
-// restore of a backup from before a split, it can run in a pool that holds what
-// only another record names.
-func (s *Store) recordedEdits(ctx context.Context, j *job) (map[string][]edit, error) {
-	var ids []format.RowID
-	if j.req.Again {
-		var err error
-		if ids, err = rowIDs(ctx, s.db.Read, `SELECT removal_id FROM removals WHERE case_id=$1 AND removal_id<>$2
-			ORDER BY removal_id`, j.caseID[:], j.id[:]); err != nil {
-			return nil, err
+// caseFiles gives the files of the request of a removal that runs again
+// after a restore, its own apart. Only such a one has a file when its new values
+// are chosen. After a restore of a backup from before a split it can run in a
+// pool that holds what only another file names, also one that has no row here.
+func (s *Store) caseFiles(ctx context.Context, j *job) (own RemovalRecord, others []RemovalRecord, err error) {
+	if !j.req.Again {
+		return own, nil, nil
+	}
+	files, err := s.removalFiles(ctx)
+	for _, f := range files {
+		if f.RemovalID == j.id {
+			own = f
+		} else if f.CaseID == j.caseID {
+			others = append(others, f)
 		}
 	}
-	out := map[string][]edit{}
-	for _, id := range append(ids, j.id) {
-		b, err := s.readObject(ctx, "removals/"+id.String()+".json")
-		if errors.Is(err, fs.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-		var f RemovalRecord
-		if err := json.Unmarshal(b, &f); err != nil {
-			return nil, fmt.Errorf("%w: removals/%s: %w", format.ErrDamaged, id, err)
-		}
-		maps.Copy(out, f.Edits)
-	}
-	return out, nil
+	return own, others, err
 }
 
-// restoredTail is the new tail that the edits of a record give, or nil. misfit
-// says that the record has edits which do not fit: then the tail goes whole,
-// because one that was named has no literal that takes its text out.
-func restoredTail(recorded map[string][]edit, id format.ID, old []byte, tag bool) (b []byte, misfit bool) {
-	edits, has := recorded[id.String()]
-	if has {
-		b = edited(plainTail(old, tag), edits)
+// restoredTail is the new tail that the edits of the files give, or nil. misfit
+// says that the tail has to go whole: its own edits do not fit, or those of a
+// file that replaced it whole, and one that was named has no literal that takes
+// its text out. Other edits of another file that do not fit are from a text that
+// is not the one here, so they are not used.
+func restoredTail(own RemovalRecord, others []RemovalRecord, id format.ID, old []byte, tag bool) (b []byte, misfit bool) {
+	plain := plainTail(old, tag)
+	if edits, has := own.Edits[id.String()]; has {
+		b = edited(plain, edits)
+		return b, b == nil
 	}
-	return b, has && b == nil
+	for _, f := range others {
+		if edits, has := f.Edits[id.String()]; has {
+			if b = edited(plain, edits); b != nil {
+				return b, false
+			}
+			misfit = misfit || slices.Contains(f.Erase, id)
+		}
+	}
+	return nil, misfit
 }
 
 // replacements chooses the new value of each target that has none, and stores
@@ -130,7 +125,7 @@ func (s *Store) replacements(ctx context.Context, j *job) (targetSet, error) {
 	if err != nil {
 		return nil, err
 	}
-	recorded, err := s.recordedEdits(ctx, j)
+	own, others, err := s.caseFiles(ctx, j)
 	if err != nil {
 		return nil, err
 	}
@@ -171,7 +166,7 @@ func (s *Store) replacements(ctx context.Context, j *job) (targetSet, error) {
 			if err != nil {
 				return nil, err
 			}
-			if b, misfit := restoredTail(recorded, t.id, old, t.kind == "tag"); b != nil {
+			if b, misfit := restoredTail(own, others, t.id, old, t.kind == "tag"); b != nil {
 				value = b
 			} else if whole || misfit {
 				value = erasedTail(old, nil, newToken())
@@ -186,7 +181,7 @@ func (s *Store) replacements(ctx context.Context, j *job) (targetSet, error) {
 			if err != nil {
 				return nil, err
 			}
-			if b, misfit := restoredTail(recorded, t.id, old, t.kind == "tag"); b != nil {
+			if b, misfit := restoredTail(own, others, t.id, old, t.kind == "tag"); b != nil {
 				value = b
 			} else if whole || misfit {
 				value = erasedTail(old, j.ns.replace(headerLine(old, "tag")), newToken())

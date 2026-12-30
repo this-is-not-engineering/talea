@@ -313,16 +313,19 @@ func tailEdits(ns needles, old, new []byte, tag bool) []edit {
 	} else {
 		out = lineEdits(ns, old, new)
 	}
-	if dup == nil {
-		return out
+	if dup != nil {
+		// It goes back as the last header, as the first run had it.
+		end := len(old)
+		if ok {
+			end = len(oh) + 1
+		}
+		i, _ := slices.BinarySearchFunc(out, end+1, func(e edit, at int) int { return cmp.Compare(e.At, at) })
+		out = slices.Insert(out, i, edit{At: end, New: append(bytes.TrimSuffix(dup, []byte{'\n'}), '\n')})
 	}
-	// It goes back as the last header, as the first run had it.
-	end := len(old)
-	if ok {
-		end = len(oh) + 1
+	for i := range out {
+		out[i].Of = len(old)
 	}
-	i, _ := slices.BinarySearchFunc(out, end+1, func(e edit, at int) int { return cmp.Compare(e.At, at) })
-	return slices.Insert(out, i, edit{At: end, New: append(bytes.TrimSuffix(dup, []byte{'\n'}), '\n')})
+	return out
 }
 
 // RemovalWriteFile writes the file for a restore, outside the database, before

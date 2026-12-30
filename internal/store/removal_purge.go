@@ -343,9 +343,17 @@ func (s *Store) dropTreesAndContents(ctx context.Context, j *job, targets target
 				}
 			}
 		}
-		// Also the new contents that nothing uses: the rewrite of an upload.
+		// Also the new contents that nothing uses: the rewrite of an upload. Not
+		// one that another running removal has as a replacement: after a restore
+		// this one can have made it, from a new content of that one.
+		needed, err := column(ctx, tx, `SELECT x.replacement FROM removal_targets x JOIN removals m ON m.removal_id=x.removal_id
+			WHERE x.pool_id=$1 AND x.kind='content' AND x.removal_id<>$2 AND m.state='running' AND x.replacement IS NOT NULL`,
+			j.pool[:], j.id[:])
+		if err != nil {
+			return err
+		}
 		for _, value := range targets["content"] {
-			if len(value) == len(format.ID{}) {
+			if len(value) == len(format.ID{}) && !slices.Contains(needed, format.ID(value)) {
 				old = append(old, format.ID(value))
 			}
 		}
