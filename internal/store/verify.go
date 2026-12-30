@@ -14,8 +14,7 @@ import (
 )
 
 // tal verify: the row rules, and the rules that read the bytes (quality.md,
-// "The rules"). The rules about git copies and removed text come with the parts
-// that write those.
+// "The rules"). no_retired reads the git copies, so it is in gitcopy.
 
 // Summary is what tal verify prints after the faults.
 type Summary struct {
@@ -26,6 +25,37 @@ type Summary struct {
 	Tags            int `json:"tags"`
 	FilesWithoutRow int `json:"files_without_row"` // younger than 7 days: no fault
 	Faults          int `json:"faults"`
+	// The git copies are checked in gitcopy. One that moved in each try to
+	// compare it is busy, which is no fault.
+	Copies     int            `json:"copies"`
+	BusyCopies []format.RowID `json:"busy_copies,omitempty"`
+}
+
+// CopyState is what a git copy is compared with.
+type CopyState struct {
+	Epoch, RemovalNo int64
+	EventNo, Shown   int64
+	Removing         bool
+	DefaultBranch    string
+}
+
+// CopyRepos gives the repositories that can have a git copy.
+func (s *Store) CopyRepos(ctx context.Context) ([]format.RowID, error) {
+	return rowIDs(ctx, s.db.Read, `SELECT r.repo_id FROM repos r JOIN homes h ON h.repo_id=r.repo_id
+		WHERE r.mode<>'purging' ORDER BY r.repo_id`)
+}
+
+// CopyState reads it. ok is false for a repository that is gone.
+func (s *Store) CopyState(ctx context.Context, repo format.RowID) (out CopyState, ok bool, err error) {
+	var mode string
+	err = s.db.Read.QueryRowContext(ctx, `SELECT h.epoch, r.removal_no, r.event_no, r.event_shown, r.mode, r.default_branch
+		FROM repos r JOIN homes h ON h.repo_id=r.repo_id WHERE r.repo_id=$1 AND r.mode<>'purging'`, repo[:]).
+		Scan(&out.Epoch, &out.RemovalNo, &out.EventNo, &out.Shown, &mode, &out.DefaultBranch)
+	if errors.Is(err, sql.ErrNoRows) {
+		return out, false, nil
+	}
+	out.Removing = mode == "removing"
+	return out, err == nil, err
 }
 
 const verifyPage = 500
@@ -149,6 +179,10 @@ func (s *Store) Verify(ctx context.Context, rebuildReached bool, report func(Fau
 				return sum, err
 			}
 		}
+	}
+
+	if err := s.noErasedText(ctx, &sum, report); err != nil {
+		return sum, err
 	}
 
 	found, err := s.strays(ctx)

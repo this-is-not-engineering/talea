@@ -119,6 +119,7 @@ type SSHKeyAddInput struct {
 	Scope     []ScopeItem `json:"scope,omitzero"`
 	Label     string      `json:"label"`
 	Seconds   int64       `json:"seconds"`
+	Proof     string      `json:"proof"` // by the private key, over KeyProofMessage
 }
 
 // SSHKeyAdded is the answer of ssh_key_add.
@@ -152,6 +153,10 @@ func SSHKeyAdd(ctx context.Context, tx *sql.Tx, c *Caller, in SSHKeyAddInput) (S
 	if err != nil {
 		return out, err
 	}
+	if err := checkProof(key, KeyProofMessage(self.name, Host), in.Proof); err != nil {
+		return out, err
+	}
+	in.Proof = "" // not for the record
 	scope, err := storedScope(ctx, tx, c, self, false, in.Scope)
 	if err != nil {
 		return out, err

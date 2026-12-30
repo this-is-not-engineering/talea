@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -24,6 +25,7 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
+	"github.com/this-is-not-engineering/talea/internal/access"
 	"github.com/this-is-not-engineering/talea/internal/taltest"
 )
 
@@ -113,7 +115,12 @@ func (f *sshForge) key(token, scope string) (file, id string) {
 	}
 	p, err := ssh.NewPublicKey(public)
 	must(f.t, err)
-	in := map[string]any{"public_key": strings.TrimSpace(string(ssh.MarshalAuthorizedKey(p))), "label": "test", "seconds": 3600}
+	signer, err := ssh.NewSignerFromSigner(private)
+	must(f.t, err)
+	var me struct{ Account string }
+	must200(f.t, f.p.url, token, "whoami", "{}", &me)
+	in := map[string]any{"public_key": strings.TrimSpace(string(ssh.MarshalAuthorizedKey(p))), "label": "test", "seconds": 3600,
+		"proof": taltest.SSHSign(f.t, signer, access.KeyNamespace, access.KeyProofMessage(me.Account, publicHost(f.t, f.in.config)))}
 	if scope != "" {
 		in["scope"] = json.RawMessage("[" + scope + "]")
 	}
@@ -127,6 +134,20 @@ func (f *sshForge) key(token, scope string) (file, id string) {
 }
 
 func (f *sshForge) url(repo string) string { return "ssh://git@" + f.addr + "/" + repo + ".git" }
+
+// publicHost is the host of public_url, which the proof of a key names.
+func publicHost(t *testing.T, config string) string {
+	t.Helper()
+	b, err := os.ReadFile(config)
+	must(t, err)
+	var c struct {
+		PublicURL string `json:"public_url"`
+	}
+	must(t, json.Unmarshal(b, &c))
+	u, err := url.Parse(c.PublicURL)
+	must(t, err)
+	return u.Hostname()
+}
 
 // ssh runs git with this key.
 func (f *sshForge) ssh(key, dir string, args ...string) (string, error) {
@@ -300,7 +321,13 @@ func TestSSHEndToEnd(t *testing.T) {
 
 		f.refusals(reader, main, secret)
 		// An idle connection does not hold up the stop.
+		// The silent connections of refusals count against the limit for this
+		// address until the server has seen them end.
 		idle, err := dialSSH(f.addr, "git", reader, f.host)
+		for deadline := time.Now().Add(10 * time.Second); err != nil && time.Now().Before(deadline); {
+			time.Sleep(50 * time.Millisecond)
+			idle, err = dialSSH(f.addr, "git", reader, f.host)
+		}
 		must(t, err)
 		defer idle.Close()
 		f.stop()

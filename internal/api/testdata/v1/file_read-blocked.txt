@@ -1,0 +1,24 @@
+POST /v1/file_read
+{
+  "repo": "ana/leaked",
+  "files": [
+    {
+      "path": "key.txt"
+    }
+  ]
+}
+
+200
+Content-Type: application/json
+{
+  "changeset_id": "<id1>",
+  "ref": "refs/heads/main",
+  "files": [
+    {
+      "path": "key.txt",
+      "content_id": "<id2>",
+      "size": 22,
+      "omitted": "blocked"
+    }
+  ]
+}

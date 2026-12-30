@@ -1,0 +1,17 @@
+POST /v1/git_id_lookup
+{
+  "repo": "ana/leaked",
+  "ids": [
+    "<git1>"
+  ]
+}
+
+200
+Content-Type: application/json
+{
+  "ids": [
+    {
+      "id": "<git1>"
+    }
+  ]
+}

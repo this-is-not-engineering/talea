@@ -8,7 +8,7 @@ Content-Type: application/json
 {
   "key_id": "<row1>",
   "account": "ana",
-  "fingerprint": "SHA256:baqJQcVDEweKmw1OiZxGooCG2MGxYtwsQQzzOstxmiA",
+  "fingerprint": "SHA256:4A9jyZBOhnKZvcGQ6TRFbf5Gymb41AfYvYaVmWHD+G4",
   "token_id": "<row2>",
   "scope": null,
   "label": "laptop",

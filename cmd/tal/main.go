@@ -31,7 +31,12 @@ On the machine of the server, each with [--config file]:
   verify [--rebuild]
   db restored
 
-With TAL_SERVER and TAL_TOKEN:
+Sign in at the identity provider of a server (or set TAL_TOKEN):
+  login [<url>] [--device] [--issuer <url>]
+  logout [<url>]
+  credential <get|store|erase>    for git, set up by login
+
+With TAL_SERVER, and TAL_TOKEN or a sign-in:
   upload <repo> <file>
   cat <repo> <path> [--rev <rev>]
   ls <repo> [<path>] [--rev <rev>] [--glob <glob>] [--json]
@@ -45,11 +50,24 @@ With TAL_SERVER and TAL_TOKEN:
   import <url|directory|bundle> <repo> [--json]
   import --follow <url> <repo> [--json]
   import --stop <repo>
+  follow start <repo> in|out <url> [--json]
+  follow get <repo> [--json]
+  follow run <repo> [--overwrite <ref>=<found>]... [--json]
+  follow switch <repo> in|out [--json]
+  follow stop <repo> [--json]
+  removal create [<repo>] [--literals-file <file|->] [--file <path>[@<rev>]]... [--changeset <id>]...
+      [--tag <name>]... [--whole-repo] [--all-pools] [--from <removal id>] --reason <text>
+  removal get <removal id>
+  removal list [<repo>] [--cursor <cursor>]
+  removal start <removal id> <plan id>
+  removal cancel <removal id>
+  git-id-lookup <repo> <id...|->    prints "old new" for each replaced git id
   ssh-key add <file.pub> [--label <text>] [--days <n>] [--json]
   ssh-key list [<account>] [--json]
   ssh-key revoke <key id>
   check list <repo> <rev> [--ref <branch>] [--wait] [--json]
   check set <repo> <changeset> <name> <requested|pass|fail> [--output <file|->] [--source-repo <fork>]
+  runner <name> <minutes> <command> [argument...]
   repo create <owner/name> [--public] [--default-branch <branch>]
   repo fork <repo> <owner/name>
   repo rename <repo> <owner/name>
@@ -57,12 +75,17 @@ With TAL_SERVER and TAL_TOKEN:
   repo delete <repo>
   repo restore <repo>
   member set <group> <account> [--remove]
+  trust add <service> --issuer <url> --claim <name=value>... --in <place> --right <right>...
+      [--ref <pattern>]... [--path <path>]... [--check <pattern>]...
+  trust remove <service> --issuer <url> --claim <name=value>...
+  trust list <service> [--json]
+  identity set <account> --issuer <url> --subject <sub> [--remove]
   principal create <person|agent|service|group> <name> [--display <text>]
   grant set <account> --in <place> --right <right> [--ref <pattern>|--check <pattern>]
       [--expires <time>] [--remove]
   agent token (<agent>|--as <service>) --in <place> --right <right>... [--ref <pattern>]...
       [--path <path>]... [--check <pattern>]... [--hours <n>] [--label <text>]
-  mcp
+  mcp    with TAL_TOKEN only
 `
 
 func main() {
@@ -138,7 +161,7 @@ func run(ctx context.Context, args []string) error {
 		return errUsage
 	}
 	name, rest := args[0], args[1:]
-	if (name == "admin" || name == "db" || name == "changeset" || name == "ssh-key" || name == "check" || name == "repo" || name == "member" || name == "principal" || name == "grant" || name == "agent") && len(rest) > 0 {
+	if (name == "admin" || name == "db" || name == "changeset" || name == "ssh-key" || name == "check" || name == "repo" || name == "follow" || name == "member" || name == "principal" || name == "grant" || name == "agent" || name == "trust" || name == "removal" || name == "identity") && len(rest) > 0 {
 		name, rest = name+" "+rest[0], rest[1:]
 	}
 	switch name {
@@ -162,6 +185,16 @@ func run(ctx context.Context, args []string) error {
 		return landCommand(ctx, rest)
 	case "import":
 		return importCommand(ctx, rest)
+	case "removal create":
+		return removalCreate(ctx, rest)
+	case "removal list":
+		return removalList(ctx, rest)
+	case "removal get", "removal start", "removal cancel":
+		return removalOne(ctx, name, rest)
+	case "git-id-lookup":
+		return gitIDLookup(ctx, rest)
+	case "follow start", "follow get", "follow run", "follow switch", "follow stop":
+		return followCommand(ctx, name, rest)
 	case "ssh-key add":
 		return sshKeyAdd(ctx, rest)
 	case "ssh-key list":
@@ -172,6 +205,8 @@ func run(ctx context.Context, args []string) error {
 		return checkList(ctx, rest)
 	case "check set":
 		return checkSet(ctx, rest)
+	case "runner":
+		return runner(ctx, rest)
 	case "repo create":
 		return repoCreate(ctx, rest)
 	case "principal create":
@@ -180,6 +215,18 @@ func run(ctx context.Context, args []string) error {
 		return grantSet(ctx, rest)
 	case "agent token":
 		return agentToken(ctx, rest)
+	case "login":
+		return login(ctx, rest)
+	case "logout":
+		return logout(ctx, rest)
+	case "credential":
+		return gitCredential(ctx, rest)
+	case "trust add", "trust remove":
+		return trustSet(ctx, name, rest)
+	case "trust list":
+		return trustList(ctx, rest)
+	case "identity set":
+		return identitySet(ctx, rest)
 	case "repo fork":
 		return repoFork(ctx, rest)
 	case "repo rename":
@@ -304,6 +351,15 @@ func local(ctx context.Context, name string, args []string) error {
 		return nil
 	case "verify":
 		sum, err := s.Verify(ctx, *rebuild, printFault)
+		if err == nil {
+			var old int
+			old, err = gitcopy.NoRetired(ctx, s, cfg.DataDir, printFault)
+			sum.Faults += old
+		}
+		if err == nil {
+			// --rebuild also asks for the complete check of the copies.
+			err = gitcopy.CheckCopies(ctx, s, cfg.DataDir, *rebuild, &sum, printFault)
+		}
 		return verified(sum, err)
 	default: // db restored
 		return s.DBRestored(ctx)

@@ -163,7 +163,8 @@ func TestRepackAndWriters(t *testing.T) {
 		go func() {
 			repaired <- e.c.with(bg, repo, func(ctx context.Context, g *gitCopy) error {
 				d, epoch := g.opened()
-				return e.c.repair(ctx, d, epoch, repo)
+				_, err := e.c.repair(ctx, d, epoch, repo)
+				return err
 			})
 		}()
 		stays(t, repaired)

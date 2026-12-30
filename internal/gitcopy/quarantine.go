@@ -163,6 +163,9 @@ func (c *Copies) takeObjects(ctx context.Context, run *pushRun, name string, kep
 	if err != nil {
 		return err
 	}
+	if err := c.oldHistory(ctx, stage, repo, run.repo.Pool, kept, heads); err != nil {
+		return err
+	}
 	fresh, err := c.newCommits(ctx, stage, repo, heads)
 	if err != nil {
 		return err
@@ -627,4 +630,90 @@ func (c *Copies) checkPaths(ctx context.Context, run *pushRun, stage string, id 
 	}
 	slices.Sort(dirs)
 	return refused("Your token may not change %s. It allows: %s.", denied, strings.Join(slices.Compact(dirs), ", "))
+}
+
+// oldHistory refuses a push of commits from before a removal, and says how to
+// keep the own work (removal.md, "What clients see"). It names the newest old
+// commit: with the oldest one, the advice would replay all the old history.
+func (c *Copies) oldHistory(ctx context.Context, stage string, repo, pool format.RowID, kept []pushedKept,
+	heads map[format.GitID]format.GitID) error {
+	if had, err := c.Store.HasRetired(ctx, pool); err != nil || !had {
+		return err
+	}
+	list := func(tips ...format.GitID) (out []format.GitID, err error) {
+		var in strings.Builder
+		for _, tip := range tips {
+			in.WriteString(tip.String() + "\n")
+		}
+		var said bytes.Buffer
+		if err := Run(ctx, Command{GitDir: stage, Args: []string{"rev-list", "--topo-order", "--ignore-missing", "--stdin", "--not", "--all"},
+			Env: []string{"GIT_NO_REPLACE_OBJECTS=1"}, Stdin: strings.NewReader(in.String()), Stdout: &said}); err != nil {
+			return nil, err
+		}
+		for line := range strings.Lines(said.String()) {
+			var id format.GitID
+			if err := id.UnmarshalText([]byte(strings.TrimSuffix(line, "\n"))); err != nil {
+				return nil, unavailable(err)
+			}
+			out = append(out, id)
+		}
+		return out, nil
+	}
+	// One run for all refs: a push of a hundred of them asks about each commit
+	// once. Which ref it is matters only when the push is refused.
+	var tips []format.GitID
+	for _, k := range kept {
+		if tip, ok := heads[k.new]; ok && k.fault == "" {
+			tips = append(tips, tip)
+		}
+	}
+	if len(tips) == 0 {
+		return nil
+	}
+	all, err := list(tips...)
+	if err != nil {
+		return err
+	}
+	replaced := map[format.GitID]*store.RemovedError{}
+	for _, id := range all {
+		var old *store.RemovedError
+		if err := c.Store.Retired(ctx, repo, pool, id); errors.As(err, &old) {
+			replaced[id] = old
+		} else if err != nil {
+			return err
+		}
+	}
+	if len(replaced) == 0 {
+		return nil
+	}
+	for _, k := range kept {
+		tip, ok := heads[k.new]
+		if !ok || k.fault != "" {
+			continue
+		}
+		mine, err := list(tip)
+		if err != nil {
+			return err
+		}
+		for _, id := range mine {
+			old := replaced[id]
+			if old == nil {
+				continue
+			}
+			no := refused("Commit %s was replaced when data was removed from this repository.", id.String()[:12])
+			end := "Do not merge the old history. Removal " + old.Removal.String()
+			switch {
+			case old.New == (format.GitID{}):
+				no.More = []string{end}
+			case id == tip:
+				no.More = []string{"Its new id is " + old.New.String()[:12] + ". Take the new history:", "  git fetch origin",
+					clean("  git reset --hard origin/" + strings.TrimPrefix(k.Ref, "refs/heads/")), end}
+			default:
+				no.More = []string{"Its new id is " + old.New.String()[:12] + ". Keep your own work like this:", "  git fetch origin",
+					"  git rebase --onto " + old.New.String() + " " + id.String() + " <your branch>", end}
+			}
+			return no
+		}
+	}
+	return nil
 }

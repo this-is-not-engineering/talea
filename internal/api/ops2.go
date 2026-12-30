@@ -38,7 +38,7 @@ func historyTools() []*operation {
 			func(ctx context.Context, a *api, c *access.Caller, in merge.Land) (merge.LandOutput, error) {
 				return a.merge.Land(ctx, c, in)
 			}).tool("Put a changeset, and the unlanded ones below it, on a branch. Rebases if the branch has moved. " +
-			"Reports conflicts and missing checks."),
+			"Reports conflicts and missing checks.").needs("land"),
 		op("changeset_combine", func(in merge.Combine) (string, []string) {
 			revs := []string{in.Source, in.Since, in.Onto}
 			for _, r := range in.Resolve {
@@ -49,7 +49,7 @@ func historyTools() []*operation {
 			return in.Repo, revs
 		}, func(ctx context.Context, a *api, c *access.Caller, in merge.Combine) (merge.CombineOutput, error) {
 			return a.merge.Combine(ctx, c, in)
-		}).tool("Rebase, cherry-pick, squash, merge or revert as a draft, and resolve conflicts."),
+		}).tool("Rebase, cherry-pick, squash, merge or revert as a draft, and resolve conflicts.").needs("write"),
 		op("ref_list", func(in store.RefListInput) (string, []string) { return in.Repo, []string{in.Contains} },
 			func(ctx context.Context, a *api, c *access.Caller, in store.RefListInput) (refList, error) {
 				out, err := a.Store.RefList(ctx, c, in)
@@ -63,7 +63,7 @@ func historyTools() []*operation {
 			return in.Repo, revs
 		}, func(ctx context.Context, a *api, c *access.Caller, in merge.RefSet) (merge.RefSetOutput, error) {
 			return a.merge.SetRef(ctx, c, in)
-		}).tool("Create, move or delete a branch, or create a tag."),
+		}).tool("Create, move or delete a branch, or create a tag.").needs("land"),
 	}
 }
 

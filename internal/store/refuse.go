@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"slices"
@@ -24,8 +25,9 @@ var ErrBlocked = fmt.Errorf("%w: blocked by a removal", db.ErrUnavailable)
 // RemovedError is "denied" with the reason "removed": the call brings what a
 // removal took out of this server.
 type RemovedError struct {
-	Removal format.RowID
-	Paths   [][]byte
+	Removal  format.RowID
+	Old, New format.GitID // a commit or tag that was replaced, and its present id
+	Paths    [][]byte
 }
 
 func (e *RemovedError) Error() string {
@@ -47,7 +49,8 @@ func (e *LimitError) Error() string {
 func (e *LimitError) Is(target error) bool { return target == access.ErrRateLimited }
 
 // targeted gives the removal that has the object in its block list for this
-// repository, open or, with done, also finished.
+// repository, open or, with done, also finished. A text has its new form after
+// the switch and is not blocked then.
 func targeted(ctx context.Context, q querier, pool, repo format.RowID, id []byte, kind, other string, done bool) (format.RowID, bool, error) {
 	last := "running"
 	if done {
@@ -56,7 +59,8 @@ func targeted(ctx context.Context, q querier, pool, repo format.RowID, id []byte
 	var removal []byte
 	err := q.QueryRowContext(ctx, `SELECT t.removal_id FROM removal_targets t JOIN removals m ON m.removal_id=t.removal_id
 		WHERE t.pool_id=$1 AND t.kind IN ($2,$3) AND t.target_id=$4 AND m.state IN ('blocked','running',$5)
-		AND (m.repo_id IS NULL OR m.repo_id=$6) LIMIT 1`, pool[:], kind, other, id, last, repo[:]).Scan(&removal)
+		AND (m.repo_id IS NULL OR m.repo_id=$6)
+		AND (t.kind NOT IN ('tail','tag') OR m.phase NOT IN ('open','purge')) LIMIT 1`, pool[:], kind, other, id, last, repo[:]).Scan(&removal)
 	if errors.Is(err, sql.ErrNoRows) {
 		return format.RowID{}, false, nil
 	}
@@ -110,6 +114,123 @@ func refuseRemoved(ctx context.Context, q querier, pool, repo format.RowID, chan
 		return refused
 	}
 	return nil
+}
+
+// keptPrints gives what no new data of a repository may hold.
+func keptPrints(ctx context.Context, q querier, pool, repo format.RowID) (needles, []format.RowID, error) {
+	var out needles
+	var from []format.RowID
+	err := each(ctx, q, func(rows *sql.Rows) error {
+		var removal, key, roll, sum []byte
+		p := &Print{}
+		err := rows.Scan(&removal, &key, &p.Len, &roll, &sum)
+		if err == nil {
+			p.Key, p.Roll, p.Mac = [32]byte(key), binary.BigEndian.Uint64(roll), [32]byte(sum)
+			out, from = append(out, needle{print: p}), append(from, format.RowID(removal))
+		}
+		return err
+	}, `SELECT removal_id, key, length, roll, mac FROM removal_prints WHERE pool_id=$1 AND (repo_id IS NULL OR repo_id=$2)`,
+		pool[:], repo[:])
+	return out, from, err
+}
+
+// refuseText is check 3 of removal.md for bytes that are at hand: a message, an
+// author line or the names of paths.
+func refuseText(ctx context.Context, q querier, pool, repo format.RowID, tail []byte, changes []format.Change) error {
+	ns, from, err := keptPrints(ctx, q, pool, repo)
+	if err != nil || len(ns) == 0 {
+		return err
+	}
+	var refused *RemovedError
+	m := ns.matcher()
+	if i := m.find(tail); i >= 0 {
+		refused = &RemovedError{Removal: from[i]}
+	}
+	for _, c := range changes {
+		if c.Mode == format.ModeDeleted {
+			continue
+		}
+		if i := m.find(c.Path); i >= 0 {
+			if refused == nil {
+				refused = &RemovedError{Removal: from[i]}
+			}
+			refused.Paths = append(refused.Paths, slices.Clone(c.Path))
+		}
+	}
+	if refused != nil {
+		return refused
+	}
+	return nil
+}
+
+// searched is what was looked for before the write transaction: with many
+// fingerprints and long paths a search takes seconds.
+type searched struct {
+	prints  []format.RowID // the removals that had a fingerprint
+	refused error          // what refuseText found
+	running []byte         // the running removal whose request was searched
+	held    bool           // and whether its texts are there
+}
+
+func printRemovals(ctx context.Context, q querier, pool, repo format.RowID) ([]format.RowID, error) {
+	return rowIDs(ctx, q, `SELECT DISTINCT removal_id FROM removal_prints WHERE pool_id=$1
+		AND (repo_id IS NULL OR repo_id=$2) ORDER BY removal_id`, pool[:], repo[:])
+}
+
+func searchText(ctx context.Context, q querier, pool, repo format.RowID, tail []byte, changes []format.Change) (x searched, err error) {
+	if x.prints, err = printRemovals(ctx, q, pool, repo); err != nil {
+		return x, err
+	}
+	if len(x.prints) > 0 {
+		var removed *RemovedError
+		if err = refuseText(ctx, q, pool, repo, tail, changes); errors.As(err, &removed) {
+			x.refused = err
+		} else if err != nil {
+			return x, err
+		}
+	}
+	// Also before the phase hold, which may begin before the transaction does.
+	var id, stored []byte
+	err = q.QueryRowContext(ctx, `SELECT removal_id, request FROM removals WHERE pool_id=$1 AND state='running'
+		ORDER BY CASE WHEN phase='hold' THEN 0 ELSE 1 END, started_at, removal_id LIMIT 1`, pool[:]).Scan(&id, &stored)
+	if errors.Is(err, sql.ErrNoRows) {
+		return x, nil
+	}
+	if err != nil {
+		return x, err
+	}
+	req, err := parseRequest(stored)
+	if err != nil {
+		return x, err
+	}
+	x.running, x.held = id, holdsText(req.needles(), tail, changes)
+	return x, nil
+}
+
+// check is refuseText in the transaction. It searches again only if another
+// removal has fingerprints now.
+func (x *searched) check(ctx context.Context, tx *sql.Tx, pool, repo format.RowID, tail []byte, changes []format.Change) error {
+	present, err := printRemovals(ctx, tx, pool, repo)
+	if err != nil {
+		return err
+	}
+	if !slices.Equal(present, x.prints) {
+		return refuseText(ctx, tx, pool, repo, tail, changes)
+	}
+	return x.refused
+}
+
+// refuseBytes is check 3 for a content that is being stored.
+func (s *Store) refuseBytes(ctx context.Context, repo format.RowID, c *Content) error {
+	ns, from, err := keptPrints(ctx, s.db.Read, c.pool, repo)
+	if err != nil || len(ns) == 0 {
+		return err
+	}
+	found, err := s.searchFile(c, ns)
+	if err == nil && found >= 0 {
+		err = &RemovedError{Removal: from[found]}
+	}
+	return err
 }
 
 // An account and its agents; an agent has none.

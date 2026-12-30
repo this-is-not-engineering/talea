@@ -214,6 +214,9 @@ func (c *Copies) dropBases(ctx context.Context) {
 		if id.UnmarshalText([]byte(d.Name())) == nil && (rows[id] || strings.Contains(borrowed.String(), d.Name())) {
 			continue
 		}
+		if _, err := os.Stat(filepath.Join(c.DataDir, "git", "base", d.Name(), keepBase)); err == nil {
+			continue // the switch of a removal gives it a row
+		}
 		if err := os.RemoveAll(filepath.Join(c.DataDir, "git", "base", d.Name())); err != nil {
 			c.Log.Warn("remove a base", "cause", err.Error())
 		}

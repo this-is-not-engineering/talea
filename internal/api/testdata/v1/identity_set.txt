@@ -1,0 +1,14 @@
+POST /v1/identity_set
+{
+  "principal": "ana",
+  "issuer": "https://127.0.0.1:<port>",
+  "subject": "2"
+}
+
+200
+Content-Type: application/json
+{
+  "principal": "ana",
+  "issuer": "https://127.0.0.1:<port>",
+  "subject": "2"
+}

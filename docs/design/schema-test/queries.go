@@ -12,14 +12,15 @@ WHERE repo_id = $1 AND name = $2 AND state IN ('requested', 'running') AND lease
     ORDER BY requested_at LIMIT 1)
 RETURNING changeset_id, attempts, requested_at`
 
-// checks.md, "States": report. $7 now, $8 principal, $9 token
+// checks.md, "States": report. $7 now, $8 principal, $9 token, $10 requested_at, $11 attempt; 0: the report names no job
 const report = `INSERT INTO checks (repo_id, changeset_id, name, pool_id, state, output, requested_by, requested_at,
                     claimed_by, lease_until, attempts, reported_by, updated_at)
 VALUES ($1, $2, $3, $4, $5, $6, NULL, $7, NULL, 0, 0, $8, $7)
 ON CONFLICT (repo_id, changeset_id, name) DO UPDATE SET
   state = excluded.state, output = excluded.output, lease_until = 0,
   reported_by = excluded.reported_by, updated_at = excluded.updated_at
-WHERE checks.state <> 'running' OR checks.lease_until <= $7 OR checks.claimed_by = $9
+WHERE (checks.state <> 'running' OR checks.lease_until <= $7 OR checks.claimed_by = $9)
+  AND (CAST($11 AS BIGINT) = 0 OR checks.requested_at = $10 AND checks.attempts = $11)
 RETURNING state`
 const lfsRead = `SELECT c2.size FROM lfs_objects l
   JOIN contents c2 ON c2.pool_id = l.pool_id AND c2.content_id = l.oid

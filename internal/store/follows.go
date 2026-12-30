@@ -2,10 +2,8 @@ package store
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,8 +14,8 @@ import (
 	"github.com/this-is-not-engineering/talea/internal/format"
 )
 
-// The rows of a follow (events.md, "Living beside another forge", phase A). The
-// run is in gitcopy. follow_switch and the direction out are not built.
+// The rows of a follow (events.md, "Living beside another forge"). The runs are
+// in gitcopy; the direction out and follow_switch are also in mirror.go.
 
 // hookPause is the least time between two runs that the hook asks for.
 const hookPause = 10 * time.Second
@@ -36,11 +34,11 @@ type Follow struct {
 	Principal format.RowID    `json:"principal_id"`
 }
 
-// FollowStarted is what follow_start returns: the only time that the address of
-// the hook is shown.
+// FollowStarted is what follow_start and follow_switch return: the only time
+// that the address of the hook is shown. Only the direction in has one.
 type FollowStarted struct {
 	Follow
-	HookURL string `json:"hook_url"`
+	HookURL string `json:"hook_url,omitempty"`
 }
 
 // FollowState is what repo_get shows of a follow.
@@ -171,13 +169,13 @@ func (s *Store) followStartable(ctx context.Context, tx *sql.Tx, c *access.Calle
 
 // FollowCheckStart refuses a follow_start before the source is asked.
 func (s *Store) FollowCheckStart(ctx context.Context, c *access.Caller, in FollowStartInput) error {
-	if in.Direction != "in" {
-		return fmt.Errorf(`%w: direction is "in"; "out" is not built yet`, format.ErrInvalid)
+	if in.Direction != "in" && in.Direction != "out" {
+		return fmt.Errorf(`%w: direction is "in" or "out"`, format.ErrInvalid)
 	}
 	if err := CheckImportURL(in.URL); err != nil {
 		return err
 	}
-	if in.Credential != nil && (in.Credential.User+in.Credential.Password == "" || !isText(in.Credential.User) || !isText(in.Credential.Password)) {
+	if in.Credential != nil && !goodCredential(*in.Credential) {
 		return fmt.Errorf("%w: credential is a user and a password", format.ErrInvalid)
 	}
 	return s.view(ctx, func(tx *sql.Tx) error {
@@ -186,14 +184,15 @@ func (s *Store) FollowCheckStart(ctx context.Context, c *access.Caller, in Follo
 	})
 }
 
-// FollowStart writes the row and the job and sets the mode following. The caller
-// has passed FollowCheckStart and asked the source. It returns the token of the
-// hook, of which only the hash is kept.
+// FollowStart writes the row and the job. The caller has passed
+// FollowCheckStart and asked the source. For the direction in it sets the mode
+// following and returns the token of the hook, of which only the hash is kept.
 func (s *Store) FollowStart(ctx context.Context, c *access.Caller, in FollowStartInput, key []byte) (Follow, string, error) {
-	var b [32]byte
-	rand.Read(b[:])
-	token := base64.RawURLEncoding.EncodeToString(b[:])
-	hash := sha256.Sum256([]byte(token))
+	var token string
+	var hash []byte
+	if in.Direction == "in" {
+		token, hash = newHook()
+	}
 	var out Follow
 	var id format.RowID
 	err := s.update(ctx, func(tx *sql.Tx) error {
@@ -208,19 +207,23 @@ func (s *Store) FollowStart(ctx context.Context, c *access.Caller, in FollowStar
 				return err
 			}
 		}
+		var hook any
+		if hash != nil {
+			hook = hash
+		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO follows (repo_id, direction, url, credential, hook_hash, principal_id,
-			state, skipped, failures, pushed_move, last_try_at, created_at) VALUES ($1,'in',$2,$3,$4,$5,'running','[]',0,0,0,$6)`,
-			id[:], in.URL, sealed, hash[:], c.Principal[:], now()); err != nil {
+			state, skipped, failures, pushed_move, last_try_at, created_at) VALUES ($1,$2,$3,$4,$5,$6,'running','[]',0,0,0,$7)`,
+			id[:], in.Direction, in.URL, sealed, hook, c.Principal[:], now()); err != nil {
 			return err
 		}
-		if err := s.setMode(ctx, tx, id, c.Principal, "normal", "following"); err != nil {
-			return err
+		key, kind := MirrorJobKey(id), "mirror"
+		if in.Direction == "in" {
+			key, kind = FollowJobKey(id), "follow"
+			if err := s.setMode(ctx, tx, id, c.Principal, "normal", "following"); err != nil {
+				return err
+			}
 		}
-		// The job of an earlier follow may still be there; the new one is new.
-		if _, err := tx.ExecContext(ctx, `DELETE FROM jobs WHERE job_key=$1`, FollowJobKey(id)); err != nil {
-			return err
-		}
-		if err := s.AddJob(ctx, tx, FollowJobKey(id), "follow", id, struct{}{}, 0); err != nil {
+		if err := s.newJob(ctx, tx, key, kind, id, struct{}{}); err != nil {
 			return err
 		}
 		out, err = readFollow(ctx, tx, id)
@@ -270,6 +273,12 @@ func (s *Store) FollowRun(ctx context.Context, c *access.Caller, in FollowRunInp
 		switch {
 		case f.State == "switching":
 			return fmt.Errorf("%w: the follow is switching its direction", access.ErrConflict)
+		case f.Direction == "out":
+			if err := s.mirrorRun(ctx, tx, repo, f, in.Overwrite); err != nil {
+				return err
+			}
+			out, err = readFollow(ctx, tx, id)
+			return err
 		case len(in.Overwrite) > 0:
 			return fmt.Errorf("%w: overwrite is for the direction out", format.ErrInvalid)
 		case repo.Mode == "removing":
@@ -283,7 +292,8 @@ func (s *Store) FollowRun(ctx context.Context, c *access.Caller, in FollowRunInp
 			if _, err := tx.ExecContext(ctx, `DELETE FROM jobs WHERE job_key=$1`, FollowJobKey(id)); err != nil {
 				return err
 			}
-			if _, err := tx.ExecContext(ctx, `UPDATE follows SET state='running', problem=NULL, failures=0 WHERE repo_id=$1`, id[:]); err != nil {
+			if _, err := tx.ExecContext(ctx, `UPDATE follows SET state='running', problem=$2, failures=0 WHERE repo_id=$1`,
+				id[:], keepSwitch(f.Problem, nil)); err != nil {
 				return err
 			}
 		}
@@ -332,7 +342,8 @@ func (s *Store) FollowStop(ctx context.Context, c *access.Caller, in FollowInput
 		if _, err := tx.ExecContext(ctx, `DELETE FROM follows WHERE repo_id=$1`, id[:]); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM jobs WHERE job_key=$1`, FollowJobKey(id)); err != nil {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM jobs WHERE job_key IN ($1,$2,$3)`,
+			FollowJobKey(id), MirrorJobKey(id), SwitchJobKey(id)); err != nil {
 			return err
 		}
 		if repo.Mode != "following" {
@@ -379,6 +390,10 @@ type FollowRow struct {
 	LastOKAt  *int64
 	Failures  int64
 	CreatedAt int64 // tells a follow from a later one of the same repository
+	Problem   []byte
+	// Direction out: the forge has every move up to this one.
+	PushedMove int64
+	LastTryAt  int64 // when the run before this one began; 0: none did
 }
 
 // FollowRow reads the row of a repository for its job. nil: there is none.
@@ -388,8 +403,8 @@ func (s *Store) FollowRow(ctx context.Context, repo format.RowID) (*FollowRow, e
 	var skipped string
 	var lastOK sql.NullInt64
 	err := s.db.Read.QueryRowContext(ctx, `SELECT direction, url, credential, principal_id, state, skipped, last_ok_at,
-		failures, created_at FROM follows WHERE repo_id=$1`, repo[:]).Scan(&r.Direction, &r.URL, &r.sealed, &principal,
-		&r.State, &skipped, &lastOK, &r.Failures, &r.CreatedAt)
+		failures, created_at, problem, pushed_move, last_try_at FROM follows WHERE repo_id=$1`, repo[:]).Scan(&r.Direction, &r.URL, &r.sealed,
+		&principal, &r.State, &skipped, &lastOK, &r.Failures, &r.CreatedAt, &r.Problem, &r.PushedMove, &r.LastTryAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -405,7 +420,8 @@ func (s *Store) FollowRow(ctx context.Context, repo format.RowID) (*FollowRow, e
 
 // FollowCheck says in the transaction of the caller whether the worker of job
 // may still write for the follow that was made at created: the errors are those
-// of ImportCheck.
+// of ImportCheck. The kind of the job says what the row must be: a follow and a
+// mirror run, a switch switches.
 func FollowCheck(ctx context.Context, tx *sql.Tx, j *Job, created, epoch int64) error {
 	var state, direction, mode string
 	var at, home, attempts int64
@@ -417,9 +433,20 @@ func FollowCheck(ctx context.Context, tx *sql.Tx, j *Job, created, epoch int64) 
 		return ErrImportStopped
 	case err != nil:
 		return err
-	case at != created || direction != "in" || state != "running" && state != "failing" || attempts != j.Attempts || home != epoch:
+	}
+	ran := state == "running" || state == "failing"
+	ok := direction == "in" && ran
+	switch j.Kind {
+	case "mirror":
+		ok = direction == "out" && ran
+	case "follow_switch":
+		ok = state == "switching"
+	}
+	switch {
+	case at != created || !ok || attempts != j.Attempts || home != epoch:
 		return ErrImportStopped
-	case mode != "following":
+	case j.Kind == "mirror" && (mode == "removing" || mode == "deleted" || mode == "purging"),
+		j.Kind != "mirror" && mode != "following":
 		return fmt.Errorf("%w: %s", ErrImportMode, mode)
 	}
 	return nil
@@ -443,26 +470,39 @@ type FollowOutcome struct {
 	Problem  []byte // JSON; nil: none
 	Skipped  []byte // JSON list; nil: as it was
 	Failures int64
+	// PushedMove is set by a mirror run that brought the forge up to it.
+	PushedMove *int64
 }
 
 // FollowEnd writes how a run ended into its row, if it is still there and no
 // person or removal has changed its state meanwhile.
 func (s *Store) FollowEnd(ctx context.Context, repo format.RowID, created int64, o FollowOutcome) error {
 	var problem, skipped, ok any
-	if o.Problem != nil {
-		problem = string(o.Problem)
-	}
 	if o.Skipped != nil {
 		skipped = string(o.Skipped)
 	}
 	if o.State == "running" {
 		ok = now()
 	}
+	var pushed any
+	if o.PushedMove != nil {
+		pushed = *o.PushedMove
+	}
 	return s.update(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `UPDATE follows SET state=$3, problem=$4, failures=$5,
-			skipped=COALESCE(CAST($6 AS TEXT), skipped), last_ok_at=COALESCE(CAST($7 AS BIGINT), last_ok_at)
+		var old []byte
+		err := tx.QueryRowContext(ctx, `SELECT problem FROM follows WHERE repo_id=$1 AND created_at=$2`, repo[:], created).Scan(&old)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		problem = keepSwitch(old, o.Problem)
+		_, err = tx.ExecContext(ctx, `UPDATE follows SET state=$3, problem=$4, failures=$5,
+			skipped=COALESCE(CAST($6 AS TEXT), skipped), last_ok_at=COALESCE(CAST($7 AS BIGINT), last_ok_at),
+			pushed_move=COALESCE(CAST($8 AS BIGINT), pushed_move)
 			WHERE repo_id=$1 AND created_at=$2 AND state IN ('running','failing')`,
-			repo[:], created, o.State, problem, o.Failures, skipped, ok)
+			repo[:], created, o.State, problem, o.Failures, skipped, ok, pushed)
 		return err
 	})
 }
@@ -482,7 +522,11 @@ func (s *Store) FollowNotContained(ctx context.Context, j *Job, by format.RowID,
 		if err := s.setMode(ctx, tx, j.Repo, by, "following", "normal"); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, `UPDATE follows SET state='stopped', problem=$2 WHERE repo_id=$1`, j.Repo[:], string(problem))
+		var old []byte
+		if err := tx.QueryRowContext(ctx, `SELECT problem FROM follows WHERE repo_id=$1`, j.Repo[:]).Scan(&old); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `UPDATE follows SET state='stopped', problem=$2 WHERE repo_id=$1`, j.Repo[:], keepSwitch(old, problem))
 		return err
 	})
 	if err == nil {

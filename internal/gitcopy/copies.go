@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -206,6 +207,7 @@ func (c *Copies) Open(ctx context.Context, repo format.RowID) (string, error) {
 // calls it when the ref is set in the copy, or when it gives up. held: the
 // caller has the lock already.
 func (c *Copies) Bring(ctx context.Context, repo format.RowID, held bool, ids ...format.ID) (release func(), err error) {
+	defer c.Reading(repo)()
 	dir, _ := c.copyOf(repo).opened()
 	if dir == "" {
 		return nil, nil
@@ -299,7 +301,8 @@ func (c *Copies) KeepCurrent(ctx context.Context) {
 					return err
 				}
 				dir, epoch := g.opened()
-				return c.repair(ctx, dir, epoch, repo)
+				_, err := c.repair(ctx, dir, epoch, repo)
+				return err
 			}) // logged there; the next round tries again
 		}
 		select {
@@ -365,7 +368,7 @@ func (c *Copies) open(ctx context.Context, g *gitCopy, repo format.RowID) error 
 	// Set what differs by now and show the events that waited.
 	dir := filepath.Join(final, "r.git")
 	g.head = ""
-	if err := c.repair(ctx, dir, epoch, repo); err != nil {
+	if _, err := c.repair(ctx, dir, epoch, repo); err != nil {
 		return err
 	}
 	g.set(dir, epoch)
@@ -522,29 +525,31 @@ func (c *Copies) sync(ctx context.Context, g *gitCopy, repo format.RowID, want i
 	if err != nil && ctx.Err() == nil {
 		// The copy may hold a part of the moves, or lack an object.
 		c.Log.Warn("repair the git copy", "repo_id", repo.String(), "cause", err.Error())
-		return c.repair(ctx, dir, epoch, repo)
+		_, err = c.repair(ctx, dir, epoch, repo)
 	}
 	return err
 }
 
 // repair compares every branch and tag of the copy with the rows, writes what
-// is missing, sets what differs and shows the events.
-func (c *Copies) repair(ctx context.Context, dir string, epoch int64, repo format.RowID) error {
+// is missing, sets what differs and shows the events. It gives the refs that the
+// copy has now: a land may have moved the rows since.
+func (c *Copies) repair(ctx context.Context, dir string, epoch int64, repo format.RowID) (map[string]format.GitID, error) {
 	if err := dropRefLocks(dir); err != nil {
-		return busy("%w", err)
+		return nil, busy("%w", err)
 	}
 	// The numbers before the refs: a later move stays hidden.
 	last, shown, _, err := c.Store.Hidden(ctx, repo)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	tips, err := c.Store.RefTips(ctx, repo)
 	if err != nil {
-		return err
+		return nil, err
 	}
+	now := maps.Clone(tips)
 	var out bytes.Buffer
 	if err := Run(ctx, Command{GitDir: dir, Args: []string{"for-each-ref", "--format=%(objectname) %(refname)", "refs/heads", "refs/tags"}, Stdout: &out}); err != nil {
-		return err
+		return nil, err
 	}
 	var deletions, rest bytes.Buffer
 	for line := range strings.Lines(out.String()) {
@@ -565,26 +570,26 @@ func (c *Copies) repair(ctx context.Context, dir string, epoch int64, repo forma
 	if len(want) > 0 {
 		pool, err := c.pool(ctx, repo)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		how := haveReached
 		if ctx.Value(heldKey{}) != nil {
 			how = haveLocked
 		}
 		if err := c.derive(ctx, repo, pool, dir, want, how); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	if err := c.updateRefs(ctx, dir, deletions.Bytes()); err != nil {
-		return err
+		return nil, err
 	}
 	if err := c.updateRefs(ctx, dir, rest.Bytes()); err != nil {
-		return err
+		return nil, err
 	}
 	if shown >= last {
-		return nil
+		return now, nil
 	}
-	return c.Store.ShowEvents(ctx, repo, epoch, last)
+	return now, c.Store.ShowEvents(ctx, repo, epoch, last)
 }
 
 // setHead makes HEAD name the default branch. g.mu is held.

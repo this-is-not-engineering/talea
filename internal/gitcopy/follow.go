@@ -20,6 +20,7 @@ import (
 
 	"github.com/this-is-not-engineering/talea/internal/access"
 	"github.com/this-is-not-engineering/talea/internal/db"
+	"github.com/this-is-not-engineering/talea/internal/fault"
 	"github.com/this-is-not-engineering/talea/internal/format"
 	"github.com/this-is-not-engineering/talea/internal/store"
 )
@@ -31,7 +32,7 @@ const (
 
 // failingReasons are tried again by themselves; with any other one a person must
 // look.
-var failingReasons = []string{"unreachable", "limit", "disk", "refused"}
+var failingReasons = []string{"unreachable", "limit", "disk", "diverged", "refused"}
 
 // errNotContained: the first run has stopped the follow and said why.
 var errNotContained = errors.New("the source does not contain what is here")
@@ -57,10 +58,8 @@ func (im *Importer) followJob(ctx context.Context, j *store.Job) (time.Duration,
 	case repo.Mode != "following":
 		return store.Once, nil
 	}
-	x := &importRun{Importer: im, j: j, row: &f.ImportRun, follow: f}
-	x.report.OtherRefs = map[string]int{}
-	x.report.LFS.Missing = []string{}
-	if x.epoch, err = im.Store.Epoch(ctx, j.Repo, im.Server); err != nil {
+	x, err := im.following(ctx, j, f)
+	if err != nil {
 		return 0, err
 	}
 	if err := im.Store.FollowTried(ctx, j.Repo, f.CreatedAt); err != nil {
@@ -69,7 +68,7 @@ func (im *Importer) followJob(ctx context.Context, j *store.Job) (time.Duration,
 	defer im.cleanup(ctx, j.Repo, nil)
 	err = x.followRun(ctx, repo)
 	if err == nil {
-		skipped, err := json.Marshal(append([]skippedRef{}, x.report.Skipped[:min(len(x.report.Skipped), maxListed)]...))
+		skipped, err := json.Marshal(x.skippedNow())
 		if err != nil {
 			return 0, err
 		}
@@ -95,26 +94,55 @@ func (im *Importer) followJob(ctx context.Context, j *store.Job) (time.Duration,
 	if repo.Mode != "following" {
 		return followEvery, nil
 	}
-	var failed *problem
-	if !errors.As(err, &failed) {
+	return x.failed(ctx, err)
+}
+
+// following is a run of the job of a follow, a mirror or a switch.
+func (im *Importer) following(ctx context.Context, j *store.Job, f *store.FollowRow) (x *importRun, err error) {
+	x = &importRun{Importer: im, j: j, row: &f.ImportRun, follow: f}
+	x.report.OtherRefs = map[string]int{}
+	x.report.LFS.Missing = []string{}
+	x.epoch, err = im.Store.Epoch(ctx, j.Repo, im.Server)
+	return x, err
+}
+
+func (x *importRun) skippedNow() []skippedRef {
+	return append([]skippedRef{}, x.report.Skipped[:min(len(x.report.Skipped), maxListed)]...)
+}
+
+// reasonOf is err as a reason of a follow. false: a fault of this server, or a
+// lost job.
+func reasonOf(err error) (*problem, bool) {
+	var p *problem
+	if !errors.As(err, &p) {
 		if !errors.Is(err, access.ErrDenied) {
-			return 0, err // a fault of this server, or a lost job
+			return nil, false
 		}
-		failed = failure("denied", "%v", err)
+		p = failure("denied", "%v", err)
 	}
-	if failed.Reason == "removed" {
-		failed.Reason = "removal"
+	if p.Reason == "removed" {
+		p.Reason = "removal"
 	}
-	out := store.FollowOutcome{State: "stopped", Failures: f.Failures + 1}
-	pause := store.Once
-	if slices.Contains(failingReasons, failed.Reason) {
-		out.State = "failing"
-		pause = min(longestWait, time.Minute<<min(f.Failures, 6))
-	}
-	if out.Problem, err = problemJSON(failed); err != nil {
+	return p, true
+}
+
+// failed writes why a run of a follow or of a mirror did not reach its end, and
+// gives the pause until the next one.
+func (x *importRun) failed(ctx context.Context, err error) (time.Duration, error) {
+	p, ok := reasonOf(err)
+	if !ok {
 		return 0, err
 	}
-	return pause, im.Store.FollowEnd(ctx, j.Repo, f.CreatedAt, out)
+	out := store.FollowOutcome{State: "stopped", Failures: x.follow.Failures + 1}
+	pause := store.Once
+	if slices.Contains(failingReasons, p.Reason) {
+		out.State = "failing"
+		pause = min(longestWait, time.Minute<<min(x.follow.Failures, 6))
+	}
+	if out.Problem, err = problemJSON(p); err != nil {
+		return 0, err
+	}
+	return pause, x.Store.FollowEnd(ctx, x.j.Repo, x.follow.CreatedAt, out)
 }
 
 // problemJSON is a problem as follows.problem keeps it, at most 4 KiB.
@@ -126,6 +154,10 @@ func problemJSON(p *problem) ([]byte, error) {
 			return b, err
 		case len(p.Refs) > 0:
 			p.Refs = p.Refs[:len(p.Refs)/2]
+		case len(p.Diverged) > 0:
+			p.Diverged = p.Diverged[:len(p.Diverged)/2]
+		case len(p.Refused) > 0:
+			p.Refused = p.Refused[:len(p.Refused)/2]
 		default:
 			p.Text = strings.ToValidUTF8(p.Text[:len(p.Text)/2], "")
 		}
@@ -337,6 +369,7 @@ func (x *importRun) followRun(ctx context.Context, repo *store.Repo) (err error)
 	if err := x.followMoves(ctx, repo, moves, slices.Collect(maps.Values(ids)), branch); err != nil {
 		return err
 	}
+	fault.Point("follow.moves_done")
 	// Step 9.
 	if err := x.syncHeld(ctx, x.j.Repo, math.MaxInt64); err != nil {
 		return err
@@ -420,7 +453,7 @@ func (x *importRun) followMoves(ctx context.Context, repo *store.Repo, moves []s
 		if err != nil {
 			return err
 		}
-		call := store.MoveCall{Repo: x.j.Repo, Caller: caller, Epoch: x.epoch, Via: "follow", Moves: part, JustStored: just}
+		call := store.MoveCall{Repo: x.j.Repo, Caller: caller, Epoch: x.epoch, Via: "follow", Moves: part, JustStored: just, Still: x.still(ctx)}
 		if i == len(parts)-1 {
 			call.DefaultBranch = branch
 		}

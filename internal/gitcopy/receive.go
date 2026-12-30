@@ -339,7 +339,18 @@ func (c *Copies) receivePack(w http.ResponseWriter, r *http.Request) {
 	failed := true
 	defer func() { c.endRun(run, failed) }()
 
-	gitCtx, cancel := context.WithCancel(ctx)
+	// A removal that begins now ends the push.
+	serving, finished := c.Store.Serving(ctx, repo.Access.ID)
+	defer finished()
+	// The read that waits for the client ends as well.
+	// shortcut: a read that begins in this very moment waits for the client.
+	stop := context.AfterFunc(serving, func() {
+		if store.Blocked(serving) {
+			rc.SetReadDeadline(time.Now())
+		}
+	})
+	defer stop()
+	gitCtx, cancel := context.WithCancel(serving)
 	defer cancel()
 	// A check stops with git, also one whose git was killed.
 	run.ctx = gitCtx
@@ -353,7 +364,7 @@ func (c *Copies) receivePack(w http.ResponseWriter, r *http.Request) {
 	sent := out.end()
 	failed = err != nil && !errors.Is(err, exec.ErrWaitDelay)
 	switch {
-	case failed && sent:
+	case failed && (sent || store.Blocked(serving)):
 		c.log(ctx, "git_receive_pack", caller, r, &refusal{text: "cut", cause: err})
 		panic(http.ErrAbortHandler)
 	case failed:

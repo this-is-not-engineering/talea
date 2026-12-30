@@ -71,9 +71,8 @@ func heldObject(ctx context.Context, q querier, repo format.RowID, oid format.ID
 }
 
 // ObjectRemoved tells whether a removal keeps this object out.
-func (s *Store) ObjectRemoved(ctx context.Context, repo, pool format.RowID, oid format.ID) (bool, error) {
-	_, found, err := targeted(ctx, s.db.Read, pool, repo, oid[:], "lfs", "content", true)
-	return found, err
+func (s *Store) ObjectRemoved(ctx context.Context, repo, pool format.RowID, oid format.ID) (format.RowID, bool, error) {
+	return targeted(ctx, s.db.Read, pool, repo, oid[:], "lfs", "content", true)
 }
 
 // PutObject stores size bytes of r, which must have the id oid, and gives them

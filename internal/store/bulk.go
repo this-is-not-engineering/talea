@@ -42,16 +42,30 @@ type Known struct {
 	Readable bool      // in this repository
 }
 
-func retired(ctx context.Context, q querier, pool format.RowID, git format.GitID) error {
-	var removal []byte
-	err := q.QueryRowContext(ctx, `SELECT removal_id FROM retired_git_ids WHERE pool_id=$1 AND git_id=$2`, pool[:], git[:]).Scan(&removal)
+func retired(ctx context.Context, q querier, repo, pool format.RowID, git format.GitID) error {
+	var removal, native, id []byte
+	err := q.QueryRowContext(ctx, `SELECT r.removal_id, r.native_id, COALESCE(c.git_id, t.git_id) FROM retired_git_ids r
+		LEFT JOIN changesets c ON c.pool_id=r.pool_id AND c.changeset_id=r.native_id
+		LEFT JOIN tags t ON t.pool_id=r.pool_id AND t.tag_id=r.native_id
+		WHERE r.pool_id=$1 AND r.git_id=$2`, pool[:], git[:]).Scan(&removal, &native, &id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	return &RemovedError{Removal: format.RowID(removal)}
+	out := &RemovedError{Removal: format.RowID(removal), Old: git}
+	if id != nil {
+		// The new id is that of a commit which may be in a private fork only.
+		shown, err := readable(ctx, q, pool, repo, format.ID(native))
+		if err != nil {
+			return err
+		}
+		if shown {
+			out.New = format.GitID(id)
+		}
+	}
+	return out
 }
 
 // byGit runs a query for one row of the pool by git id. found is false for none.
@@ -67,7 +81,7 @@ func (b *Bulk) byGit(ctx context.Context, q querier, stmt string, git format.Git
 // RemovedError.
 func (b *Bulk) Commit(ctx context.Context, git format.GitID) (Known, bool, error) {
 	var k Known
-	if err := retired(ctx, b.s.db.Read, b.pool, git); err != nil {
+	if err := retired(ctx, b.s.db.Read, b.repo, b.pool, git); err != nil {
 		return k, false, err
 	}
 	var id, tree []byte
@@ -245,6 +259,9 @@ func (b *Bulk) plan(ctx context.Context, in Batch) ([]*plan, error) {
 		if p.changes, err = format.Diff(orEmpty(old), c.Root, load); err != nil {
 			return nil, fmt.Errorf("commit %s: %w", c.Git, err)
 		}
+		if p.text, err = searchText(ctx, b.s.db.Read, b.pool, b.repo, c.Tail, p.changes); err != nil {
+			return nil, err
+		}
 		if p.written, p.bases, err = newDirs(c.Root, old, load); err != nil {
 			return nil, err
 		}
@@ -326,7 +343,7 @@ func (b *Bulk) write(ctx context.Context, tx *sql.Tx, in Batch, plans []*plan) (
 	var changes []format.Change
 	wanted := map[format.ID]bool{}
 	for i, c := range in.Commits {
-		if err := retired(ctx, tx, b.pool, c.Git); err != nil {
+		if err := retired(ctx, tx, b.repo, b.pool, c.Git); err != nil {
 			return nil, nil, err
 		}
 		var id []byte
@@ -531,7 +548,7 @@ func (b *Bulk) Tags(ctx context.Context, tags []Tag) (ids map[format.GitID]forma
 }
 
 func (b *Bulk) tag(ctx context.Context, tx *sql.Tx, key []byte, t Tag, ids map[format.GitID]format.ID) (int, error) {
-	if err := retired(ctx, tx, b.pool, t.Git); err != nil {
+	if err := retired(ctx, tx, b.repo, b.pool, t.Git); err != nil {
 		return 0, err
 	}
 	var have []byte
@@ -559,6 +576,9 @@ func (b *Bulk) tag(ctx context.Context, tx *sql.Tx, key []byte, t Tag, ids map[f
 	}
 	if !found {
 		return 0, missing(t.Target)
+	}
+	if err := refuseText(ctx, tx, b.pool, b.repo, t.Tail, nil); err != nil {
+		return 0, err
 	}
 	proof, err := (&format.Tag{Kind: t.Kind, Target: format.ID(target), Tail: t.Tail}).Seal(key)
 	if err != nil {

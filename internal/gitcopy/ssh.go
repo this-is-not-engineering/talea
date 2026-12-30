@@ -290,6 +290,14 @@ func (c *Copies) sshUpload(ctx context.Context, s *sshRun) int {
 	}
 	// A repack does not prune what this session may still read.
 	defer c.Reading(repo.Access.ID)()
+	// A removal that begins now ends the session.
+	ctx, done := c.Store.Serving(ctx, repo.Access.ID)
+	defer done()
+	defer context.AfterFunc(ctx, func() {
+		if store.Blocked(ctx) {
+			s.Cut()
+		}
+	})()
 	var shown []string // of the changes that the last list of refs named
 	run := func(ctx context.Context, in io.Reader, mode ...string) error {
 		return Run(ctx, Command{Args: uploadArgs(shown, append(mode, dir)...),
@@ -547,7 +555,10 @@ func (c *Copies) sshReceive(ctx context.Context, s *sshRun) int {
 	if err != nil {
 		return refuse(busyRefusal(err))
 	}
-	gitCtx, cancel := context.WithCancel(ctx)
+	// A removal that begins now ends the push.
+	serving, finished := c.Store.Serving(ctx, repo.Access.ID)
+	defer finished()
+	gitCtx, cancel := context.WithCancel(serving)
 	defer cancel()
 	run.ctx = gitCtx
 	c.startRun(run)

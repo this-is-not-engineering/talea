@@ -211,6 +211,7 @@ type plan struct {
 	gitID     format.GitID
 	id        format.ID
 	committed int64
+	text      searched
 }
 
 func (s *Store) storeChangeset(ctx context.Context, in NewChangeset, committed int64) (*Stored, error) {
@@ -319,6 +320,9 @@ func (s *Store) plan(ctx context.Context, in NewChangeset) (*plan, error) {
 	}
 	p.id = proof.ID()
 	p.gitID = format.GitHash("commit", format.CommitBytes(p.root.GitID(), parentGits, p.tail))
+	if p.text, err = searchText(ctx, s.db.Read, pool, in.Repo, p.tail, p.changes); err != nil {
+		return nil, err
+	}
 	return p, nil
 }
 
@@ -510,6 +514,12 @@ const chainToContinue = `SELECT p.chain_id FROM changesets p WHERE p.pool_id=$1 
   AND NOT EXISTS (SELECT 1 FROM changesets c WHERE c.pool_id=p.pool_id AND c.chain_id=p.chain_id AND c.depth=p.depth+1)`
 
 func insertChangeset(ctx context.Context, tx *sql.Tx, in NewChangeset, p *plan, generation int64) (inserted bool, err error) {
+	if err := p.text.check(ctx, tx, p.pool, in.Repo, p.tail, p.changes); err != nil {
+		return false, err
+	}
+	if err := heldForRewrite(ctx, tx, p.pool, in.Parents, p.tail, p.changes, p.text); err != nil {
+		return false, err
+	}
 	for _, n := range sortedByID(p.written) {
 		if err := insertTree(ctx, tx, p.pool, n, p.bases[n.ID()]); err != nil {
 			return false, err
@@ -546,19 +556,8 @@ func insertChangeset(ctx context.Context, tx *sql.Tx, in NewChangeset, p *plan, 
 			return false, err
 		}
 	}
-	for _, c := range p.changes {
-		var content, submodule []byte
-		switch c.Mode {
-		case format.ModeDeleted:
-		case format.ModeSubmodule:
-			submodule = c.Link[:]
-		default:
-			content = c.Blob[:]
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO changeset_files (pool_id, changeset_id, path, mode, content_id, submodule_id)
-			VALUES ($1,$2,$3,$4,$5,$6)`, p.pool[:], p.id[:], c.Path, int(c.Mode), content, submodule); err != nil {
-			return false, err
-		}
+	if err := insertFiles(ctx, tx, p.pool, p.id, p.changes); err != nil {
+		return false, err
 	}
 	for _, n := range p.written {
 		tree := n.ID()
@@ -568,6 +567,24 @@ func insertChangeset(ctx context.Context, tx *sql.Tx, in NewChangeset, p *plan, 
 		}
 	}
 	return true, nil
+}
+
+func insertFiles(ctx context.Context, tx *sql.Tx, pool format.RowID, changeset format.ID, changes []format.Change) error {
+	for _, c := range changes {
+		var content, submodule []byte
+		switch c.Mode {
+		case format.ModeDeleted:
+		case format.ModeSubmodule:
+			submodule = c.Link[:]
+		default:
+			content = c.Blob[:]
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO changeset_files (pool_id, changeset_id, path, mode, content_id, submodule_id)
+			VALUES ($1,$2,$3,$4,$5,$6)`, pool[:], changeset[:], c.Path, int(c.Mode), content, submodule); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // show writes what makes the changeset readable in the repository: the origin,

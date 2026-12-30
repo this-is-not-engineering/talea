@@ -279,7 +279,7 @@ func TestFollowStartRefused(t *testing.T) {
 
 		e.repo("ana/app")
 		for name, in := range map[string]store.FollowStartInput{
-			"out":       {Repo: "ana/app", Direction: "out", URL: r.URL + "/app.git"},
+			"sideways":  {Repo: "ana/app", Direction: "sideways", URL: r.URL + "/app.git"},
 			"no https":  {Repo: "ana/app", Direction: "in", URL: "http://forge.example/app.git"},
 			"with user": {Repo: "ana/app", Direction: "in", URL: "https://a@forge.example/app.git"},
 		} {

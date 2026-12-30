@@ -23,6 +23,53 @@ import (
 // repository may show; OpenContent, ReadTail and ReadTag trust their caller to
 // have the id from one.
 
+// openNeedles gives what the open removals of a repository keep from its
+// readers. It refuses at once when one of them hides everything.
+func (s *Store) openNeedles(ctx context.Context, repo, pool format.RowID) (ns needles, scanning format.RowID, err error) {
+	var whole format.RowID
+	var hides bool
+	err = each(ctx, s.db.Read, func(rows *sql.Rows) error {
+		var id, stored []byte
+		var all int
+		var phase string
+		if err := rows.Scan(&id, &all, &phase, &stored); err != nil {
+			return err
+		}
+		if all != 0 && phase != "open" && phase != "purge" {
+			whole, hides = format.RowID(id), true
+		}
+		if phase == "scan" {
+			scanning = format.RowID(id)
+		}
+		req, err := parseRequest(stored)
+		if err != nil {
+			return err
+		}
+		ns = append(ns, req.needles()...)
+		return nil
+	}, `SELECT removal_id, whole_repo, phase, request FROM removals
+		WHERE pool_id=$1 AND state IN ('blocked','running') AND (repo_id IS NULL OR repo_id=$2)`, pool[:], repo[:])
+	if err == nil && hides {
+		err = fmt.Errorf("%w (%s)", ErrBlocked, whole)
+	}
+	return ns, scanning, err
+}
+
+// checkText searches a text for the literals before it is given out.
+func (s *Store) checkText(ctx context.Context, repo, pool format.RowID, text []byte, err error) ([]byte, error) {
+	if err != nil {
+		return nil, err
+	}
+	ns, _, err := s.openNeedles(ctx, repo, pool)
+	if err != nil {
+		return nil, err
+	}
+	if ns.in(text) {
+		return nil, ErrBlocked
+	}
+	return text, nil
+}
+
 func (s *Store) checkBlocked(ctx context.Context, repo, pool format.RowID, id format.ID, kind, other string) error {
 	removal, found, err := targeted(ctx, s.db.Read, pool, repo, id[:], kind, other, false)
 	if err == nil && found {
@@ -41,8 +88,12 @@ func (s *Store) OpenContent(ctx context.Context, repo, pool format.RowID, conten
 	if err := s.checkBlocked(ctx, repo, pool, content, "content", "lfs"); err != nil {
 		return nil, 0, err
 	}
+	ns, scanning, err := s.openNeedles(ctx, repo, pool)
+	if err != nil {
+		return nil, 0, err
+	}
 	c := Content{pool: pool}
-	err := s.db.Read.QueryRowContext(ctx, `SELECT file_name, size FROM contents WHERE pool_id=$1 AND content_id=$2`,
+	err = s.db.Read.QueryRowContext(ctx, `SELECT file_name, size FROM contents WHERE pool_id=$1 AND content_id=$2`,
 		pool[:], content[:]).Scan(&c.name, &c.Size)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, 0, fmt.Errorf("%w: no such content", access.ErrNotFound)
@@ -53,6 +104,26 @@ func (s *Store) OpenContent(ctx context.Context, repo, pool format.RowID, conten
 	r, err := openFile(s.contentPath(&c), c.Size)
 	if err != nil {
 		return nil, 0, fmt.Errorf("%w: content %s: %w", db.ErrUnavailable, content, err)
+	}
+	if len(ns) == 0 {
+		return r, c.Size, nil
+	}
+	// Searched before the first byte is given out. A long one waits for the
+	// scan, which makes it a target if it has the text.
+	found := scanning != format.RowID{}
+	if c.Size <= MaxContent {
+		var at int
+		at, err = ns.inReader(r)
+		if found = at >= 0; err == nil {
+			_, err = r.Seek(0, io.SeekStart)
+		}
+	}
+	if err == nil && found {
+		err = ErrBlocked
+	}
+	if err != nil {
+		r.Close()
+		return nil, 0, err
 	}
 	return r, c.Size, nil
 }
@@ -107,7 +178,8 @@ func (s *Store) ReadTail(ctx context.Context, repo, pool format.RowID, changeset
 	if err := s.checkBlocked(ctx, repo, pool, changeset, "tail", "tail"); err != nil {
 		return nil, err
 	}
-	return s.readText(ctx, "changeset", `SELECT tail FROM changesets WHERE pool_id=$1 AND changeset_id=$2`, pool, changeset)
+	tail, err := s.readText(ctx, "changeset", `SELECT tail FROM changesets WHERE pool_id=$1 AND changeset_id=$2`, pool, changeset)
+	return s.checkText(ctx, repo, pool, tail, err)
 }
 
 // ReadTag returns the text of an annotated tag, after its object and type lines.
@@ -115,7 +187,8 @@ func (s *Store) ReadTag(ctx context.Context, repo, pool format.RowID, tag format
 	if err := s.checkBlocked(ctx, repo, pool, tag, "tag", "tag"); err != nil {
 		return nil, err
 	}
-	return s.readText(ctx, "tag", `SELECT tail FROM tags WHERE pool_id=$1 AND tag_id=$2`, pool, tag)
+	tail, err := s.readText(ctx, "tag", `SELECT tail FROM tags WHERE pool_id=$1 AND tag_id=$2`, pool, tag)
+	return s.checkText(ctx, repo, pool, tail, err)
 }
 
 // Parent is one parent of a changeset.

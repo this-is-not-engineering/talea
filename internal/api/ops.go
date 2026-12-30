@@ -25,6 +25,8 @@ type operation struct {
 	name    string
 	text    string // of the MCP tool; empty: not a tool
 	reads   bool   // changes nothing: a caller without a token may use it on a public repository
+	open    bool   // needs no credential: the input has its own proof
+	scope   string // of a tool: the right that an access token of the identity provider needs
 	in, out *jsonschema.Schema
 	decode  func([]byte) (any, error) // the body of /v1
 	at      func(any) (repo string, revs []string)
@@ -115,7 +117,9 @@ func without(s *jsonschema.Schema, fields ...string) *jsonschema.Schema {
 	return s
 }
 
-func (o *operation) read() *operation { o.reads = true; return o }
+func (o *operation) read() *operation { o.reads, o.scope = true, "read"; return o }
+
+func (o *operation) needs(right string) *operation { o.scope = right; return o }
 
 func (o *operation) tool(text string) *operation { o.text = text; return o }
 
@@ -173,7 +177,7 @@ func operations() []*operation {
 		}, func(ctx context.Context, a *api, c *access.Caller, in merge.ChangesetCreate) (merge.ChangesetCreateOutput, error) {
 			return a.merge.Create(ctx, c, in)
 		}).tool("Make a changeset (commit) from edits, without a checkout. All changes apply to parent_id at once. " +
-			"The result is a draft until land puts it on a branch."),
+			"The result is a draft until land puts it on a branch.").needs("write"),
 		op("draft_keep", func(in store.DraftKeepInput) (string, []string) { return in.Repo, nil },
 			func(ctx context.Context, a *api, c *access.Caller, in store.DraftKeepInput) (store.DraftKeepOutput, error) {
 				return a.Store.DraftKeep(ctx, c, in)
@@ -201,7 +205,12 @@ func operations() []*operation {
 			}),
 		op("repo_set", func(in store.RepoSetInput) (string, []string) { return in.Repo, nil },
 			func(ctx context.Context, a *api, c *access.Caller, in store.RepoSetInput) (store.Repository, error) {
-				return a.Store.RepoSet(ctx, c, in)
+				out, err := a.Store.RepoSet(ctx, c, in)
+				// HEAD of the git copy follows at once: tal verify compares it.
+				if err == nil && in.DefaultBranch != nil && a.Copies != nil {
+					a.Copies.Sync(ctx, out.ID, 0) // one that is not ready follows at its next use
+				}
+				return out, err
 			}),
 		op("repo_delete", func(in store.RepoGetInput) (string, []string) { return in.Repo, nil },
 			func(ctx context.Context, a *api, c *access.Caller, in store.RepoGetInput) (store.RepoDeleteOutput, error) {
@@ -232,7 +241,8 @@ func operations() []*operation {
 	}
 	// The tools of history stand after changeset_create.
 	i := slices.IndexFunc(table, func(o *operation) bool { return o.name == "changeset_create" }) + 1
-	return slices.Concat(slices.Insert(table, i, historyTools()...), historyCalls(), importCalls(), followCalls(), keyCalls(), checkCalls())
+	return slices.Concat(slices.Insert(table, i, historyTools()...), historyCalls(), importCalls(), followCalls(), keyCalls(), checkCalls(),
+		signInCalls(), removalCalls())
 }
 
 // The answers that are lists, and repo_list as text for an agent.
@@ -362,16 +372,18 @@ type memberRow struct {
 	Group     string      `json:"group"`
 	Principal string      `json:"principal"`
 	Left      []tokenInfo `json:"left,omitempty"`
+	Trusts    []trustRow  `json:"left_trusts,omitempty"`
 }
 
 func memberSet(ctx context.Context, tx *sql.Tx, c *access.Caller, in access.MemberSetInput) (memberRow, error) {
 	out, err := access.MemberSet(ctx, tx, c, in)
-	return memberRow{out.Group, out.Principal, tokens(out.Left)}, err
+	return memberRow{out.Group, out.Principal, tokens(out.Left), trustRows(out.Trusts)}, err
 }
 
 type principalSet struct {
 	Account access.Account `json:"account"`
 	Left    []tokenInfo    `json:"left,omitempty"`
+	Trusts  []trustRow     `json:"left_trusts,omitempty"`
 }
 
 // PrincipalSet and GrantSet take the database too, to write their change in the
@@ -382,7 +394,7 @@ func setPrincipal(ctx context.Context, a *api, c *access.Caller, in access.Princ
 		out, err = access.PrincipalSet(ctx, a.DB, tx, c, in)
 		return err
 	})
-	return principalSet{out.Account, tokens(out.Left)}, err
+	return principalSet{out.Account, tokens(out.Left), trustRows(out.Trusts)}, err
 }
 
 type grantSetInput struct {

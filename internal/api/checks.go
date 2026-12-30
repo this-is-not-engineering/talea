@@ -28,7 +28,7 @@ func checkCalls() []*operation {
 				}
 				out, err := a.Store.CheckSet(ctx, c, in)
 				return checkSet{out}, err
-			}).tool("Ask for a check such as test on a changeset, or report its result.")),
+			}).tool("Ask for a check such as test on a changeset, or report its result.").needs("check_request")),
 		op("check_list", func(in store.CheckListInput) (string, []string) { return in.Repo, []string{in.Rev} },
 			func(ctx context.Context, a *api, c *access.Caller, in store.CheckListInput) (checkList, error) {
 				if in.WaitS > 0 {

@@ -17,12 +17,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/this-is-not-engineering/talea/internal/access"
 	"github.com/this-is-not-engineering/talea/internal/db"
+	"github.com/this-is-not-engineering/talea/internal/fault"
 	"github.com/this-is-not-engineering/talea/internal/format"
 	"github.com/this-is-not-engineering/talea/internal/store"
 	"github.com/this-is-not-engineering/talea/internal/taltest"
@@ -263,6 +265,8 @@ type remote struct {
 	password string // "": open
 	block    chan struct{}
 	asked    chan struct{}
+	// onlyPush: block holds pushes only, not the list of refs before them.
+	onlyPush bool
 }
 
 func newRemote(t *testing.T) *remote {
@@ -284,7 +288,7 @@ func newRemote(t *testing.T) *remote {
 			http.Redirect(w, q, r.URL+"/moved.git/"+rest+"?"+q.URL.RawQuery, http.StatusMovedPermanently)
 			return
 		}
-		if r.block != nil && q.Method == http.MethodPost {
+		if r.block != nil && q.Method == http.MethodPost && (!r.onlyPush || strings.HasSuffix(q.URL.Path, "/git-receive-pack")) {
 			r.asked <- struct{}{}
 			select {
 			case <-r.block:
@@ -315,6 +319,7 @@ func (r *remote) add(t *testing.T, name, source string) string {
 	t.Helper()
 	dir := filepath.Join(r.root, name)
 	taltest.Git(t, ".", "clone", "-q", "--mirror", source, dir)
+	taltest.Git(t, dir, "config", "http.receivepack", "true")
 	return dir
 }
 
@@ -712,4 +717,77 @@ func TestImportKill(t *testing.T) {
 			})
 		})
 	}
+}
+
+// A stop just before the refs move waits for that transaction, or ends it: the
+// refs do not move after import_stop has answered.
+func TestImportStopAtTheMove(t *testing.T) {
+	eachServed(t, func(t *testing.T, e *served) {
+		repo := e.repo("ana/app")
+		im := e.importer()
+		e.bundle(im, "ana/app", repo, generated(t))
+		stopped := make(chan error, 1)
+		var once sync.Once
+		fault.Hook = func(point string) {
+			if point != "move.in_tx" {
+				return
+			}
+			once.Do(func() {
+				go func() {
+					_, err := e.s.ImportStop(bg, e.ana, store.ImportInput{Repo: "ana/app"})
+					stopped <- err
+				}()
+				select {
+				case err := <-stopped:
+					t.Error("import_stop answered while the refs were moving:", err)
+					stopped <- err
+				case <-time.After(500 * time.Millisecond):
+				}
+			})
+		}
+		t.Cleanup(func() { fault.Hook = nil })
+		ran, err := e.runJob(im)
+		e.must(err)
+		if !ran {
+			t.Fatal("no job")
+		}
+		select {
+		case err := <-stopped:
+			e.must(err)
+		case <-time.After(20 * time.Second):
+			t.Fatal("the stop did not end, or no ref moved")
+		}
+	})
+}
+
+// The staging of another import is not used again: its objects would count as
+// sent to this repository. The staging of this one stays after a crash.
+func TestPrepareStaging(t *testing.T) {
+	dir := t.TempDir()
+	x := &importRun{row: &store.ImportRun{StartedAt: 1}, staging: filepath.Join(dir, "import.git")}
+	left := filepath.Join(x.staging, "objects", "left")
+	prepare := func(want bool) {
+		t.Helper()
+		if err := x.prepare(bg); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(left); (err == nil) != want {
+			t.Errorf("import %d: the file is there: %v", x.row.StartedAt, err == nil)
+		}
+		if err := os.WriteFile(left, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	prepare(false)
+	prepare(true)
+	x.row.StartedAt = 2
+	prepare(false)
+
+	// The row of a follow has no start: follow_stop and follow_start of another
+	// source must not find the pack of the old one.
+	x.row.StartedAt, x.follow = 0, &store.FollowRow{CreatedAt: 3}
+	prepare(false)
+	prepare(true)
+	x.follow.CreatedAt = 4
+	prepare(false)
 }

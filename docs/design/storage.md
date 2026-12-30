@@ -381,7 +381,7 @@ Copying refs and `reached` took 65 to 220 ms for 1,024 refs and 13,626 chains `[
 | File of a deleted content row | 14 days | never |
 | File without a row, after a crash | 7 days | never |
 
-**The job `expire`** runs every 10 minutes, and again at once if it found a full batch of 100. For each expired draft, one transaction:
+**The job `expire`** runs every 10 minutes, and again at once if it found a full batch of 100. It leaves a pool alone while a removal in it is `blocked` or `running`: the plan names its drafts. For each expired draft, one transaction:
 
 1. Lock the pool, as in `collect`.
 2. `DELETE FROM drafts … AND expires_at <= now`. No row: someone extended it. Stop.

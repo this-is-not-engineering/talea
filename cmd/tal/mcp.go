@@ -19,7 +19,7 @@ func mcpProxy(ctx context.Context, args []string, in io.Reader, out io.Writer) e
 	if err := newCommand("mcp").parse(args, 0, 0); err != nil {
 		return err
 	}
-	c, err := newClient()
+	c, err := envClient()
 	if err != nil {
 		return err
 	}

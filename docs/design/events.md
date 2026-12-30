@@ -342,7 +342,7 @@ A product that lets its users type the target address must block internal addres
 | `state` | Meaning | How it ends |
 |---|---|---|
 | `running` | The last run worked, or the first has not ended | |
-| `failing` | The last run had a problem. It is tried again after 1, 2, 4 … 60 minutes | By itself after a good run, or by a person when `problem.reason` is `diverged` or `refused` |
+| `failing` | The last run had a problem. It is tried again after 1, 2, 4 … 60 minutes | By itself after a good run, or by a person when `problem.reason` is `diverged` or `refused`. `follow_run` tries at once |
 | `switching` | The job of `follow_switch` works | By itself, in the new direction or in the old one |
 | `stopped` | A person must look. No run happens | `follow_run`. If the direction is `in` and the mode went back to `normal` meanwhile, it sets `following` again and clears `last_ok_at`, so the first-run check (step 7) applies again |
 
@@ -382,13 +382,13 @@ WHERE job_key = :key AND lease_until = :mine;
 
 ### The switch
 
-`follow_switch(repo, direction, credential)` checks its input, sets `state = 'switching'`, adds a job of kind `follow_switch`, and returns the row. The payload of the job holds the encrypted credential. This is a job because only the home of a repository runs git on its copy, and because it can take long. While the state is `switching`, the jobs `follow` and `mirror` do nothing, and `follow_run` and `follow_stop` answer `conflict`.
+`follow_switch(repo, direction, credential)` checks its input, sets `state = 'switching'`, adds a job of kind `follow_switch`, and returns the row. It answers `conflict` when the follow is switching already, has that direction already or is `stopped`, or the mode does not fit; `denied` for an archived repository; and `unavailable` during a removal. The payload of the job holds the encrypted credential. This is a job because only the home of a repository runs git on its copy, and because it can take long. While the state is `switching`, the jobs `follow` and `mirror` do nothing, and `follow_run` and `follow_stop` answer `conflict`.
 
-Each try starts at step 1, so after a crash the switch goes on, also on another server. The job ends at once if the direction is already the wanted one or the repository is deleted. If the mode is `removing`, it tries again in a minute. If a step fails, or the state is not `switching` any more because a removal stopped the follow, the job gives up. In one transaction it sets the mode back to `normal` if it is `following` with direction `out`, sets `switching` to `running`, writes the reason into `problem.switch`, and ends. Later runs keep `problem.switch` until the next switch.
+Each try starts at step 1, so after a crash the switch goes on, also on another server. The job ends at once if the direction is already the wanted one or the repository is deleted. If the mode is `removing`, it tries again in a minute. If a step fails, the repository was archived meanwhile (`denied`), or the state is not `switching` any more because a removal stopped the follow, the job gives up. In one transaction it sets the mode back to `normal` if it is `following` with direction `out`, sets `switching` to `running`, writes the reason into `problem.switch`, and ends. Later runs keep `problem.switch` until the next switch.
 
 **To this server (`out`).** The credential must be able to write on the forge. First a person stops writes on the forge: protect all branches for everyone except the mirror's account.
 
-1. Run steps 2 to 9 of phase A once more. The state stays `switching`.
+1. Run steps 2 to 9 of phase A once more. The state stays `switching`. If this is the first run and it finds commits only here (step 7 there), the switch gives up and the row stays `stopped` with reason `not_contained`, in the mode `normal`.
 2. `git push --dry-run` with the new credential. It asks the forge's write service and changes nothing `[P]`.
 3. `git ls-remote` again, and compare with `refs` as in step 2 of phase A. If they differ, the reason is `behind`: somebody still writes.
 4. In one transaction: lock the row, check the epoch, that the mode is `following`, and that `repos.move_no` is the one of step 3. Set `mode = 'normal'`, `direction = 'out'`, `state = 'running'`, `pushed_move = repos.move_no`, clear `hook_hash`, store the credential, and write the event `mode`.
@@ -410,25 +410,25 @@ The checks in the last step make two writers impossible, whatever happened in be
 A run is a job of kind `mirror`. `syncCopy` sets its `run_after` to now; it also runs once an hour.
 
 1. Read the row. End if the direction is not `out`, the state is `stopped` or `switching`, or `repos.mode` is `removing`, `deleted` or `purging`. A lost right gives `stopped` with reason `denied`, as in phase A.
-2. `M` = `move_no` of the first hidden `ref` event minus 1, or `repos.move_no` if none is hidden. Read the rows of `ref_moves` after `pushed_move` up to `M`. If there are none, end.
-3. For each ref: `expect` = git id of the old value of its first move, empty if it was created. `want` = git id of the new value of its last move, or delete.
-4. Send the LFS objects that the new changesets point to and that this repository has, with the client of `large-files.md`. Otherwise the forge refuses the push.
-5. Read `repos.mode` again, and end as in step 1. Then push from the git copy, at most 500 refs in one call:
+2. `M` = `move_no` of the first hidden `ref` event minus 1, or `repos.move_no` if none is hidden. Read the rows of `ref_moves` after `pushed_move` up to `M`. If there are none and `follow_run` named no ref, end.
+3. For each ref: `expect` = git id of the old value of its first move, empty if it was created. `want` = git id of the new value of its last move, or delete. A ref that only `overwrite` names has as `want` its value here.
+4. Send the LFS objects that the new changesets point to and that this repository has, with the client of `large-files.md`. Otherwise the forge refuses the push. A ref that reaches an object which the forge did not take is not pushed, and stands under `refused`. That covers an error or no answer for the object, a refused batch call and a refused link. The answers 501, 507 and 509 count as refused, because another try ends the same. Every other 5xx, 429 or no answer at all is `unreachable`.
+5. Ask `git ls-remote`. A ref whose value on the forge is `want` needs nothing. Another ref is pushed if the value on the forge is `expect`, a value that this server gave the ref in these moves, or the one that `overwrite` allows. If `pushed_move` is above 0, a ref that was made and deleted here since, and holds another value there, is left alone. At 0, in a first run or after a removal, such a ref is `diverged` as long as the forge has it, because the forge can hold an id that no move here names. One case is pushed all the same: its last move is newer than the start of the run before, and the forge holds a value that this server gave it. So the mirror still deletes what it pushed, also while one refused ref keeps `pushed_move` at 0. If the run right after the delete fails, the ref is `diverged`. Every other ref stands under `diverged`, as `{"ref","expected","found"}`.
+6. Push from the git copy, deletions first, at most 500 refs in one call, with the value seen in step 5 as the lease. Before each call, read `repos.mode` again, and end as in step 1.
 
 ```
-git push --porcelain --force-with-lease=refs/heads/main:<expect> … <url> <want>:refs/heads/main …
+git push --porcelain --no-verify --force-with-lease=refs/heads/main:<found> … <url> <want>:refs/heads/main …
 ```
 
-6. Read one result line for each ref. The flags space, `+`, `-`, `*` and `=` are good. `=` means that the forge has the value already, so a run whose answer was lost can be repeated `[P]`.
-7. For `!` with `stale info`, ask `git ls-remote` for this ref. If the value equals `want`, or both are absent, it is good. If it is a value that this server gave the ref after `pushed_move`, push once more with that value as `expect`. Else record `{"ref","expected","found"}` under `diverged`.
-8. For any other `!`, record the forge's reason under `refused`: a protected branch, a file that is too large, a missing right.
+7. Read one result line for each ref. The flags space, `+`, `-`, `*` and `=` are good. `=` means that the forge has the value already, so a run whose answer was lost can be repeated `[P]`.
+8. For `!` with `stale info` the forge changed between steps 5 and 6: run steps 5 to 7 once more for these refs. What is still stale is `diverged`. For any other `!`, record the forge's reason under `refused`: a protected branch, a file that is too large, a missing right.
 9. If all are good, set `pushed_move = M` and `state = 'running'`. Else set `failing`. The other refs are up to date all the same, and lands here go on.
 
-**A removal stops the mirror.** Step 5 reads the mode before each push. While a push runs, the question that the server asks every two seconds for its clones covers it too, and a push from a repository in mode `removing` is killed (`removal.md`). So the mirror does not publish a secret after the block.
+**A removal stops the mirror.** Step 6 reads the mode before each push. While a push runs, the question that the server asks every two seconds for its clones covers it too, and a push from a repository in mode `removing` is killed (`removal.md`). So the mirror does not publish a secret after the block.
 
-A person ends `diverged` in one of two ways. To keep the foreign commit, fetch it from the forge and push it here. Then, or to drop it, call `follow_run` with `overwrite: [{"ref","found"}]`: the server pushes with exactly that value as the lease.
+A person ends `diverged` in one of two ways. To keep the foreign commit, fetch it from the forge and push it here. Then, or to drop it, call `follow_run` with `overwrite: [{"ref","found"}]`: the server pushes with exactly that value as the lease. `overwrite` has at most 1,000 entries, no ref twice, only branches and tags that this repository has moved at some time. It serves one run: once that run has pushed, or ended with `diverged` or `refused`, it is forgotten, also for a ref that was held back. While a list waits for its run, a call with another list gets `conflict`.
 
-After the removal of a secret all later git ids change, so every ref diverges. `removal_start` sets the row to `stopped` with reason `removal`. `follow_run` with `overwrite` for all refs replaces them. The old commits can stay visible on the forge until the forge deletes them; that is a request to its operator.
+After the removal of a secret all later git ids change, so every ref diverges. `removal_start` sets the row to `stopped` with reason `removal`, and `pushed_move` to 0, so the next run compares every ref that ever moved. `follow_run` with `overwrite` for all refs replaces them. `follow_get` shows only as many diverged refs as fit into 4 KiB; `git ls-remote` on the forge shows them all. This includes branches that were deleted here and are still on the forge. If the name of such a branch held the text, the removal erased it in `ref_moves` too: the mirror does not name it, `overwrite` refuses it, and a person deletes it on the forge. The old commits can stay visible on the forge until the forge deletes them; that is a request to its operator.
 
 The mirror deletes only refs that this server had. Other refs on the forge, such as `refs/pull/*`, are left alone. The default branch cannot be set by a push.
 
@@ -440,10 +440,11 @@ The mirror deletes only refs that this server had. Other refs on the forge, such
 - The key is the file `data_dir/keys/credential_key`: 32 random bytes, mode 0600, made by `tal admin init` (`servers.md`). All servers use the same one. Like the signing key it is not in the backup, and the backup says so. If it is lost and a new one is made, every follow with a credential becomes `stopped` with reason `credential`, and a person enters the credential again.
 - Git gets it in its environment, never in its arguments, so it is in no process list `[P]`. The settings of git for a fetch and for a mirror push are those of `import.md`.
 - **Network** access goes through the outgoing proxy of `import.md`, for the push and for LFS as well. It refuses internal addresses, except those that the operator lists in `outgoing_hosts`. The bytes that a follow fetches count for the account in `principal_id` (`access.md`).
-- **Time.** A forge that accepts the connection and stays silent would hold a job worker for ever, because git has no time limit of its own. The limits of `import.md` hold for a follow and for a mirror push: 60 seconds for `git ls-remote`, 6 hours for every other git run, and `http.lowSpeedTime=600`. A shorter time there breaks healthy runs: a forge that prepares a pack or runs its own hooks sends almost nothing meanwhile `[P]`.
+- **LFS to the forge.** A 401 or 403 of the batch call is `credential`. One of an upload link is `refused`, because a link is signed for a time. A link must be `https`, and only 307 and 308 are followed. An address that is not allowed is `address`, and the follow stops.
+- **Time.** A forge that accepts the connection and stays silent would hold a job worker for ever, because git has no time limit of its own. The limits of `import.md` hold for a follow and for a mirror push: 60 seconds for `git ls-remote`, 6 hours for every other git run, and `http.lowSpeedTime=600`. The LFS uploads of one run have 6 hours together. A shorter time there breaks healthy runs: a forge that prepares a pack or runs its own hooks sends almost nothing meanwhile `[P]`.
 - **The first question.** `follow_start` runs `git ls-remote` once, on the server that got the call, so a wrong address or credential shows at once. A forge that does not answer gives `unavailable`. GitLab redirects an address without `.git`. If the answer is 301 or 302 and the address does not end in `.git`, the server tries once with `.git` added, and stores the address that worked. Otherwise the answer is `invalid` and says that the address redirects.
 
-`problem.reason` says what is wrong. In the state `failing`, the server tries again: `unreachable`, `limit`, `disk`, `diverged`, `refused`. In the state `stopped`, a person must act: `source_empty`, `not_contained` (the first run found commits that exist only here), `too_many_skipped`, `credential`, `denied`, `removal`, `deleted`, and the other reasons of `import.md`, for example `bad_object`.
+`problem.reason` says what is wrong. In the state `failing`, the server tries again: `unreachable`, `limit`, `disk`, `diverged`, `refused`. In the state `stopped`, a person must act: `source_empty`, `not_contained` (the first run found commits that exist only here), `too_many_skipped`, `credential`, `denied`, `removal`, `deleted`, `address`, and the other reasons of `import.md`, for example `bad_object`. The lists in `problem` are cut until the whole fits into 4 KiB.
 
 ## Branch, tag and repository operations
 
@@ -465,11 +466,11 @@ Each is a `/v1` call and a `tal` subcommand. The rights are defined in `access.m
 | `repo_fork` | `repo`, `to` | the new repository | `read`, and `repo_create` on the new owner | `not_found`, `conflict`, `invalid`, `unavailable` | 5 | no |
 | `follow_start` | `repo`, `direction`, `url`, `credential?` | the row, `hook_url` | `import` and `repo_admin` | `conflict`, `invalid`, `denied`, `unavailable` | 3, `out` 5 | no |
 | `follow_get` | `repo` | the row without secrets | `repo_admin` | `not_found` | 3 | no |
-| `follow_run` | `repo`, `overwrite?` | the row | `repo_admin` | `conflict` | 3 | no |
-| `follow_switch` | `repo`, `direction`, `credential?` | the row, `hook_url` for `in` | `import` and `repo_admin` | `conflict`, `invalid`, `unavailable` | 5 | no |
+| `follow_run` | `repo`, `overwrite?` | the row | `repo_admin` | `conflict`, `invalid`, `unavailable` | 3 | no |
+| `follow_switch` | `repo`, `direction`, `credential?` | the row, `hook_url` for `in` | `import` and `repo_admin` | `conflict`, `invalid`, `denied`, `unavailable` | 5 | no |
 | `follow_stop` | `repo` | | `repo_admin` | `conflict`, `unavailable` | 3 | no |
 
-`tal import --follow <url>` calls `repo_create` if needed and then `follow_start`. `follow_stop` deletes the row and sets the mode `following` back to `normal`.
+The commands are `tal follow start <repo> <in|out> <url>`, `tal follow get|stop <repo>`, `tal follow run <repo> [--overwrite <ref>=<found>]` and `tal follow switch <repo> <in|out>`. `start` and `switch` send what `git credential fill` gives for the forge address. `tal import --follow <url>` calls `repo_create` if needed and then `follow_start`. `follow_stop` deletes the row and sets the mode `following` back to `normal`.
 
 `repo_get` returns `repo_id`, `repo`, `visibility`, `default_branch`, `mode`, `created_at`, `event_no` (the shown one), `purge_at` if deleted, `forked_from` only if the caller can read the source, and `follow` with direction, state and `last_ok_at`. A caller with `repo_admin` or `server_admin` also gets `stored_bytes`: the sum of `contents.stored_size` in the pool. Forks share this number. `repo_rename` adds `renamed_from`, and `repo_set` adds `splitting` when it has started a split.
 
@@ -558,7 +559,7 @@ If `to` is the present value and `expect` fits, nothing is written and the call 
 | `tal_store_bytes` | `kind` | `contents`, `database`, `git_copies`. Measured once an hour |
 | `tal_disk_free_bytes` | | Alarm below 10 % |
 | `tal_follows` | `direction`, `state` | Follows that need a person |
-| `tal_follow_oldest_seconds` | `direction` | Longest time since a good run. Alarm above 900 |
+| `tal_follow_oldest_seconds` | `direction` | Longest time since a good run, of the rows that are `running` or `failing`. Alarm above 900 for `in`. A mirror with nothing to push runs once an hour, so `out` needs a limit above that |
 | `tal_job_late_seconds` | `kind` | Age of the oldest job that is due |
 | `tal_job_failures_total` | `kind` | |
 | `tal_checks_total` | `result` | Test work, and runners that die (`checks.md`) |
@@ -618,7 +619,7 @@ One JSON line for each request, through `log/slog`, to standard error:
 | The forge accepts the connection and stays silent | `git ls-remote` ends after 60 seconds, then as above |
 | A removal blocks the repository while a mirror push runs | The push is killed within two seconds. Refs that had arrived are found as `=` later |
 | The forge's history changes between `ls-remote` and `fetch` | Staging decides; the next run takes the rest |
-| Two runs for one repository | The job's lease allows one. If a lease ends too early, the old values in `moveRefs` refuse the later one |
+| Two runs for one repository | The job's lease allows one. A second job for the same repository (import, follow, mirror or switch) goes back for 5 seconds. If a lease ends too early, the old values in `moveRefs` refuse the later one |
 | The switch happens during a run | `moveRefs` finds another mode and refuses |
 | A server dies during a switch | Its job is taken again and starts at step 1. Until then the repository takes no lands in phase A or on the way back |
 | A mirror push arrives but its answer is lost | The next run sees `=` |
@@ -705,4 +706,8 @@ Read on 2026-12-27: [NOTIFY](https://www.postgresql.org/docs/current/sql-notify.
 
 Not checked: the missing objects and the maintenance lock in the code of the server; a real GitHub or GitLab on either side, and their limits on a `git ls-remote` every minute; the whole follow or mirror job in code; the switch; the LFS step of both; the time limits against a real forge; the encryption; the rules for a first push, archives and forks, which are text only; two real servers; `NOTIFY` on PostgreSQL 19; the thresholds for step 6; how long a forge shows commits that were pushed away.
 
-**Built (2026-12-29):** `repo_rename`, `repo_set`, `repo_delete`, `repo_restore` and `repo_fork` as server code, tested on both databases on one machine. Not built: `follow_switch` and follows that go out. So "text only" above no longer holds for archives and forks.
+**Built (2026-12-29):** `repo_rename`, `repo_set`, `repo_delete`, `repo_restore` and `repo_fork` as server code, tested on both databases on one machine. So "text only" above no longer holds for archives and forks.
+
+**Built (2026-12-29):** follows that go out, the job `mirror`, `follow_switch` in both directions with its job, `tal follow`, the upload of LFS objects, and `tal_follows` and `tal_follow_oldest_seconds`, tested on both databases on one machine. The forge was a stock `git` served over HTTP by the tests, and a fake LFS server. A home was really killed at three points of each switch. A removal killed a running mirror push.
+
+Not run: a real GitHub, GitLab or other forge or LFS server; `tal follow start` and `switch` to their end against a forge (the program trusts only the certificates of the machine; they ran against a fake API server); two servers; the value of `tal_follow_oldest_seconds`. LFS objects are uploaded one at a time.

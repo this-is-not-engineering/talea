@@ -1,0 +1,597 @@
+package store
+
+// The purge: what was removed leaves the rows, the files and the texts.
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"maps"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/this-is-not-engineering/talea/internal/db"
+	"github.com/this-is-not-engineering/talea/internal/fault"
+	"github.com/this-is-not-engineering/talea/internal/format"
+)
+
+// ErrSplitting says that the purge must wait for a split of the pool.
+var ErrSplitting = fmt.Errorf("%w: a split of the pool has to clean up first", db.ErrUnavailable)
+
+// textColumn is a column with words from callers.
+type textColumn struct {
+	table, column string
+	key           string // the primary key, by which a row is written back
+	scope         string // which rows belong to the removal; $1 is its id
+	json          bool
+	whole         bool // a part of a key: the whole value is exchanged
+}
+
+const (
+	ofRepos = `repo_id IN (SELECT repo_id FROM removal_repos WHERE removal_id=$1)`
+	orNone  = `(repo_id IS NULL OR ` + ofRepos + `)`
+	ofPool  = `pool_id=(SELECT pool_id FROM removals WHERE removal_id=$1)`
+	ofAll   = `EXISTS (SELECT 1 FROM removals WHERE removal_id=$1)` // accounts have no repository
+)
+
+// The two tables of removal.md, "Text columns". A test reads the schema and
+// fails when a TEXT column is in neither and not in noFreeText.
+var exchangedColumns = []textColumn{
+	{table: "access_changes", column: "input", key: "change_id", scope: orNone, json: true},
+	{table: "changes", column: "label", key: "repo_id, change_id", scope: ofRepos, whole: true},
+	{table: "changes", column: "target", key: "repo_id, change_id", scope: ofRepos, whole: true},
+	{table: "checks", column: "output", key: "repo_id, changeset_id, name", scope: ofRepos},
+	{table: "events", column: "data", key: "repo_id, event_no", scope: ofRepos, json: true},
+	{table: "follows", column: "problem", key: "repo_id", scope: ofRepos, json: true},
+	{table: "follows", column: "skipped", key: "repo_id", scope: ofRepos, json: true},
+	{table: "imports", column: "progress", key: "repo_id", scope: ofRepos, json: true},
+	{table: "imports", column: "report", key: "repo_id", scope: ofRepos, json: true},
+	{table: "jobs", column: "last_error", key: "job_key", scope: orNone},
+	{table: "jobs", column: "payload", key: "job_key", scope: orNone, json: true},
+	{table: "landed", column: "ref", key: "repo_id, ref, source_id", scope: ofRepos, whole: true},
+	{table: "origins", column: "acting_for", key: "pool_id, changeset_id, repo_id", scope: ofPool},
+	{table: "principals", column: "display", key: "principal_id", scope: ofAll},
+	{table: "ref_moves", column: "acting_for", key: "repo_id, move_no", scope: ofRepos},
+	{table: "ref_moves", column: "ref", key: "repo_id, move_no", scope: ofRepos, whole: true},
+	{table: "ref_moves", column: "request_key", key: "repo_id, move_no", scope: ofRepos, whole: true},
+	{table: "removals", column: "last_error", key: "removal_id", scope: ofPool},
+	{table: "removals", column: "reason", key: "removal_id", scope: ofPool},
+	{table: "ssh_keys", column: "label", key: "fingerprint", scope: ofAll},
+	{table: "tokens", column: "label", key: "token_hash", scope: ofAll},
+}
+
+// Names and rules in use: a person changes them before the start.
+var reportedColumns = []string{"refs.name", "repos.owner", "repos.name", "repos.default_branch", "checks.name",
+	"ref_rules.pattern", "ref_rules.check_name", "path_rules.pattern", "path_rules.path", "grants.pattern",
+	"tokens.scope", "ssh_keys.scope", "trusts.scope", "trusts.claims", "follows.url", "imports.url",
+	"principals.name", "emails.email", "emails.shown", "identities.issuer", "identities.subject"}
+
+// cleanJSON applies f to every decoded string.
+func cleanJSON(b []byte, f func(string) string) ([]byte, bool) {
+	d := json.NewDecoder(bytes.NewReader(b))
+	d.UseNumber()
+	var v any
+	if d.Decode(&v) != nil {
+		return b, false
+	}
+	changed := false
+	var walk func(v any) any
+	walk = func(v any) any {
+		switch x := v.(type) {
+		case string:
+			y := f(x)
+			changed = changed || y != x
+			return y
+		case []any:
+			for i := range x {
+				x[i] = walk(x[i])
+			}
+		case map[string]any:
+			out := map[string]any{}
+			for k, val := range x {
+				out[walk(k).(string)] = walk(val)
+			}
+			return out
+		}
+		return v
+	}
+	v = walk(v)
+	if !changed {
+		return b, false
+	}
+	var out bytes.Buffer
+	e := json.NewEncoder(&out)
+	e.SetEscapeHTML(false)
+	if e.Encode(v) != nil {
+		return b, false
+	}
+	return bytes.TrimSuffix(out.Bytes(), []byte("\n")), true
+}
+
+// exchangeTexts replaces literals and old git ids in the text columns.
+func (s *Store) exchangeTexts(ctx context.Context, j *job) error {
+	old := newOldIDs()
+	for _, stmt := range []string{`SELECT git_id FROM changesets WHERE pool_id=$1`, `SELECT git_id FROM tags WHERE pool_id=$1`,
+		`SELECT git_id FROM retired_git_ids WHERE pool_id=$1`} {
+		err := each(ctx, s.db.Read, func(rows *sql.Rows) error {
+			var git []byte
+			err := rows.Scan(&git)
+			if err == nil {
+				old.add(format.GitID(git))
+			}
+			return err
+		}, stmt, j.pool[:])
+		if err != nil {
+			return err
+		}
+	}
+	old.sort()
+	err := each(ctx, s.db.Read, func(rows *sql.Rows) error {
+		var was, is []byte
+		err := rows.Scan(&was, &is)
+		if err == nil {
+			old.replace(format.GitID(was), format.GitID(is))
+		}
+		return err
+	}, `SELECT r.git_id, COALESCE(c.git_id, t.git_id) FROM retired_git_ids r
+		LEFT JOIN changesets c ON c.pool_id=r.pool_id AND c.changeset_id=r.native_id
+		LEFT JOIN tags t ON t.pool_id=r.pool_id AND t.tag_id=r.native_id
+		WHERE r.pool_id=$1 AND (c.git_id IS NOT NULL OR t.git_id IS NOT NULL)`, j.pool[:])
+	if err != nil {
+		return err
+	}
+	clean := func(v string) string { return string(old.exchange(j.ns.replace([]byte(v)))) }
+	tokens := map[string]string{}
+	for _, col := range exchangedColumns {
+		if err := s.exchangeColumn(ctx, j, col, clean, tokens); err != nil {
+			return fmt.Errorf("%s.%s: %w", col.table, col.column, err)
+		}
+	}
+	return nil
+}
+
+// exchangeColumn writes each row that changes by its key: by the value, which
+// has no index, each write would read the whole table.
+func (s *Store) exchangeColumn(ctx context.Context, j *job, col textColumn, clean func(string) string, tokens map[string]string) error {
+	keys := strings.Split(col.key, ", ")
+	where := make([]string, len(keys))
+	for i, k := range keys {
+		where[i] = k + "=$" + strconv.Itoa(i+2)
+	}
+	// Only the value that was read: repositories are open again, and a newer
+	// one must not be lost.
+	stmt := `UPDATE ` + col.table + ` SET ` + col.column + `=$1 WHERE ` + strings.Join(where, " AND ") +
+		` AND ` + col.column + `=$` + strconv.Itoa(len(keys)+2)
+	for range exchangeTries {
+		lost, err := s.exchangeOnce(ctx, j, col, stmt, len(keys), clean, tokens)
+		if err != nil || !lost {
+			return err
+		}
+	}
+	return fmt.Errorf("%w: the values change faster than they are exchanged", db.ErrUnavailable)
+}
+
+const exchangeTries = 5
+
+// exchangeOnce says whether a row had another value when it was written.
+func (s *Store) exchangeOnce(ctx context.Context, j *job, col textColumn, stmt string, keys int,
+	clean func(string) string, tokens map[string]string) (lost bool, err error) {
+	var changed [][]any // the new value, the key and the old value
+	err = each(ctx, s.db.Read, func(rows *sql.Rows) error {
+		var v string
+		key := make([]any, keys)
+		into := []any{&v}
+		for i := range key {
+			into = append(into, &key[i])
+		}
+		if err := rows.Scan(into...); err != nil {
+			return err
+		}
+		var next string
+		switch {
+		case col.json:
+			b, ok := cleanJSON([]byte(v), clean)
+			if !ok {
+				return nil
+			}
+			next = string(b)
+		case clean(v) == v:
+			return nil
+		case col.whole:
+			if tokens[v] == "" {
+				tokens[v] = wholeToken(newToken())
+			}
+			next = tokens[v]
+		default:
+			next = clean(v)
+		}
+		changed = append(changed, append(append([]any{next}, key...), v))
+		return nil
+	}, `SELECT `+col.column+`, `+col.key+` FROM `+col.table+` WHERE `+col.column+` IS NOT NULL AND `+col.scope, j.id[:])
+	if err != nil {
+		return false, err
+	}
+	for part := range slices.Chunk(changed, 1000) {
+		if err := s.update(ctx, func(tx *sql.Tx) error {
+			for _, args := range part {
+				res, err := tx.ExecContext(ctx, stmt, args...)
+				if err != nil {
+					return err
+				}
+				n, err := res.RowsAffected()
+				if err != nil {
+					return err
+				}
+				lost = lost || n == 0
+			}
+			return nil
+		}); err != nil {
+			return false, err
+		}
+	}
+	return lost, nil
+}
+
+// dropTreesAndContents deletes the contents that were targets and every tree
+// that nothing names now, without the wait of the collector.
+func (s *Store) dropTreesAndContents(ctx context.Context, j *job, targets targetSet) error {
+	var files []string
+	err := s.removalTx(ctx, func(tx *sql.Tx) error {
+		files = nil
+		if err := s.holdPool(ctx, tx, j.pool); err != nil {
+			return err
+		}
+		do := func(stmt string, args ...any) error {
+			_, err := tx.ExecContext(ctx, stmt, args...)
+			return err
+		}
+		old := append(slices.Collect(maps.Keys(targets["content"])), slices.Collect(maps.Keys(targets["lfs"]))...)
+		for _, id := range old {
+			for _, stmt := range []string{`DELETE FROM uploads WHERE pool_id=$1 AND content_id=$2`,
+				`DELETE FROM lfs_objects WHERE pool_id=$1 AND oid=$2`} {
+				if err := do(stmt, j.pool[:], id[:]); err != nil {
+					return err
+				}
+			}
+		}
+		// Also the new contents that nothing uses: the rewrite of an upload.
+		for _, value := range targets["content"] {
+			if len(value) == len(format.ID{}) {
+				old = append(old, format.ID(value))
+			}
+		}
+		for _, id := range old {
+			var name string
+			err := tx.QueryRowContext(ctx, `SELECT file_name FROM contents c WHERE pool_id=$1 AND content_id=$2
+				AND NOT EXISTS (SELECT 1 FROM changeset_files f WHERE f.pool_id=c.pool_id AND f.content_id=c.content_id)
+				AND NOT EXISTS (SELECT 1 FROM uploads u WHERE u.pool_id=c.pool_id AND u.content_id=c.content_id)
+				AND NOT EXISTS (SELECT 1 FROM lfs_objects l WHERE l.pool_id=c.pool_id AND l.oid=c.content_id)`,
+				j.pool[:], id[:]).Scan(&name)
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			for _, stmt := range []string{`DELETE FROM lfs_pointers WHERE pool_id=$1 AND content_id=$2`,
+				`DELETE FROM contents WHERE pool_id=$1 AND content_id=$2`} {
+				if err := do(stmt, j.pool[:], id[:]); err != nil {
+					return err
+				}
+			}
+			files = append(files, s.contentPath(&Content{pool: j.pool, name: name}))
+		}
+		return s.dropDeadTrees(ctx, tx, j.pool)
+	})
+	if err != nil {
+		return err
+	}
+	s.dropTrees()
+	for _, f := range files {
+		if err := os.Remove(f); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return disk(err)
+		}
+	}
+	return nil
+}
+
+func (s *Store) dropDeadTrees(ctx context.Context, tx *sql.Tx, pool format.RowID) error {
+	type row struct {
+		base  *format.ID
+		git   format.GitID
+		depth int64
+		dead  bool
+	}
+	all := map[format.ID]*row{}
+	err := each(ctx, tx, func(rows *sql.Rows) error {
+		var id, git, base []byte
+		r := &row{}
+		var live int
+		err := rows.Scan(&id, &git, &base, &r.depth, &live)
+		if err == nil {
+			r.git, r.dead = format.GitID(git), live == 0
+			if base != nil {
+				b := format.ID(base)
+				r.base = &b
+			}
+			all[format.ID(id)] = r
+		}
+		return err
+	}, `SELECT t.tree_id, t.git_id, t.base_id, t.base_depth, CASE WHEN
+		EXISTS (SELECT 1 FROM changeset_trees c WHERE c.pool_id=t.pool_id AND c.tree_id=t.tree_id) OR
+		EXISTS (SELECT 1 FROM changesets c WHERE c.pool_id=t.pool_id AND c.tree_id=t.tree_id) THEN 1 ELSE 0 END
+		FROM trees t WHERE t.pool_id=$1`, pool[:])
+	if err != nil {
+		return err
+	}
+	var dead []format.ID
+	gone, live := map[format.GitID]bool{}, map[format.GitID]bool{}
+	for id, r := range all {
+		if r.dead {
+			dead, gone[r.git] = append(dead, id), true
+			continue
+		}
+		live[r.git] = true
+		// A live tree that is stored as a difference to a dead one, at any
+		// distance, is stored whole: the dead one holds old names.
+		for b := r.base; b != nil; b = all[*b].base {
+			if !all[*b].dead {
+				continue
+			}
+			n, err := s.tree(ctx, pool, id) // reads what is committed, which is the same node
+			if err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE trees SET data=$1, base_id=NULL, base_depth=0 WHERE pool_id=$2 AND tree_id=$3`,
+				encodeEntries(n.Entries), pool[:], id[:]); err != nil {
+				return err
+			}
+			break
+		}
+	}
+	// A difference before its base.
+	slices.SortFunc(dead, func(a, b format.ID) int { return int(all[b].depth - all[a].depth) })
+	for _, id := range dead {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM trees WHERE pool_id=$1 AND tree_id=$2`, pool[:], id[:]); err != nil {
+			return err
+		}
+	}
+	for git := range gone {
+		if live[git] {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM git_trees WHERE pool_id=$1 AND git_id=$2`, pool[:], git[:]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// dropStrays deletes what has no row and holds removed bytes: an upload that was
+// refused, or what a crash left.
+func (s *Store) dropStrays(ctx context.Context, j *job, targets targetSet) error {
+	found, err := s.strays(ctx)
+	if err != nil {
+		return err
+	}
+	for _, f := range found {
+		if f.pool != j.pool.String() {
+			continue
+		}
+		path := s.contentPath(&Content{pool: j.pool, name: f.name})
+		_, file, _ := strings.Cut(f.name, "/")
+		hexID, _, _ := strings.Cut(file, ".")
+		var id format.ID
+		removed := false
+		if id.UnmarshalText([]byte(hexID)) == nil {
+			_, content := targets["content"][id]
+			_, lfs := targets["lfs"][id]
+			removed = content || lfs
+		}
+		if !removed && len(j.ns) > 0 {
+			info, err := os.Stat(path)
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return disk(err)
+			}
+			size := info.Size()
+			if strings.HasSuffix(path, ".gz") {
+				size = compressUpTo
+			}
+			// A half-written or damaged file cannot be read; it goes too.
+			r, err := openFile(path, size)
+			if err != nil {
+				removed = true
+			} else {
+				at, err := j.ns.inReader(r)
+				removed = at >= 0
+				r.Close()
+				if err != nil {
+					return disk(err)
+				}
+			}
+		}
+		if removed {
+			if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return disk(err)
+			}
+		}
+	}
+	return nil
+}
+
+// runUnlinks runs the waiting unlink jobs of the pool now: a content that the
+// collector dropped has no row, but its file is still there.
+func (s *Store) runUnlinks(ctx context.Context, pool format.RowID) error {
+	var waiting []*Job
+	err := each(ctx, s.db.Read, func(rows *sql.Rows) error {
+		j := &Job{}
+		var payload string
+		var w unlinkWork
+		err := rows.Scan(&j.Key, &payload)
+		if err == nil {
+			err = json.Unmarshal([]byte(payload), &w)
+		}
+		if err == nil && w.Pool == pool {
+			j.Payload = []byte(payload)
+			waiting = append(waiting, j)
+		}
+		return err
+	}, `SELECT job_key, payload FROM jobs WHERE kind='unlink'`)
+	if err != nil {
+		return err
+	}
+	for _, j := range waiting {
+		if err := s.unlink(ctx, j); err != nil {
+			return err
+		}
+		if err := s.update(ctx, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, `DELETE FROM jobs WHERE job_key=$1`, j.Key)
+			return err
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// checkpointTries waits about half a minute for readers to end.
+const checkpointTries = 300
+
+// forget takes deleted text out of the SQLite file and its log.
+func (s *Store) forget(ctx context.Context) error {
+	if s.db.Postgres() {
+		return nil
+	}
+	if _, err := s.db.Write.ExecContext(ctx, `VACUUM`); err != nil {
+		return err
+	}
+	for try := 0; ; try++ {
+		var busy, log, done int
+		if err := s.db.Write.QueryRowContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &log, &done); err != nil {
+			return err
+		}
+		// No error says that a reader kept the text in the log.
+		if busy == 0 {
+			return nil
+		}
+		if try == checkpointTries {
+			return fmt.Errorf("%w: a reader keeps the log of the database", db.ErrUnavailable)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
+// RemovalPurge is the phase purge after the git directories are gone, and the
+// end of the removal.
+func (s *Store) RemovalPurge(ctx context.Context, id format.RowID) error {
+	j, err := s.loadJob(ctx, id)
+	if err != nil || j.state != "running" || j.phase != "purge" {
+		return err
+	}
+	var splitting int
+	if err := s.db.Read.QueryRowContext(ctx, `SELECT count(*) FROM jobs j JOIN repos r ON r.repo_id=j.repo_id
+		WHERE j.kind='split_pool' AND r.pool_id=$1`, j.pool[:]).Scan(&splitting); err != nil {
+		return err
+	}
+	if splitting > 0 {
+		return ErrSplitting
+	}
+	targets, _, err := s.targetSet(ctx, s.db.Read, id)
+	if err != nil {
+		return err
+	}
+	if err := s.dropTreesAndContents(ctx, j, targets); err != nil {
+		return err
+	}
+	if err := s.runUnlinks(ctx, j.pool); err != nil {
+		return err
+	}
+	if err := s.dropStrays(ctx, j, targets); err != nil {
+		return err
+	}
+	if err := s.exchangeTexts(ctx, j); err != nil {
+		return err
+	}
+	if err := s.update(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `DELETE FROM removal_rewrites WHERE removal_id=$1`, id[:])
+		return err
+	}); err != nil {
+		return err
+	}
+	fault.Point("removal.purge_files")
+	if err := s.forget(ctx); err != nil {
+		return err
+	}
+	return s.finish(ctx, j)
+}
+
+func (s *Store) finish(ctx context.Context, j *job) error {
+	var plan []byte
+	if j.p.Plan != nil {
+		var err error
+		if plan, err = json.Marshal(progress{Plan: j.p.Plan}); err != nil {
+			return err
+		}
+	}
+	var repos []removalRepo
+	err := s.removalTx(ctx, func(tx *sql.Tx) error {
+		if err := s.holdPool(ctx, tx, j.pool); err != nil {
+			return err
+		}
+		res, err := tx.ExecContext(ctx, `UPDATE removals SET state='done', phase='', request=NULL, position=$1, finished_at=$2,
+			last_error=NULL WHERE removal_id=$3 AND state='running'`, plan, now(), j.id[:])
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil || n == 0 {
+			return err
+		}
+		var changed int
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM retired_git_ids WHERE removal_id=$1`, j.id[:]).Scan(&changed); err != nil {
+			return err
+		}
+		if repos, err = removalRepos(ctx, tx, j.id); err != nil {
+			return err
+		}
+		for _, x := range repos {
+			if err := s.removalEvent(ctx, tx, x.repo, nil, j.id, "done", changed > 0); err != nil {
+				return err
+			}
+		}
+		// The ids changed: what else is planned for the pool is scanned again.
+		others, err := rowIDs(ctx, tx, `SELECT removal_id FROM removals WHERE pool_id=$1 AND state='blocked'`, j.pool[:])
+		if err != nil {
+			return err
+		}
+		for _, other := range others {
+			if _, err := tx.ExecContext(ctx, `UPDATE removals SET phase='scan', plan_id=NULL, position=NULL WHERE removal_id=$1`,
+				other[:]); err != nil {
+				return err
+			}
+			if err := s.addRemovalJob(ctx, tx, "removal_scan", other, 0); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err == nil {
+		for _, x := range repos {
+			s.Wake(x.repo)
+		}
+	}
+	return err
+}

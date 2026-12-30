@@ -154,9 +154,17 @@ func fill(t *testing.T, d *DB) (w world) {
 	if len(d.rows(t, claim, w.shop, "test", now+61e6, i16("token two"), now+200e6)) != 1 || len(d.rows(t, claim, w.shop, "test", now+201e6, i16("token 3"), now+400e6)) != 0 {
 		t.Fatal("a lost claim must be given out once more and not twice")
 	}
-	for i, tok := range []string{"token runner", "token two"} { // the first runner lost the job
-		if n := len(d.rows(t, report, w.shop, w.land, "test", w.pool, "pass", "ok", now+62e6, w.runner, i16(tok))); n != i {
-			t.Fatalf("%s: report of %s gave %d rows", d.name, tok, n)
+	for _, r := range []struct {
+		tok     string
+		attempt int
+		rows    int
+	}{
+		{"token runner", 0, 0}, // the first runner lost the job
+		{"token two", 1, 0},    // it names the job of the first
+		{"token two", 2, 1},
+	} {
+		if n := len(d.rows(t, report, w.shop, w.land, "test", w.pool, "pass", "ok", now+62e6, w.runner, i16(r.tok), now, r.attempt)); n != r.rows {
+			t.Fatalf("%s: report of %s for attempt %d gave %d rows", d.name, r.tok, r.attempt, n)
 		}
 	}
 	if len(d.rows(t, gate, w.shop, "refs/heads/main", w.land, w.pool)) != 0 {

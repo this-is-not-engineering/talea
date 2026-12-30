@@ -178,6 +178,76 @@ func TestCheckStates(t *testing.T) {
 		endLeases(t, s)
 		step("late report", set(t, s, run, "ana/shop", c, "test", "pass"), "pass", 1)
 
+		// Nobody lost the job: a fail is replaced by any token with the right.
+		f := commit(t, s, repo, "f", map[string]string{"f": "1"})
+		step("ask f", set(t, s, dev, "ana/shop", f, "test", "requested"), "requested", 1)
+		claim(t, s, run, "test")
+		step("fail of the only runner", set(t, s, run, "ana/shop", f, "test", "fail"), "fail", 1)
+		step("pass of another token", set(t, s, other, "ana/shop", f, "test", "pass"), "pass", 1)
+
+		// The fail of the server after two losses is not a runner's.
+		g := commit(t, s, repo, "g", map[string]string{"g": "1"})
+		step("ask g", set(t, s, dev, "ana/shop", g, "test", "requested"), "requested", 1)
+		claim(t, s, run, "test")
+		endLeases(t, s)
+		claim(t, s, other, "test")
+		endLeases(t, s)
+		must(t, s.LoseChecks(ctx))
+		step("g lost twice", "fail", "fail", 1)
+		step("pass of the first runner", set(t, s, run, "ana/shop", g, "test", "pass"), "pass", 1)
+
+		// A runner that lost its job does not turn the next one's fail into a
+		// pass: it names the job that claim gave it.
+		d := commit(t, s, repo, "d", map[string]string{"d": "1"})
+		step("ask d", set(t, s, dev, "ana/shop", d, "test", "requested"), "requested", 1)
+		lost := claim(t, s, run, "test")
+		endLeases(t, s)
+		held := claim(t, s, other, "test")
+		report := func(job *CheckJob, state string) CheckSetInput {
+			return CheckSetInput{Repo: "ana/shop", ChangesetID: d.String(), Name: "test", State: state,
+				Attempt: job.Attempt, RequestedAt: job.RequestedAt}
+		}
+		send := func(c *access.Caller, in CheckSetInput) string {
+			t.Helper()
+			out, err := s.CheckSet(ctx, c, in)
+			must(t, err)
+			return out.State
+		}
+		step("fail of the second runner", send(other, report(held, "fail")), "fail", 1)
+		refusedSet(t, s, run, report(lost, "pass"), access.ErrConflict)
+		refusedSet(t, s, run, report(lost, "fail"), access.ErrConflict)
+		step("the holder takes it back", send(other, report(held, "pass")), "pass", 1)
+
+		// Nor after a new request, which counts the claims again.
+		step("fail again", set(t, s, other, "ana/shop", d, "test", "fail"), "fail", 1)
+		step("ask d again", set(t, s, dev, "ana/shop", d, "test", "requested"), "requested", 1)
+		now_ := claim(t, s, other, "test")
+		step("fail of the new job", send(other, report(now_, "fail")), "fail", 1)
+		refusedSet(t, s, run, report(lost, "pass"), access.ErrConflict)
+		refusedSet(t, s, other, report(held, "pass"), access.ErrConflict)
+
+		// A product names no job: its word replaces any result, its own too,
+		// after two claims as well.
+		step("approval", set(t, s, run, "ana/shop", d, "test", "pass"), "pass", 1)
+		step("taken back", set(t, s, run, "ana/shop", d, "test", "fail"), "fail", 1)
+		step("given again", set(t, s, run, "ana/shop", d, "test", "pass"), "pass", 1)
+		h := commit(t, s, repo, "h", map[string]string{"h": "1"})
+		step("ask h", set(t, s, dev, "ana/shop", h, "test", "requested"), "requested", 1)
+		claim(t, s, other, "test")
+		endLeases(t, s)
+		claim(t, s, other, "test")
+		step("fail of the holder", set(t, s, other, "ana/shop", h, "test", "fail"), "fail", 1)
+		step("a product after two claims", set(t, s, run, "ana/shop", h, "test", "pass"), "pass", 1)
+
+		// A row that is gone has no last claim: a report that names a job
+		// makes none.
+		i := commit(t, s, repo, "i", map[string]string{"i": "1"})
+		refusedSet(t, s, run, CheckSetInput{Repo: "ana/shop", ChangesetID: i.String(), Name: "test", State: "pass",
+			Attempt: 1, RequestedAt: 5}, access.ErrConflict)
+		if n := one[int](t, s, `SELECT count(*) FROM checks WHERE changeset_id=$1`, i[:]); n != 0 {
+			t.Error("a report made a row:", n)
+		}
+
 		// The end of a long log, cut at a character.
 		long := strings.Repeat("é", maxCheckOutput) + "x"
 		_, err = s.CheckSet(ctx, run, CheckSetInput{Repo: "ana/shop", ChangesetID: c.String(), Name: "test", State: "pass", Output: long})
@@ -220,6 +290,14 @@ func TestCheckRefused(t *testing.T) {
 		refusedSet(t, s, dev, in("test", "running"), format.ErrInvalid)
 		refusedSet(t, s, dev, CheckSetInput{Repo: "ana/shop", ChangesetID: "main", Name: "test", State: "requested"}, format.ErrInvalid)
 		refusedSet(t, s, dev, CheckSetInput{Repo: "ana/shop", ChangesetID: format.ID{9}.String(), Name: "test", State: "requested"}, access.ErrNotFound)
+		for _, job := range []struct {
+			state              string
+			attempt, requested int64
+		}{{"pass", 1, 0}, {"pass", 0, 1}, {"pass", -1, 1}, {"fail", 1, -1}, {"requested", 1, 1}} {
+			named := in("test", job.state)
+			named.Attempt, named.RequestedAt = job.attempt, job.requested
+			refusedSet(t, s, run, named, format.ErrInvalid)
+		}
 		sourced := in("test", "pass")
 		sourced.SourceRepo = "ana/shop"
 		refusedSet(t, s, run, sourced, format.ErrInvalid)

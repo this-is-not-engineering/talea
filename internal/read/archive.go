@@ -36,6 +36,9 @@ func (r *Reader) Archive(ctx context.Context, c *access.Caller, repo, rev string
 	if err != nil {
 		return nil, err
 	}
+	if err := r.store.RemovedNames(ctx, at); err != nil {
+		return nil, err
+	}
 	removals, err := r.store.RemovalNo(ctx, at.Repo())
 	if err != nil {
 		return nil, err

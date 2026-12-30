@@ -272,3 +272,9 @@ func repoByName(ctx context.Context, tx *sql.Tx, name string) (*Repo, error) {
 	}
 	return oneRepo(ctx, tx, `WHERE r.owner = $1 AND r.name = $2 AND r.mode NOT IN ('deleted', 'purging')`, owner, repo)
 }
+
+// RequireServerAdmin is for what belongs to no repository, such as a removal of
+// a whole pool.
+func RequireServerAdmin(ctx context.Context, tx *sql.Tx, c *Caller) error {
+	return require(ctx, tx, c, "server_admin", serverPlaces(), "the server")
+}

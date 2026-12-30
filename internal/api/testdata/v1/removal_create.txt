@@ -1,0 +1,24 @@
+POST /v1/removal_create
+{
+  "repo": "ana/leaked",
+  "literals": [
+    {
+      "find": "not-a-real-text"
+    }
+  ],
+  "reason": "ticket 1"
+}
+
+200
+Content-Type: application/json
+{
+  "removal_id": "<row1>",
+  "blocked": [
+    {
+      "removal_id": "<row1>",
+      "repositories": [
+        "ana/leaked"
+      ]
+    }
+  ]
+}
