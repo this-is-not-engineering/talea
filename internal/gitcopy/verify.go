@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/this-is-not-engineering/talea/internal/fault"
 	"github.com/this-is-not-engineering/talea/internal/format"
 	"github.com/this-is-not-engineering/talea/internal/store"
 )
@@ -47,7 +48,7 @@ func CheckCopies(ctx context.Context, s *store.Store, dataDir string, full bool,
 		}
 		sum.Copies++
 		dir := filepath.Join(of, "r.git")
-		fault := func(rule, object string) {
+		found := func(rule, object string) {
 			sum.Faults++
 			report(store.Fault{Rule: rule, Object: [2]string{repo.String(), object}})
 		}
@@ -58,11 +59,20 @@ func CheckCopies(ctx context.Context, s *store.Store, dataDir string, full bool,
 			}
 			now, ok, err := s.CopyState(ctx, repo)
 			if err == nil && ok && !now.Removing && usable(of, now.RemovalNo) {
-				fault(rule, "")
+				found(rule, "")
 			}
 			return err
 		}
-		if err := Run(ctx, Command{GitDir: dir, Args: fsck, Stdout: io.Discard}); err != nil {
+		// A repack beside this check takes files away under it: only a fault
+		// that stays is one.
+		for try := 0; ; try++ {
+			err = Run(ctx, Command{GitDir: dir, Args: fsck, Stdout: io.Discard})
+			if try == 3 || !verdict(err) {
+				break
+			}
+			fault.Point("verify.fsck_failed")
+		}
+		if err != nil {
 			if err := broken("copy_objects", err); err != nil {
 				return err
 			}
@@ -77,7 +87,7 @@ func CheckCopies(ctx context.Context, s *store.Store, dataDir string, full bool,
 			sum.BusyCopies = append(sum.BusyCopies, repo)
 		}
 		for _, name := range differ {
-			fault("copy_refs", name)
+			found("copy_refs", name)
 		}
 	}
 	return nil

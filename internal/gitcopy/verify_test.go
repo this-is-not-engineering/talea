@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/this-is-not-engineering/talea/internal/fault"
 	"github.com/this-is-not-engineering/talea/internal/format"
 	"github.com/this-is-not-engineering/talea/internal/store"
 )
@@ -80,6 +81,29 @@ func TestCheckCopies(t *testing.T) {
 		faults, _ = e.checkCopies(false)
 		if !slices.ContainsFunc(faults, func(f string) bool { return strings.HasPrefix(f, "copy_objects") }) {
 			t.Error("lost objects:", faults)
+		}
+	})
+}
+
+// A repack beside the check makes git fail once: that is no fault.
+func TestCheckCopiesBesideRepack(t *testing.T) {
+	eachServed(t, func(t *testing.T, e *served) {
+		repo := e.repo("ana/app")
+		e.set(repo, "refs/heads/main", format.ID{}, e.commit(repo, "one", map[string]string{"f": "1\n"}))
+		objects := filepath.Join(e.copyDir(repo), "objects")
+		aside := filepath.Join(t.TempDir(), "objects")
+		e.must(os.Rename(objects, aside))
+		e.must(os.MkdirAll(objects, 0o700))
+		fault.Hook = func(point string) {
+			if point == "verify.fsck_failed" {
+				e.must(os.RemoveAll(objects))
+				e.must(os.Rename(aside, objects))
+				fault.Hook = nil
+			}
+		}
+		defer func() { fault.Hook = nil }()
+		if faults, sum := e.checkCopies(false); len(faults) != 0 || sum.Copies != 1 {
+			t.Error("faults:", faults, sum.Copies)
 		}
 	})
 }

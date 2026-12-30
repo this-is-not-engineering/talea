@@ -253,3 +253,32 @@ func (e *env) tool(token, name, arguments string) toolAnswer {
 	}
 	return a
 }
+
+// syncLog notes which copies are asked to follow.
+type syncLog struct {
+	shownCopy
+	got []format.RowID
+}
+
+func (c *syncLog) Sync(_ context.Context, repo format.RowID, _ int64) error {
+	c.got = append(c.got, repo)
+	return nil
+}
+
+// A new default branch reaches HEAD of the git copy at once: tal verify
+// compares the two.
+func TestRepoSetMovesHead(t *testing.T) {
+	each(t, func(t *testing.T, e *env) {
+		e.newRepo("ana/app", "private")
+		asked := &syncLog{shownCopy: shownCopy{e.s}}
+		e.a.Copies = asked
+		e.get(e.ana, "repo_set", obj{"repo": "ana/app", "archived": false}, nil)
+		var out struct {
+			ID format.RowID `json:"repo_id"`
+		}
+		e.get(e.ana, "repo_set", obj{"repo": "ana/app", "default_branch": "refs/heads/trunk"}, &out)
+		if len(asked.got) != 1 || asked.got[0] != out.ID {
+			t.Error("the copies that were asked to follow:", asked.got)
+		}
+	})
+}

@@ -205,7 +205,12 @@ func operations() []*operation {
 			}),
 		op("repo_set", func(in store.RepoSetInput) (string, []string) { return in.Repo, nil },
 			func(ctx context.Context, a *api, c *access.Caller, in store.RepoSetInput) (store.Repository, error) {
-				return a.Store.RepoSet(ctx, c, in)
+				out, err := a.Store.RepoSet(ctx, c, in)
+				// HEAD of the git copy follows at once: tal verify compares it.
+				if err == nil && in.DefaultBranch != nil && a.Copies != nil {
+					a.Copies.Sync(ctx, out.ID, 0) // one that is not ready follows at its next use
+				}
+				return out, err
 			}),
 		op("repo_delete", func(in store.RepoGetInput) (string, []string) { return in.Repo, nil },
 			func(ctx context.Context, a *api, c *access.Caller, in store.RepoGetInput) (store.RepoDeleteOutput, error) {
