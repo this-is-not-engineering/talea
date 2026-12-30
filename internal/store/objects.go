@@ -311,7 +311,7 @@ func retry(ctx context.Context, f func() error) error {
 		err := f()
 		r := minio.ToErrorResponse(err)
 		again := !errors.Is(err, fs.ErrNotExist) &&
-			(r.StatusCode == 0 || r.StatusCode >= 500 || r.StatusCode == 409 || r.StatusCode == 429)
+			(r.StatusCode == 0 || r.StatusCode >= 500 && r.StatusCode != http.StatusNotImplemented || r.StatusCode == 409 || r.StatusCode == 429)
 		if err == nil || !again || try >= bucketTries || time.Since(start) > bucketWithin || ctx.Err() != nil {
 			return err
 		}
@@ -448,21 +448,29 @@ func (b *Bucket) wipeDeleted(ctx context.Context, prefix string,
 	return errors.Join(bad, err)
 }
 
-// versions deletes the versions that choose picks of those below prefix.
+// versions deletes the versions that choose picks of those below prefix. A
+// service that does not implement versions (501, as R2 and Garage) has only the
+// objects themselves.
 func (b *Bucket) versions(ctx context.Context, prefix string, choose func([]minio.ObjectInfo) []minio.ObjectInfo) error {
 	var found []minio.ObjectInfo
-	err := retry(ctx, func() error {
-		found = nil
-		one, stop := context.WithCancel(ctx)
-		defer stop()
-		for o := range b.c.ListObjects(one, b.name, minio.ListObjectsOptions{Prefix: b.prefix + prefix, Recursive: true, WithVersions: true}) {
-			if o.Err != nil {
-				return o.Err
+	list := func(versions bool) error {
+		return retry(ctx, func() error {
+			found = nil
+			one, stop := context.WithCancel(ctx)
+			defer stop()
+			for o := range b.c.ListObjects(one, b.name, minio.ListObjectsOptions{Prefix: b.prefix + prefix, Recursive: true, WithVersions: versions}) {
+				if o.Err != nil {
+					return o.Err
+				}
+				found = append(found, o)
 			}
-			found = append(found, o)
-		}
-		return ctx.Err()
-	})
+			return ctx.Err()
+		})
+	}
+	err := list(true)
+	if minio.ToErrorResponse(err).StatusCode == http.StatusNotImplemented {
+		err = list(false)
+	}
 	if err != nil {
 		return fail("list", prefix, err)
 	}
