@@ -39,7 +39,9 @@ The module path is `github.com/this-is-not-engineering/talea`. `go.mod` and `go_
 | `internal/server` | Configuration, start and stop, homes, gRPC, the listeners for HTTPS and SSH, the job loop | `servers.md` |
 | `internal/internalpb` | Generated from `internal.proto` | |
 
-Beside them: `cmd/tal` (the program), `client` (the public Go package, generated from the operation table), `internal/taltest` (test helpers), and `tools/` (load, build, comparison scripts). Large files, removal and required checks are files inside `store`, `gitcopy` and `api`. They become packages only if they get too large to read.
+Beside them: `cmd/tal` (the program), `client` (the public Go package, generated from the operation table), `internal/taltest` (test helpers), and `tools/` (load, build, comparison scripts, and `clientgen`). Large files, removal and required checks are files inside `store`, `gitcopy` and `api`. They become packages only if they get too large to read.
+
+`go generate ./client` runs `tools/clientgen`, which writes a method for each operation and its types. A test fails if the file is not what the table gives. `client` needs only the standard library, so no type of `internal/` shows in it. `cmd/tal` calls the server through it.
 
 | Step | Built, in this order | Depends on | Ready when somebody can |
 |---|---|---|---|

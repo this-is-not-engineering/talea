@@ -105,3 +105,4 @@ Found while the code was written, from 2026-12-29 on. Each line is a place where
 | `large-files.md`, "Attributes" | One shared empty repository needs a directory that the function does not get. | One for each call |
 | `large-files.md`, "Attributes" | A failure of git counts as `invalid`, also when the disk is full. | As the design says |
 | `access.md`, signatures | `x/crypto/ssh` is said to be there already, but it is not in `go.mod`. | The standard library |
+| `quality.md`, `client` | The design does not say what the package has besides the operations. | Uploads, `raw` (a `rev` is needed), `archive`, the upload of a bundle and `Do` for other routes. No method repeats a call. Events are the calls of `events` with `wait_s`. |
