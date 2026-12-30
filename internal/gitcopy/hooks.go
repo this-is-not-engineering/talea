@@ -1,59 +1,61 @@
 package gitcopy
 
-// The server side of the two hooks of a push: GitHookService of internal.proto.
-// The calls go over a unix socket as JSON with the names of its fields, so that
-// the hook program needs no gRPC. A hook is trusted with nothing: it has the
-// name of its run, which works once for each hook.
+// The server side of the two hooks of a push: GitHookService of internal.proto,
+// as gRPC over a unix socket. A hook is trusted with nothing: it has the name of
+// its run, which works once for each hook.
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
-	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	"github.com/this-is-not-engineering/talea/internal/internalpb"
 )
 
 const (
 	hookTime    = 10 * time.Minute // of PreReceive, and of ProcReceive
-	maxHookCall = 32 << 20
+	maxHookCall = 32 << 20         // the commands of a push can have 16 MiB
 	faultText   = "The server could not take the push. Nothing was moved. Try again."
 )
 
 type preReceiveRequest struct {
-	Run        string        `json:"run_id"`
-	Commands   []pushCommand `json:"commands"`
-	Quarantine string        `json:"quarantine"` // the last element of the path
+	Commands   []pushCommand
+	Quarantine string // the last element of the path
 }
 
 type preReceiveResponse struct {
-	Accepted bool     `json:"accepted"`
-	Messages []string `json:"messages"`
+	Accepted bool
+	Messages []string
 }
 
 type procReceiveRequest struct {
-	Run      string        `json:"run_id"`
-	Commands []pushCommand `json:"commands"`
-	Atomic   bool          `json:"atomic"`
+	Commands []pushCommand
+	Atomic   bool
 }
 
 // refResult is the answer for one ref. MovedRef and what follows are the
 // options of proc-receive; "" : git shows the ref as it was pushed.
 type refResult struct {
-	Ref      string `json:"ref"`
-	Refusal  string `json:"refusal"` // "": the ref moved
-	MovedRef string `json:"moved_ref"`
-	Old      string `json:"old_git_id"`
-	New      string `json:"new_git_id"`
+	Ref      string
+	Refusal  string // "": the ref moved
+	MovedRef string
+	Old      string
+	New      string
 }
 
 type procReceiveResponse struct {
-	Results  []refResult `json:"results"`
-	Messages []string    `json:"messages"`
+	Results  []refResult
+	Messages []string
 }
 
 // Hooks makes ready what a push needs: the links to this program in
@@ -101,46 +103,79 @@ func (c *Copies) Hooks() error {
 		l.Close()
 		return err
 	}
-	mux := http.NewServeMux()
-	mux.HandleFunc("POST /pre-receive", hookCall(c, c.preReceive))
-	mux.HandleFunc("POST /proc-receive", hookCall(c, c.procReceive))
-	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	srv := grpc.NewServer(grpc.MaxRecvMsgSize(maxHookCall))
+	// PackObjects answers UNIMPLEMENTED until there is a pack cache.
+	internalpb.RegisterGitHookServiceServer(srv, hookService{c: c})
 	go srv.Serve(l)
-	context.AfterFunc(c.ctx, func() { srv.Close() })
+	context.AfterFunc(c.ctx, srv.Stop)
 	c.push.hooks, c.push.sock, c.push.slots = hooks, sock, pushSlots()
 	return nil
 }
 
-func (r preReceiveRequest) run() string  { return r.Run }
-func (r procReceiveRequest) run() string { return r.Run }
+type hookService struct {
+	internalpb.UnimplementedGitHookServiceServer
+	c *Copies
+}
+
+func (s hookService) PreReceive(_ context.Context, in *internalpb.PreReceiveRequest) (*internalpb.PreReceiveResponse, error) {
+	return hookCall(s.c, in.RunId, func(run *pushRun) (*internalpb.PreReceiveResponse, error) {
+		out, err := s.c.preReceive(run, preReceiveRequest{Commands: pushCommands(in.Commands), Quarantine: in.Quarantine})
+		return &internalpb.PreReceiveResponse{Accepted: out.Accepted, Messages: utf8Lines(out.Messages)}, err
+	})
+}
+
+func (s hookService) ProcReceive(_ context.Context, in *internalpb.ProcReceiveRequest) (*internalpb.ProcReceiveResponse, error) {
+	return hookCall(s.c, in.RunId, func(run *pushRun) (*internalpb.ProcReceiveResponse, error) {
+		out, err := s.c.procReceive(run, procReceiveRequest{Commands: pushCommands(in.Commands), Atomic: in.Atomic})
+		res := &internalpb.ProcReceiveResponse{Messages: utf8Lines(out.Messages)}
+		for _, r := range out.Results {
+			// Each is a git id of our own, or "".
+			old, _ := hex.DecodeString(r.Old)
+			next, _ := hex.DecodeString(r.New)
+			res.Results = append(res.Results, &internalpb.ProcResult{Ref: []byte(r.Ref), Refusal: utf8Line(r.Refusal),
+				MovedRef: []byte(r.MovedRef), OldGitId: old, NewGitId: next})
+		}
+		return res, err
+	})
+}
+
+// pushCommands gives the ids as git writes them. An id of another length is
+// refused where the commands are checked.
+func pushCommands(in []*internalpb.PushCommand) []pushCommand {
+	out := make([]pushCommand, len(in))
+	for i, c := range in {
+		out[i] = pushCommand{Ref: string(c.Ref), Old: hex.EncodeToString(c.OldGitId), New: hex.EncodeToString(c.NewGitId)}
+	}
+	return out
+}
+
+// A string of a message is UTF-8, a path or a name of git need not be.
+func utf8Line(s string) string { return strings.ToValidUTF8(s, "\uFFFD") }
+
+func utf8Lines(lines []string) []string {
+	for i := range lines {
+		lines[i] = utf8Line(lines[i])
+	}
+	return lines
+}
 
 // hookCall serves one method: it finds the run that the hook names.
-func hookCall[In interface{ run() string }, Out any](c *Copies, f func(*pushRun, In) (Out, error)) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		var in In
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxHookCall)).Decode(&in); err != nil {
-			http.Error(w, "the call cannot be read", http.StatusBadRequest)
-			return
-		}
-		c.push.mu.Lock()
-		run := c.push.runs[in.run()]
-		if run != nil {
-			run.hooks.Add(1)
-			defer run.hooks.Done()
-		}
-		c.push.mu.Unlock()
-		if run == nil {
-			http.Error(w, "no such run", http.StatusNotFound)
-			return
-		}
-		out, err := f(run, in)
-		if err != nil {
-			c.Log.Error("push", "repo", run.repo.Name, "cause", err.Error())
-			http.Error(w, "the run failed", http.StatusInternalServerError)
-			return
-		}
-		json.NewEncoder(w).Encode(out)
+func hookCall[Out any](c *Copies, id string, f func(*pushRun) (Out, error)) (out Out, err error) {
+	c.push.mu.Lock()
+	run := c.push.runs[id]
+	if run != nil {
+		run.hooks.Add(1)
+		defer run.hooks.Done()
 	}
+	c.push.mu.Unlock()
+	if run == nil {
+		return out, status.Error(codes.NotFound, "no such run")
+	}
+	if out, err = f(run); err != nil {
+		c.Log.Error("push", "repo", run.repo.Name, "cause", err.Error())
+		return out, status.Error(codes.Internal, "the run failed")
+	}
+	return out, nil
 }
 
 // Refused is why a push, or one ref of it, was refused, as a person reads it.

@@ -6,19 +6,22 @@ package gitcopy
 
 import (
 	"bufio"
-	"bytes"
 	"context"
-	"encoding/json"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"net"
-	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+
+	"github.com/this-is-not-engineering/talea/internal/internalpb"
 )
 
 // IsHook says whether git started this program as a hook.
@@ -47,30 +50,33 @@ func RunHook(arg0 string, in io.Reader, out, msg io.Writer) int {
 	return 0
 }
 
-func callServer(method string, request, response any) error {
+// callServer makes one call over the socket of the server that started git.
+func callServer(call func(context.Context, internalpb.GitHookServiceClient) error) error {
 	sock := os.Getenv("TAL_SOCK")
-	client := &http.Client{Timeout: hookTime + time.Minute, Transport: &http.Transport{
-		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+	conn, err := grpc.NewClient("passthrough:///hook", grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithNoProxy(),
+		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(maxHookCall), grpc.MaxCallSendMsgSize(maxHookCall)),
+		// The path is relative, so that it stays short: no address holds it.
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
 			return new(net.Dialer).DialContext(ctx, "unix", sock)
-		},
-	}}
-	body, err := json.Marshal(request)
+		}))
 	if err != nil {
 		return err
 	}
-	res, err := client.Post("http://hook/"+method, "application/json", bytes.NewReader(body))
-	if err != nil {
-		return err
-	}
-	defer res.Body.Close()
-	if res.StatusCode != http.StatusOK {
-		return errors.New(res.Status)
-	}
-	return json.NewDecoder(res.Body).Decode(response)
+	defer conn.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), hookTime+time.Minute)
+	defer cancel()
+	return call(ctx, internalpb.NewGitHookServiceClient(conn))
+}
+
+// command is one command of a push, with the ids as git writes them.
+func command(ref, old, next string) (*internalpb.PushCommand, error) {
+	a, errOld := hex.DecodeString(old)
+	b, errNew := hex.DecodeString(next)
+	return &internalpb.PushCommand{Ref: []byte(ref), OldGitId: a, NewGitId: b}, errors.Join(errOld, errNew)
 }
 
 func preReceiveHook(in io.Reader, msg io.Writer) (accepted bool, err error) {
-	req := preReceiveRequest{Run: os.Getenv("TAL_RUN")}
+	req := &internalpb.PreReceiveRequest{RunId: os.Getenv("TAL_RUN")}
 	if q := os.Getenv("GIT_QUARANTINE_PATH"); q != "" {
 		req.Quarantine = filepath.Base(q)
 	}
@@ -81,13 +87,20 @@ func preReceiveHook(in io.Reader, msg io.Writer) (accepted bool, err error) {
 		if len(f) != 3 {
 			return false, errors.New("a strange line from git")
 		}
-		req.Commands = append(req.Commands, pushCommand{Old: f[0], New: f[1], Ref: f[2]})
+		c, err := command(f[2], f[0], f[1])
+		if err != nil {
+			return false, err
+		}
+		req.Commands = append(req.Commands, c)
 	}
 	if err := lines.Err(); err != nil {
 		return false, err
 	}
-	var res preReceiveResponse
-	if err := callServer("pre-receive", req, &res); err != nil {
+	var res *internalpb.PreReceiveResponse
+	if err := callServer(func(ctx context.Context, server internalpb.GitHookServiceClient) (err error) {
+		res, err = server.PreReceive(ctx, req)
+		return err
+	}); err != nil {
 		return false, err
 	}
 	for _, line := range res.Messages {
@@ -137,7 +150,7 @@ func procReceiveHook(in io.Reader, out, msg io.Writer) error {
 	if version != "version=1" {
 		return errors.New("git speaks another version")
 	}
-	req := procReceiveRequest{Run: os.Getenv("TAL_RUN")}
+	req := &internalpb.ProcReceiveRequest{RunId: os.Getenv("TAL_RUN")}
 	answer := "version=1"
 	for _, f := range strings.Fields(features) {
 		if f == "atomic" {
@@ -157,10 +170,17 @@ func procReceiveHook(in io.Reader, out, msg io.Writer) error {
 		if len(f) != 3 {
 			return errors.New("a strange command from git")
 		}
-		req.Commands = append(req.Commands, pushCommand{Old: f[0], New: f[1], Ref: f[2]})
+		c, err := command(f[2], f[0], f[1])
+		if err != nil {
+			return err
+		}
+		req.Commands = append(req.Commands, c)
 	}
-	var res procReceiveResponse
-	if err := callServer("proc-receive", req, &res); err != nil {
+	var res *internalpb.ProcReceiveResponse
+	if err := callServer(func(ctx context.Context, server internalpb.GitHookServiceClient) (err error) {
+		res, err = server.ProcReceive(ctx, req)
+		return err
+	}); err != nil {
 		return err
 	}
 	for _, line := range res.Messages {
@@ -169,14 +189,14 @@ func procReceiveHook(in io.Reader, out, msg io.Writer) error {
 	var w strings.Builder
 	for _, r := range res.Results {
 		if r.Refusal != "" {
-			w.WriteString(pkt("ng " + r.Ref + " " + r.Refusal + "\n"))
+			w.WriteString(pkt("ng " + string(r.Ref) + " " + r.Refusal + "\n"))
 			continue
 		}
-		w.WriteString(pkt("ok " + r.Ref + "\n"))
-		if r.MovedRef != "" {
-			w.WriteString(pkt("option refname " + r.MovedRef + "\n"))
-			w.WriteString(pkt("option old-oid " + r.Old + "\n"))
-			w.WriteString(pkt("option new-oid " + r.New + "\n"))
+		w.WriteString(pkt("ok " + string(r.Ref) + "\n"))
+		if len(r.MovedRef) > 0 {
+			w.WriteString(pkt("option refname " + string(r.MovedRef) + "\n"))
+			w.WriteString(pkt("option old-oid " + hex.EncodeToString(r.OldGitId) + "\n"))
+			w.WriteString(pkt("option new-oid " + hex.EncodeToString(r.NewGitId) + "\n"))
 		}
 	}
 	w.WriteString("0000")
