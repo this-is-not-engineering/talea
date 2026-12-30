@@ -69,11 +69,8 @@ Found while the code was written, from 2026-12-29 on. Each line is a place where
 | `access.md`, "`token_exchange`" | A provider that fails is asked again by each request. Only the limits per address bound this. An answer 200 with JSON that holds no keys is remembered for a minute. | Open, low |
 | `access.md`, "Sign-in" | An agent with `server_admin` and `credentials` cannot add an identity to its owner, but it can make a token for another administrator, and that one can. Read in the code, not run. | Open. To decide |
 | `access.md`, "Sign-in" | `identity_set` accepts a disabled person. | Open, low |
-| `removal.md`, "`switch`" | A new changeset that comes after the last round, with the literal in a path and with a content that the pool had before, is not found. The switch goes on and the path stays. Only for a literal without `keep_out`. Seen in a test on both databases. | A fault of the code. Open, medium |
-| `removal.md`, "`switch`" | The same for a new tag that comes after the last round with the literal in its own text. | A fault of the code. Open, medium |
-| `removal.md`, "`switch`" | A fork that the scan opened, that gets the text and drops that branch again before the switch, is not closed again. Its git copy may keep the old objects, which no ref reaches. Read in the code, not run. | Open |
-| `removal.md`, "Building one directory" | A damaged old directory should be built from the rows after the switch. The code does this only if `HEAD` is missing. Else the new copy borrows from the damaged one, the build fails, and the removal stops with `last_error`. Read in the code, not run. | A fault of the code. Open |
-| `removal.md`, "Step 4: the scan" | The plan has no warning about an empty content. | Open, low |
+| `removal.md`, "Building one directory" | A damaged base of a pool is not replaced: the new base is built from the old one, so the removal stays in `copies` with `last_error`. A base that is not on the disk keeps its row. Read in the code, not run. | Open |
+| `removal.md`, "`hold`" | The phase refuses no new tag and no new version of an erased path. A caller who writes them without a pause keeps the switch away, and the job tries again. Read in the code, not run. | Open, low |
 | `removal.md`, "Snapshots, backups and restore", with bulk imports | The text of a tag that an import brings is searched inside the write transaction, not before it. | Open, low |
 | `removal.md`, "Operations" | `removal_list` checks the rights of each removal one by one. | Marked `shortcut:` in the code |
 | `removal.md`, "Snapshots, backups and restore" | A restore closes only the repositories that its file names. | As the design says now. A review found no leak |

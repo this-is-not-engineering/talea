@@ -330,3 +330,82 @@ func TestRemovalDamagedForkCopy(t *testing.T) {
 		trimmed(t, t.TempDir(), "clone", "--quiet", e.url("ana/fork"), "now")
 	})
 }
+
+// A fork that the scan opened, that gets the text and drops it again before the
+// start, keeps nothing of it on disk.
+func TestRemovalForkDropsBeforeStart(t *testing.T) {
+	const secret = "pw-4711-abc"
+	for _, c := range []struct {
+		name string
+		add  []string
+		ref  string
+	}{
+		{"branch", []string{"-c", "user.name=ana", "-c", "user.email=ana@example.com", "commit", "--quiet", "--allow-empty", "-m", secret}, "refs/heads/more"},
+		{"tag", []string{"-c", "user.name=ana", "-c", "user.email=ana@example.com", "tag", "-m", secret, "more"}, "refs/tags/more"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			eachServed(t, func(t *testing.T, e *served) {
+				e.forkOfClean(secret)
+				e.must(e.c.Hooks())
+				was := t.TempDir()
+				trimmed(t, was, "clone", "--quiet", e.url("ana/fork"), "was")
+				id := e.block(secret)
+				if mode := e.repoNow("ana/fork").Mode; mode != "normal" {
+					t.Fatal("the scan did not open the fork:", mode)
+				}
+				trimmed(t, was+"/was", c.add...)
+				from := "HEAD"
+				if c.name == "tag" {
+					from = c.ref
+				}
+				trimmed(t, was+"/was", "push", "--quiet", "origin", from+":"+c.ref)
+				trimmed(t, was+"/was", "push", "--quiet", "origin", ":"+c.ref)
+				e.startRemoval(id)
+				e.removalJobs()
+				e.removalDone(id)
+				faults, err := NoRetired(bg, e.s, e.c.DataDir, func(f store.Fault) { t.Error(f) })
+				e.must(err)
+				if faults != 0 {
+					t.Error(faults, "faults")
+				}
+			})
+		})
+	}
+}
+
+// An old copy that is damaged beyond its HEAD does not stop the removal: the
+// repository gets a copy from the rows.
+func TestRemovalDamagedOldCopy(t *testing.T) {
+	eachServed(t, func(t *testing.T, e *served) {
+		const secret = "leaked-0123456789-abcdefgh"
+		repo := e.repo("ana/app")
+		clean := e.commit(repo, "clean", map[string]string{"f": "1\n"})
+		e.set(repo, "refs/heads/main", format.ID{}, clean)
+		e.set(repo, "refs/heads/main", clean, e.commit(repo, "secret", map[string]string{"s.env": "S=" + secret}, clean))
+		trimmed(t, t.TempDir(), "clone", "--quiet", e.url("ana/app"), "was")
+		// A blob that the removal does not change is lost: the objects are
+		// unpacked, so that this one can be taken out.
+		dir := e.copyDir(repo)
+		packs, err := filepath.Glob(filepath.Join(dir, "objects", "pack", "*.pack"))
+		e.must(err)
+		for i, p := range packs {
+			aside := filepath.Join(t.TempDir(), strconv.Itoa(i))
+			e.must(os.Rename(p, aside))
+			e.must(os.Remove(strings.TrimSuffix(p, "pack") + "idx"))
+			f, err := os.Open(aside)
+			e.must(err)
+			e.must(Run(bg, Command{GitDir: dir, Args: []string{"unpack-objects", "-q"}, Stdin: f}))
+			e.must(f.Close())
+		}
+		e.must(os.Remove(filepath.Join(dir, "objects", "d0", "0491fd7e5bb6fa28c517a0bb32b8b506539d4d")))
+		id := e.block(secret)
+		e.startRemoval(id)
+		e.removalJobs()
+		e.removalDone(id)
+		now := t.TempDir()
+		trimmed(t, now, "clone", "--quiet", e.url("ana/app"), "now")
+		if log := trimmed(t, now+"/now", "log", "-p"); strings.Contains(log, secret) || !strings.Contains(log, "+1") {
+			t.Error("the clone:", log)
+		}
+	})
+}

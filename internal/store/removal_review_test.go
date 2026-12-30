@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -316,6 +317,100 @@ func TestRemovalSearchBeforeTransaction(t *testing.T) {
 		shortTransaction(t, s, repo, commit(t, s, repo, "two", map[string]string{"u": "u"}), ns)
 		if _, err := s.StoreChangeset(ctx, bad); !errors.Is(err, db.ErrUnavailable) {
 			t.Error("a message with a text in the phase hold:", err)
+		}
+	})
+}
+
+// atSwitch runs the removal up to the switch. late runs after its last round.
+func atSwitch(t *testing.T, s *Store, id format.RowID, late func()) {
+	t.Helper()
+	must(t, s.RemovalScan(ctx, id, nil))
+	startNow(t, s, id)
+	must(t, s.RemovalRewrite(ctx, id))
+	done := false
+	fault.Hook = func(point string) {
+		if point == "removal.switch_round" && !done {
+			done = true
+			late()
+		}
+	}
+	defer func() { fault.Hook = nil }()
+	must(t, s.RemovalSwitch(ctx, id, nil))
+}
+
+// stillThere counts the files that hold a content which the removal takes out.
+func stillThere(t *testing.T, s *Store, id format.RowID) int {
+	t.Helper()
+	return one[int](t, s, `SELECT count(*) FROM removal_targets t JOIN changeset_files f
+		ON f.pool_id=t.pool_id AND f.content_id=t.target_id WHERE t.removal_id=$1`, id[:])
+}
+
+// A late changeset with the text in a path is rewritten, also when its content
+// was in the pool long before.
+func TestRemovalLatePathOldContent(t *testing.T) {
+	eachStore(t, func(t *testing.T, s *Store) {
+		repo, id, _ := removalOf(t, s, map[string]string{"s": "S=" + shortSecret}, theText)
+		other := commit(t, s, repo, "not affected", map[string]string{"o": "o"})
+		exec(t, s, `UPDATE contents SET created_at=0`)
+		atSwitch(t, s, id, func() {
+			commit(t, s, repo, "late", map[string]string{"n-" + shortSecret: "o"}, other)
+		})
+		if n := one[int](t, s, `SELECT count(*) FROM removal_targets WHERE removal_id=$1 AND kind='name'`, id[:]); n != 1 {
+			t.Errorf("%d targets of kind name", n)
+		}
+	})
+}
+
+// A late tag with the text in its own message is rewritten, also on a
+// changeset that stays.
+func TestRemovalLateTag(t *testing.T) {
+	eachStore(t, func(t *testing.T, s *Store) {
+		repo, id, _ := removalOf(t, s, map[string]string{"s": "S=" + shortSecret}, theText)
+		other := commit(t, s, repo, "not affected", map[string]string{"o": "o"})
+		target := format.GitID(one[[]byte](t, s, `SELECT git_id FROM changesets WHERE changeset_id=$1`, other[:]))
+		text := []byte("tag v1\ntagger ana <ana@example.com> 1700000000 +0000\n\n" + shortSecret + "\n")
+		git := format.GitHash("tag", format.TagBytes(target, format.TargetChangeset, text))
+		var tag format.ID
+		atSwitch(t, s, id, func() {
+			b, err := s.NewBulk(ctx, repo, nil)
+			must(t, err)
+			ids, _, err := b.Tags(ctx, []Tag{{Git: git, Target: target, Kind: format.TargetChangeset, Tail: text}})
+			must(t, err)
+			tag = ids[git]
+		})
+		if got := one[[]byte](t, s, `SELECT tail FROM tags WHERE tag_id=$1`, tag[:]); strings.Contains(string(got), shortSecret) {
+			t.Errorf("the tag still says %q", got)
+		}
+	})
+}
+
+// A late version of a path that is erased in every version is erased too.
+func TestRemovalLateVersionOfPath(t *testing.T) {
+	eachStore(t, func(t *testing.T, s *Store) {
+		repo, id, _ := removalOf(t, s, map[string]string{"env": "K=1"},
+			RemovalCreateInput{Files: []RemovalFile{{Path: "env"}}})
+		other := commit(t, s, repo, "not affected", map[string]string{"o": "o"})
+		atSwitch(t, s, id, func() {
+			commit(t, s, repo, "late", map[string]string{"env": "K=2"}, other)
+		})
+		if n := one[int](t, s, `SELECT count(*) FROM removal_targets WHERE removal_id=$1 AND kind='content'`, id[:]); n != 2 {
+			t.Errorf("%d of 2 versions are targets", n)
+		}
+		if n := stillThere(t, s, id); n != 0 {
+			t.Error(n, "files still have a removed content")
+		}
+	})
+}
+
+// The plan warns when an empty content goes: every empty file is that content.
+func TestRemovalWarnsOfEmptyContent(t *testing.T) {
+	eachStore(t, func(t *testing.T, s *Store) {
+		_, id, _ := removalOf(t, s, map[string]string{"env": ""}, RemovalCreateInput{Files: []RemovalFile{{Path: "env"}}})
+		must(t, s.RemovalScan(ctx, id, nil))
+		got, err := s.RemovalGet(ctx, ana, RemovalRef{id})
+		must(t, err)
+		if got.Plan == nil || !slices.ContainsFunc(got.Plan.Warnings, func(w string) bool { return strings.Contains(w, "empty") }) {
+			t.Errorf("%+v", got.Plan)
 		}
 	})
 }

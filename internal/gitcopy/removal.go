@@ -303,11 +303,18 @@ func (c *Copies) removalBuild(ctx context.Context, id, repo format.RowID, base *
 	if err := errors.Join(os.RemoveAll(tmp), os.RemoveAll(work)); err != nil {
 		return busy("%w", err)
 	}
-	if err := c.newCopy(ctx, view, info.Pool, repo, oldDir, tmp, refs, borrow); err != nil {
-		return err
+	err = c.newCopy(ctx, view, info.Pool, repo, oldDir, tmp, refs, borrow)
+	if err == nil {
+		err = c.checkCopy(ctx, id, view, filepath.Join(tmp, "r.git"), refs)
 	}
-	if err := c.checkCopy(ctx, id, view, filepath.Join(tmp, "r.git"), refs); err != nil {
-		return err
+	if err != nil {
+		// A damaged old copy is built from the rows after the switch, like every
+		// lost copy.
+		if !damaged(ctx, oldDir) {
+			return err
+		}
+		c.Log.Error("removal: the git copy is damaged", "repo_id", repo.String(), "cause", err.Error())
+		return os.RemoveAll(tmp)
 	}
 	if err := Run(ctx, Command{GitDir: filepath.Join(tmp, "r.git"), Args: []string{"symbolic-ref", "HEAD", info.DefaultBranch}}); err != nil {
 		return err

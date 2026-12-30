@@ -31,22 +31,10 @@ func CheckCopies(ctx context.Context, s *store.Store, dataDir string, full bool,
 	if err != nil {
 		return err
 	}
-	fsck := []string{"fsck", "--connectivity-only"}
-	if full {
-		// What an import keeps as it came is no damage.
-		known, err := Strict(ctx)
-		if err != nil {
-			return err
-		}
-		fsck = nil
-		for _, id := range strings.Split(known, ",") {
-			if id != "" {
-				fsck = append(fsck, "-c", "fsck."+id)
-			}
-		}
-		fsck = append(fsck, "fsck", "--full", "--strict")
+	fsck, err := fsckArgs(ctx, full)
+	if err != nil {
+		return err
 	}
-	fsck = append(fsck, "--no-dangling", "--no-progress")
 	for _, repo := range repos {
 		st, ok, err := s.CopyState(ctx, repo)
 		if err != nil {
@@ -150,4 +138,30 @@ func compareRefs(ctx context.Context, s *store.Store, repo format.RowID, dir str
 		}
 	}
 	return nil, true, nil
+}
+
+// fsckArgs is the check of the objects of a copy.
+func fsckArgs(ctx context.Context, full bool) ([]string, error) {
+	fsck := []string{"fsck", "--connectivity-only"}
+	if full {
+		// What an import keeps as it came is no damage.
+		known, err := Strict(ctx)
+		if err != nil {
+			return nil, err
+		}
+		fsck = nil
+		for _, id := range strings.Split(known, ",") {
+			if id != "" {
+				fsck = append(fsck, "-c", "fsck."+id)
+			}
+		}
+		fsck = append(fsck, "fsck", "--full", "--strict")
+	}
+	return append(fsck, "--no-dangling", "--no-progress"), nil
+}
+
+// damaged says whether git finds a fault in the copy.
+func damaged(ctx context.Context, dir string) bool {
+	args, err := fsckArgs(ctx, true)
+	return err == nil && verdict(Run(ctx, Command{GitDir: dir, Args: args, Stdout: io.Discard}))
 }

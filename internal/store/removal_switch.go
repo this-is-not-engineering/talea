@@ -369,43 +369,61 @@ func (s *Store) unswitched(ctx context.Context, tx *sql.Tx, j *job, since int64)
 	}
 	found := false
 	m := j.ns.matcher()
-	err = each(ctx, tx, func(rows *sql.Rows) error {
-		var id, text []byte
-		err := rows.Scan(&id, &text)
-		if _, known := targets["tail"][format.ID(id)]; err == nil && !known && m.find(text) >= 0 {
-			found = true
+	for _, q := range []struct{ kind, stmt string }{
+		{"tail", `SELECT changeset_id, tail FROM changesets WHERE pool_id=$1 AND created_at>=$2`},
+		{"tag", `SELECT tag_id, tail FROM tags WHERE pool_id=$1 AND created_at>=$2`},
+	} {
+		err = each(ctx, tx, func(rows *sql.Rows) error {
+			var id, text []byte
+			err := rows.Scan(&id, &text)
+			if _, known := targets[q.kind][format.ID(id)]; err == nil && !known && m.find(text) >= 0 {
+				found = true
+			}
+			return err
+		}, q.stmt, j.pool[:], since)
+		if err != nil || found {
+			return found, err
 		}
-		return err
-	}, `SELECT changeset_id, tail FROM changesets WHERE pool_id=$1 AND created_at>=$2`, j.pool[:], since)
-	if err != nil || found || len(j.ns) == 0 {
-		return found, err
 	}
-	// Paths and contents that came after the round, on any parent. Only what the
-	// round did not search is read here.
+	// Files of changesets that came after the round, on any parent: paths, and
+	// contents that are targets or that the round did not search.
+	made := map[format.ID]bool{}
+	for _, to := range targets["content"] {
+		if len(to) == len(format.ID{}) {
+			made[format.ID(to)] = true
+		}
+	}
 	unseen := map[format.ID]Content{}
 	err = each(ctx, tx, func(rows *sql.Rows) error {
 		var id, path []byte
-		c := Content{pool: j.pool}
-		if err := rows.Scan(&id, &c.name, &c.Size, &path); err != nil {
+		var name sql.NullString
+		var size, at sql.NullInt64
+		if err := rows.Scan(&path, &id, &name, &size, &at); err != nil {
 			return err
 		}
-		c.ID = format.ID(id)
 		// By component, as the search does: else the round finds nothing to do.
 		for part := range bytes.SplitSeq(path, []byte{'/'}) {
 			found = found || m.find(part) >= 0
 		}
-		if !j.seen[c.ID] {
+		if id == nil { // a deletion or a submodule
+			return nil
+		}
+		c := Content{ID: format.ID(id), name: name.String, Size: size.Int64, pool: j.pool}
+		to := targets["content"][c.ID]
+		// A target that the round gave no new value stays as it is.
+		found = found || to != nil || j.req.erasesPath(path) && !made[c.ID]
+		if at.Int64 >= since && !j.seen[c.ID] {
 			unseen[c.ID] = c
 		}
 		return nil
-	}, `SELECT c.content_id, c.file_name, c.size, f.path FROM changesets s
+	}, `SELECT f.path, f.content_id, c.file_name, c.size, c.created_at FROM changesets s
 		JOIN changeset_files f ON f.pool_id=s.pool_id AND f.changeset_id=s.changeset_id
-		JOIN contents c ON c.pool_id=f.pool_id AND c.content_id=f.content_id
-		WHERE s.pool_id=$1 AND s.created_at>=$2 AND c.created_at>=$2
+		LEFT JOIN contents c ON c.pool_id=f.pool_id AND c.content_id=f.content_id
+		WHERE s.pool_id=$1 AND s.created_at>=$2
 		AND NOT EXISTS (SELECT 1 FROM removal_rewrites x WHERE x.removal_id=$3 AND x.object_id=s.changeset_id)`,
 		j.pool[:], since, j.id[:])
-	if err != nil {
-		return false, err
+	if err != nil || len(j.ns) == 0 {
+		return found, err
 	}
 	for _, c := range unseen {
 		if found {
@@ -422,14 +440,18 @@ func (s *Store) unswitched(ctx context.Context, tx *sql.Tx, j *job, since int64)
 
 // reclose closes again each repository that the scan opened and that reaches
 // what gets a new form: a push or a call may have brought it since. All that
-// follows an affected changeset is affected, so refs and drafts tell it.
+// follows an affected changeset is affected, so refs and drafts tell it. A
+// branch or tag that is gone again left its objects in the git copy, so the
+// moves since the removal began count too.
 func (s *Store) reclose(ctx context.Context, tx *sql.Tx, j *job) ([]format.RowID, error) {
 	repos, err := rowIDs(ctx, tx, `SELECT DISTINCT r.repo_id FROM removal_repos r
 		JOIN (SELECT repo_id, changeset_id AS id FROM refs
 			UNION ALL SELECT repo_id, tag_id FROM refs WHERE tag_id IS NOT NULL
-			UNION ALL SELECT repo_id, changeset_id FROM drafts) h ON h.repo_id=r.repo_id
+			UNION ALL SELECT repo_id, changeset_id FROM drafts
+			UNION ALL SELECT repo_id, new_id FROM ref_moves WHERE created_at>=$2
+			UNION ALL SELECT repo_id, new_tag_id FROM ref_moves WHERE created_at>=$2) h ON h.repo_id=r.repo_id
 		JOIN removal_rewrites x ON x.removal_id=r.removal_id AND x.object_id=h.id
-		WHERE r.removal_id=$1 AND r.state='open' ORDER BY r.repo_id`, j.id[:])
+		WHERE r.removal_id=$1 AND r.state='open' ORDER BY r.repo_id`, j.id[:], j.createdAt-scanSlack)
 	if err != nil || len(repos) == 0 {
 		return nil, err
 	}

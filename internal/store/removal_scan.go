@@ -853,6 +853,15 @@ func (s *Store) removalPlan(ctx context.Context, j *job, g *graph, tags map[form
 	}
 	// The rates of the measurement in removal.md.
 	p.Seconds = int(total/(50<<20)) + p.GitIDs/150 + 1
+	var empty int
+	if err := s.db.Read.QueryRowContext(ctx, `SELECT count(*) FROM removal_targets t JOIN contents c
+		ON c.pool_id=t.pool_id AND c.content_id=t.target_id WHERE t.removal_id=$1 AND t.kind='content' AND c.size=0`,
+		j.id[:]).Scan(&empty); err != nil {
+		return nil, nil, err
+	}
+	if empty > 0 {
+		p.Warnings = append(p.Warnings, "a content to remove is empty: every empty file of the pool changes, and new ones are refused")
+	}
 	if len(t["content"]) > 1000 {
 		p.Warnings = append(p.Warnings, "more than 1,000 contents match: the literal is probably too short")
 	}
