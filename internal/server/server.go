@@ -50,6 +50,11 @@ type instance struct {
 	store *store.Store
 	id    format.RowID
 	name  string // of the data directory
+	// The git copies and the timer that stops the pushes when the lease is not
+	// renewed; both nil until the server is complete, the timer also on SQLite.
+	copies *gitcopy.Copies
+	stale  *time.Timer
+	unread bool // the lease had ended, and the homes are not read since
 
 	renewed  atomic.Pointer[time.Time] // when the last update that worked was sent
 	since    atomic.Pointer[time.Time] // when the lease last had a break
@@ -108,8 +113,13 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger, listening func(net.
 	run, fail := context.WithCancelCause(context.WithoutCancel(ctx))
 	defer fail(nil)
 	copies := gitcopy.New(run, gitcopy.Config{DB: d, Store: st, Limiter: limiter, DataDir: cfg.DataDir, Server: s.id,
-		Lock: lock, Log: log, PublicURL: strings.TrimSuffix(cfg.PublicURL, "/")})
+		Lock: lock, Log: log, PublicURL: strings.TrimSuffix(cfg.PublicURL, "/"), Leased: s.leased})
 	defer copies.Close()
+	s.copies = copies
+	if d.Postgres() {
+		s.stale = time.AfterFunc(time.Until(s.renewed.Load().Add(leaseGood)), copies.StopPushes)
+		defer s.stale.Stop()
+	}
 	credentials, err := readKey(cfg.DataDir, credentialKey)
 	if err != nil {
 		return err
@@ -161,8 +171,10 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger, listening func(net.
 	go func() {
 		defer close(jobsDone)
 		defer loseChecks(jobs, st, s.leased, log)()
-		s.runJobs(jobs, imports.Run, copies.Removal, map[string]work{"repack": copies.Repack, "snapshot": copies.Snapshot, "purge_repo": copies.Purge,
-			"base": copies.Base, "git_copy": copies.ForkCopy, "unborrow": copies.Unborrow})
+		// HomeJob: these end with the home of their repository.
+		s.runJobs(jobs, copies.HomeJob(imports.Run), copies.Removal, map[string]work{"purge_repo": copies.Purge,
+			"repack": copies.HomeJob(copies.Repack), "snapshot": copies.HomeJob(copies.Snapshot),
+			"base": copies.HomeJob(copies.Base), "git_copy": copies.HomeJob(copies.ForkCopy), "unborrow": copies.HomeJob(copies.Unborrow)})
 	}()
 	// After the homes are taken: the copies of this server that lack a move.
 	keptDone := make(chan struct{})
@@ -344,13 +356,29 @@ func (s *instance) renew(ctx context.Context) error {
 	if err != nil || lapsed {
 		s.since.Store(&sent)
 	}
-	if err == nil {
-		s.renewed.Store(&sent)
-		if lapsed {
-			s.log.Warn("the lease had ended")
-		}
+	if err != nil {
+		return err
 	}
-	return err
+	s.renewed.Store(&sent)
+	if s.stale != nil {
+		s.stale.Reset(time.Until(sent.Add(leaseGood)))
+	}
+	if lapsed {
+		s.log.Warn("the lease had ended")
+		s.unread = true
+	}
+	// Another server may have taken a home meanwhile: what runs here on such a
+	// repository ends (servers.md, "The lease"). Read after the renewal, so that
+	// nobody takes one afterwards.
+	if s.unread && s.copies != nil {
+		held, err := s.store.HeldHomes(ctx, s.id)
+		if err != nil {
+			return err // the next renewal reads again
+		}
+		s.copies.LoseOthers(held)
+		s.unread = false
+	}
+	return nil
 }
 
 // keepLease renews the lease until ctx ends. A server without its row ends.

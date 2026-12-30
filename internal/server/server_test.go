@@ -18,6 +18,7 @@ import (
 
 	"github.com/this-is-not-engineering/talea/internal/access"
 	"github.com/this-is-not-engineering/talea/internal/db"
+	"github.com/this-is-not-engineering/talea/internal/gitcopy"
 	"github.com/this-is-not-engineering/talea/internal/store"
 	"github.com/this-is-not-engineering/talea/internal/taltest"
 )
@@ -25,6 +26,10 @@ import (
 var ctx = context.Background()
 
 func TestMain(m *testing.M) {
+	// Run links this binary as the hooks of git: run one, not the tests.
+	if gitcopy.IsHook(os.Args[0]) {
+		os.Exit(gitcopy.RunHook(os.Args[0], os.Stdin, os.Stdout, os.Stderr))
+	}
 	// The disk of the machine says nothing about the tests. TestFullDisk tests
 	// the rule.
 	homeShare = 0

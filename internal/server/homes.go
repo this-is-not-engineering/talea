@@ -57,7 +57,11 @@ func (s *instance) claim(ctx context.Context, repo format.RowID) error {
 			return errNoSpace
 		}
 	}
-	_, _, err := s.store.ClaimHome(ctx, repo, to, name)
+	_, ok, err := s.store.ClaimHome(ctx, repo, to, name)
+	// Events of the server before may wait to be shown.
+	if ok && to == s.id && s.copies != nil {
+		s.copies.CatchUp(repo)
+	}
 	return err
 }
 

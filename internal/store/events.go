@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/this-is-not-engineering/talea/internal/access"
-	"github.com/this-is-not-engineering/talea/internal/db"
 	"github.com/this-is-not-engineering/talea/internal/fault"
 	"github.com/this-is-not-engineering/talea/internal/format"
 )
@@ -451,7 +450,7 @@ func (s *Store) ShowEvents(ctx context.Context, repo format.RowID, epoch, last i
 			return err
 		}
 		if has != epoch {
-			return fmt.Errorf("%w: this server is not the home of the repository", db.ErrUnavailable)
+			return ErrNotHome
 		}
 		n, err := affected(ctx, tx, `UPDATE repos SET event_shown = COALESCE(
 			  (SELECT MIN(event_no) - 1 FROM events WHERE repo_id = $1 AND event_no > $2 AND move_no IS NOT NULL), event_no)

@@ -38,6 +38,8 @@ type Config struct {
 	Log     *slog.Logger
 	// PublicURL is the public_url without a slash at its end: git-lfs gets it.
 	PublicURL string
+	// Leased says whether the lease of this server is good; nil: always.
+	Leased func() bool
 }
 
 // Copies is the git copies of the repositories whose home is this server.
@@ -45,7 +47,7 @@ type Copies struct {
 	Config
 	ctx     context.Context // ends what goes on after its request
 	stop    context.CancelFunc
-	running sync.WaitGroup
+	going   sync.WaitGroup
 	restore chan struct{} // at most two copies are built at once
 	slots   runSlots
 	lists   chan struct{}
@@ -66,10 +68,11 @@ type gitCopy struct {
 
 	maint chan struct{} // the maintenance lock: holds one (maintain.go)
 
-	at    sync.Mutex // guards the three below; a writer of objects does not wait for mu
+	at    sync.Mutex // guards the four below; a writer of objects does not wait for mu
 	dir   string     // the git directory; "" while not open
 	epoch int64
-	runs  *sync.WaitGroup // of Reading
+	runs  *sync.WaitGroup  // of Reading
+	live  map[*gitRun]bool // the register of running
 }
 
 func (g *gitCopy) opened() (dir string, epoch int64) {
@@ -83,6 +86,9 @@ func (g *gitCopy) set(dir string, epoch int64) {
 	defer g.at.Unlock()
 	g.dir, g.epoch = dir, epoch
 }
+
+// How often KeepCurrent looks. A test sets it shorter.
+var keepEvery = time.Minute
 
 // How long a request waits for a copy. A test sets it longer.
 var copyWait = 2 * time.Second
@@ -107,7 +113,7 @@ func (c *Copies) Close() {
 	c.closed = true
 	c.mu.Unlock()
 	c.stop()
-	c.running.Wait()
+	c.going.Wait()
 }
 
 func (c *Copies) copyOf(repo format.RowID) *gitCopy {
@@ -134,12 +140,14 @@ func (c *Copies) with(ctx context.Context, repo format.RowID, f func(context.Con
 		c.mu.Unlock()
 		return busy("the server stops")
 	}
-	c.running.Add(1)
+	c.going.Add(1)
 	c.mu.Unlock()
 	done := make(chan error, 1)
 	g := c.copyOf(repo)
 	go func() {
-		defer c.running.Done()
+		defer c.going.Done()
+		// Git's programs of a lost home end here too.
+		work, ended := c.running(c.ctx, repo, false)
 		run := func(ctx context.Context) (err error) {
 			g.mu.Lock()
 			defer g.mu.Unlock()
@@ -150,14 +158,15 @@ func (c *Copies) with(ctx context.Context, repo format.RowID, f func(context.Con
 			}()
 			return f(ctx, g)
 		}
-		err := run(c.ctx)
+		err := run(work)
 		if errors.Is(err, errNeedsLock) {
 			var release func()
-			if release, err = c.Maintenance(c.ctx, repo); err == nil {
-				err = run(context.WithValue(c.ctx, heldKey{}, true))
+			if release, err = c.Maintenance(work, repo); err == nil {
+				err = run(context.WithValue(work, heldKey{}, true))
 				release()
 			}
 		}
+		ended() // before the answer: the caller may look for runs at once
 		if err != nil && c.ctx.Err() == nil {
 			c.Log.Error("git copy", "repo_id", repo.String(), "cause", err.Error())
 		}
@@ -207,6 +216,8 @@ func (c *Copies) Open(ctx context.Context, repo format.RowID) (string, error) {
 // calls it when the ref is set in the copy, or when it gives up. held: the
 // caller has the lock already.
 func (c *Copies) Bring(ctx context.Context, repo format.RowID, held bool, ids ...format.ID) (release func(), err error) {
+	ctx, ended := c.running(ctx, repo, false)
+	defer ended()
 	defer c.Reading(repo)()
 	dir, _ := c.copyOf(repo).opened()
 	if dir == "" {
@@ -284,17 +295,23 @@ func (c *Copies) Purge(ctx context.Context, j *store.Job) (time.Duration, error)
 }
 
 // KeepCurrent is called once after each start, when the homes are taken. It
-// keeps the copies of the last start, and repairs, at once and then once a
-// minute, every copy of this home that lacks a move (events.md, "After a
-// crash"). It returns when ctx ends.
+// keeps the copies of the last start. Then, at once and once a minute, it drops
+// what this server may not keep, sets HEAD, and repairs every copy of this home
+// that lacks a move (events.md, "After a crash"). It returns when ctx ends.
 func (c *Copies) KeepCurrent(ctx context.Context) {
 	c.adopt(ctx)
 	for {
+		if err := c.DropForeign(ctx); err != nil && ctx.Err() == nil {
+			c.Log.Error("drop old git copies", "cause", err.Error())
+		}
+		c.dropBases(ctx)
+		if err := c.followHeads(ctx); err != nil && ctx.Err() == nil {
+			c.Log.Error("look for another default branch", "cause", err.Error())
+		}
 		behind, err := c.Store.Behind(ctx, c.Server)
 		if err != nil && ctx.Err() == nil {
 			c.Log.Error("look for copies that are behind", "cause", err.Error())
 		}
-		c.dropBases(ctx)
 		for _, repo := range behind {
 			c.with(ctx, repo, func(ctx context.Context, g *gitCopy) error {
 				if err := c.open(ctx, g, repo); err != nil {
@@ -308,7 +325,7 @@ func (c *Copies) KeepCurrent(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(time.Minute):
+		case <-time.After(keepEvery):
 		}
 	}
 }

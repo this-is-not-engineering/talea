@@ -29,6 +29,7 @@ import (
 
 	"github.com/this-is-not-engineering/talea/internal/access"
 	"github.com/this-is-not-engineering/talea/internal/db"
+	"github.com/this-is-not-engineering/talea/internal/fault"
 	"github.com/this-is-not-engineering/talea/internal/format"
 	"github.com/this-is-not-engineering/talea/internal/store"
 	"github.com/this-is-not-engineering/talea/internal/taltest"
@@ -41,6 +42,14 @@ func serveChild(config string) {
 	drainTime, searchEvery = 100*time.Millisecond, 200*time.Millisecond
 	leaseLife, leaseEvery, leaseGood = 2*time.Second, 400*time.Millisecond, 1600*time.Millisecond
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	// The server stops itself at a point, once, when the test has made the flag.
+	if point := os.Getenv("TAL_TEST_STOP_AT"); point != "" {
+		fault.Hook = func(name string) {
+			if name == point && os.Remove(os.Getenv("TAL_TEST_FLAG")) == nil {
+				syscall.Kill(os.Getpid(), syscall.SIGSTOP)
+			}
+		}
+	}
 	cfg, err := Load(config)
 	if err == nil {
 		// Load refuses it until several servers are complete.
@@ -53,6 +62,8 @@ func serveChild(config string) {
 
 type node struct {
 	config, url, internal string
+	dir                   string   // its data_dir
+	env                   []string // further variables of its process
 	log                   *os.File
 	cmd                   *exec.Cmd
 }
@@ -119,7 +130,7 @@ func newCluster(t *testing.T, w world, n int, database, more string) *cluster {
 		must(t, os.WriteFile(config, b, 0o600))
 		log, err := os.Create(filepath.Join(t.TempDir(), "server.log"))
 		must(t, err)
-		c.nodes = append(c.nodes, &node{config: config, url: "http://" + public, internal: freePorts(t), log: log})
+		c.nodes = append(c.nodes, &node{config: config, url: "http://" + public, internal: freePorts(t), dir: dir, log: log})
 	}
 	t.Cleanup(func() {
 		for i, n := range c.nodes {
@@ -138,7 +149,7 @@ func (c *cluster) start(i int) {
 	c.t.Helper()
 	n := c.nodes[i]
 	n.cmd = exec.Command(os.Args[0])
-	n.cmd.Env = append(os.Environ(), "TAL_TEST_SERVE="+n.config, "TAL_TEST_INTERNAL="+n.internal)
+	n.cmd.Env = append(append(os.Environ(), "TAL_TEST_SERVE="+n.config, "TAL_TEST_INTERNAL="+n.internal), n.env...)
 	n.cmd.Stdout, n.cmd.Stderr = n.log, n.log
 	_, err := n.cmd.StdinPipe()
 	must(c.t, err)

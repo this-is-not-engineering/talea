@@ -283,6 +283,8 @@ func (c *Copies) sshUpload(ctx context.Context, s *sshRun) int {
 	if no != nil {
 		return c.no(ctx, op, caller, s, no)
 	}
+	ctx, ended := c.running(ctx, repo.Access.ID, false)
+	defer ended()
 	dir, err := c.ready(ctx, repo)
 	if err != nil {
 		db.GitRefused.Add(1, "behind")
@@ -492,6 +494,14 @@ func (c *Copies) sshReceive(ctx context.Context, s *sshRun) int {
 	if no != nil {
 		return c.no(ctx, op, caller, s, no)
 	}
+	ctx, ended := c.running(ctx, repo.Access.ID, true)
+	defer ended()
+	// Also while it waits for the client.
+	defer context.AfterFunc(ctx, func() {
+		if store.Blocked(ctx) {
+			s.Cut()
+		}
+	})()
 	dir, err := c.ready(ctx, repo)
 	if err != nil {
 		db.GitRefused.Add(1, "behind")
