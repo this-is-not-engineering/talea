@@ -20,9 +20,9 @@ import (
 
 // quick makes the tries of the bucket fast.
 func quick(t *testing.T) {
-	pause, header := bucketPause, headerTimeout
-	bucketPause, headerTimeout = time.Millisecond, 200*time.Millisecond
-	t.Cleanup(func() { bucketPause, headerTimeout = pause, header })
+	pause := bucketPause
+	bucketPause = time.Millisecond
+	t.Cleanup(func() { bucketPause = pause })
 }
 
 func openTestBucket(t *testing.T, fake *taltest.S3) *Bucket {
@@ -153,7 +153,17 @@ func TestBucketFaults(t *testing.T) {
 	}
 
 	// A bucket that keeps failing: unavailable, and no secret in the error.
+	// One that gives up soon, for the answer that does not come. The others keep
+	// the usual time: a loaded machine is slow.
+	header := headerTimeout
+	headerTimeout = 100 * time.Millisecond
+	slow := openTestBucket(t, fake)
+	headerTimeout = header
 	for _, f := range []taltest.S3Fault{{Status: 500, Times: -1}, {Status: 403, Times: -1}, {Delay: time.Second, Times: -1}} {
+		b := b
+		if f.Delay > 0 {
+			b = slow
+		}
 		fake.Fail(f)
 		err := putBytes(ctx, t, b, "contents/p/bb/two", data)
 		_, gerr := getBytes(ctx, b, name, 0, -1)
