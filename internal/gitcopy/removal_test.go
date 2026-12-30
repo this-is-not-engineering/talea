@@ -447,7 +447,7 @@ func (e *served) forkJobs(kinds ...string) {
 func TestRemovalForkWithoutCopy(t *testing.T) {
 	const secret = "leaked-0123456789-abcdefgh"
 	for _, c := range []struct {
-		name         string
+		name                   string
 		before, then, atSwitch []string
 	}{
 		{"base during the removal", nil, []string{"base", "git_copy"}, nil},
