@@ -371,7 +371,7 @@ func (s *instance) renew(ctx context.Context) error {
 			if err != nil {
 				return err
 			}
-			lapsed = s.db.Postgres() && until <= now
+			lapsed = lapsed || s.db.Postgres() && until <= now // also of a try before
 			res, err := tx.ExecContext(ctx, `UPDATE servers SET lease_until = $1, disk_free = $2 WHERE server_id = $3`,
 				now+leaseLife.Microseconds(), free, s.id[:])
 			if err != nil {
@@ -389,6 +389,11 @@ func (s *instance) renew(ctx context.Context) error {
 	if err != nil || lapsed {
 		s.since.Store(&sent)
 	}
+	// Before an error returns: only the answer to the commit may be lost, and the
+	// next renewal then finds a good lease.
+	if lapsed {
+		s.unread = true
+	}
 	if err != nil {
 		return err
 	}
@@ -398,7 +403,6 @@ func (s *instance) renew(ctx context.Context) error {
 	}
 	if lapsed {
 		s.log.Warn("the lease had ended")
-		s.unread = true
 	}
 	// Another server may have taken a home meanwhile: what runs here on such a
 	// repository ends (servers.md, "The lease"). Read after the renewal, so that

@@ -624,6 +624,90 @@ func TestOwnLeaseBeforeClaim(t *testing.T) {
 	})
 }
 
+// The database kept a renewal and its answer was lost. The next renewal finds a
+// good lease, and still reads the homes.
+func TestLostAnswerOfARenewal(t *testing.T) {
+	onCluster(t, func(t *testing.T, w world) {
+		cfg := *w.cfg
+		var lose *atomic.Bool
+		cfg.Database, lose = losing(t, cfg.Database)
+		s := member(t, &cfg, "a")
+		execute(t, w.cfg, `UPDATE servers SET lease_until = 0`)
+		lose.Store(true)
+		if s.renew(ctx) == nil {
+			t.Fatal("the answer came")
+		}
+		var until int64
+		must(t, s.db.Read.QueryRowContext(ctx, `SELECT lease_until FROM servers`).Scan(&until))
+		if until == 0 {
+			t.Fatal("the renewal was not kept")
+		}
+		must(t, s.renew(ctx))
+		if !s.unread { // without copies nothing reads the homes and clears it
+			t.Error("the homes are not read again")
+		}
+	})
+}
+
+// losing stands between a server and PostgreSQL. After lose is set, it passes
+// the next commit on and closes the connection in place of the answer.
+func losing(t *testing.T, database string) (through string, lose *atomic.Bool) {
+	t.Helper()
+	u, err := url.Parse(database)
+	must(t, err)
+	q := u.Query()
+	socket := "/.s.PGSQL." + q.Get("port")
+	postgres := q.Get("host") + socket
+	dir, err := os.MkdirTemp("", "pg") // short: the path of a socket has a limit
+	must(t, err)
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	l, err := net.Listen("unix", dir+socket)
+	must(t, err)
+	t.Cleanup(func() { l.Close() })
+	lose = new(atomic.Bool)
+	pass := func(to, from net.Conn, seen func([]byte) (stop bool)) {
+		defer to.Close()
+		defer from.Close()
+		b := make([]byte, 1<<16)
+		for {
+			n, err := from.Read(b)
+			if n > 0 {
+				if seen(b[:n]) {
+					return
+				}
+				to.Write(b[:n])
+			}
+			if err != nil {
+				return
+			}
+		}
+	}
+	go func() {
+		for {
+			client, err := l.Accept()
+			if err != nil {
+				return
+			}
+			server, err := net.Dial("unix", postgres)
+			if err != nil {
+				client.Close()
+				continue
+			}
+			var cut atomic.Bool
+			go pass(server, client, func(b []byte) bool {
+				if strings.Contains(string(b), "commit") && lose.CompareAndSwap(true, false) {
+					cut.Store(true)
+				}
+				return false
+			})
+			go pass(client, server, func([]byte) bool { return cut.Load() })
+		}
+	}()
+	q.Set("host", dir)
+	u.RawQuery = q.Encode()
+	return u.String(), lose
+}
+
 // repoOfTheDead makes a repository whose home is a server that is gone.
 func repoOfTheDead(t *testing.T, s *instance) format.RowID {
 	t.Helper()

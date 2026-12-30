@@ -171,9 +171,15 @@ func TestLostHome(t *testing.T) {
 		e.elsewhere(repo)
 		e.c.Lose(repo)
 		givenUp(t, push)
-		for name, session := range map[string]<-chan struct{}{"the fetch over SSH": upload.cut, "the push over SSH": receive.cut} {
+		for name, session := range map[string]*sshPeer{"the fetch over SSH": upload, "the push over SSH": receive} {
 			select {
-			case <-session:
+			case <-session.cut:
+			// Its run of git may end before the cut is made: the session is over
+			// then too, with a failure.
+			case status := <-session.status:
+				if session.status <- status; status == 0 {
+					t.Error("ended well: ", name)
+				}
 			case <-time.After(20 * time.Second):
 				t.Fatal("not cut: ", name)
 			}
@@ -292,6 +298,48 @@ func TestDropForeign(t *testing.T) {
 		}
 		if absent(base) || !absent(purged) {
 			t.Error("base", absent(base), "purged", absent(purged))
+		}
+	})
+}
+
+// Requests that come after the loss are refused. They do not keep the directory,
+// and the last run that the loss stopped deletes it.
+func TestLaterRunsKeepNothing(t *testing.T) {
+	eachServed(t, func(t *testing.T, e *served) {
+		repo := e.repo("ana/r")
+		e.copyDir(repo)
+		_, stopped := e.c.running(bg, repo, false)
+		e.elsewhere(repo)
+		e.c.Lose(repo)
+		_, later := e.c.running(bg, repo, false)
+		defer later()
+		if absent(e.repoDir(repo)) {
+			t.Fatal("deleted under a run")
+		}
+		stopped()
+		within(t, "the directory is deleted", func() bool { return absent(e.repoDir(repo)) })
+	})
+}
+
+// A home that went away and came back deletes its old directory, which is then
+// not open any more.
+func TestEpochRoseByTwo(t *testing.T) {
+	eachServed(t, func(t *testing.T, e *served) {
+		repo := e.repo("ana/r")
+		a := e.commit(repo, "a", map[string]string{"f": "1\n"})
+		e.set(repo, "refs/heads/main", format.ID{}, a)
+		old := e.copyDir(repo)
+
+		e.exec(`UPDATE homes SET epoch = epoch + 2`)
+		e.must(e.c.DropForeign(bg))
+		if !absent(old) {
+			t.Fatal("the old directory stays")
+		}
+		b := e.commit(repo, "b", map[string]string{"f": "2\n"}, a)
+		release, err := e.c.Bring(bg, repo, false, b)
+		e.must(err)
+		if release != nil {
+			release()
 		}
 	})
 }
