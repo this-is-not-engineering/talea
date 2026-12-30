@@ -188,7 +188,7 @@ func minioBin() (string, error) {
 			return p, nil
 		}
 	}
-	return "", errors.New("minio is not in PATH or in the bin directory of GOPATH")
+	return "", errors.New("minio is not in PATH or in the bin directory of GOPATH; if GOBIN is set, add it to PATH")
 }
 
 // Env is what another program needs to reach the server.
@@ -253,7 +253,8 @@ func (s *S3) get(key, version string) []byte {
 		data, err = io.ReadAll(o)
 	}
 	if err != nil {
-		if minio.ToErrorResponse(err).Code != "NoSuchKey" {
+		// Gone since the list named it: no data, no fault.
+		if c := minio.ToErrorResponse(err).Code; c != "NoSuchKey" && c != "NoSuchVersion" {
 			s.t.Error("MinIO:", err)
 		}
 		return nil

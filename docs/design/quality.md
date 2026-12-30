@@ -8,7 +8,7 @@ The tests of each part stay in the file of that part. This file does not repeat 
 
 | Decision | Why | Alternative refused |
 |---|---|---|
-| Plain `go test ./...` with the standard library | One command for people, agents and CI. The tests need `git` and the PostgreSQL programs, and no service that somebody must start first. | *A test framework:* nothing here needs one. *A container for each database:* it needs a container engine in every sandbox. |
+| Plain `go test ./...` with the standard library | One command for people, agents and CI. The tests need `git`, the PostgreSQL programs and MinIO, and no service that somebody must start first. | *A test framework:* nothing here needs one. *A container for each database:* it needs a container engine in every sandbox. |
 | The test starts a PostgreSQL of its own from the installed programs | 0.8 s at the start, then 0.05 s for each fresh database, also as root `[P]` | The module `embedded-postgres`. It downloads the same programs from a third place, and is one more dependency. |
 | A missing PostgreSQL or a too old git is a **failure**, not a skip | A skipped half of the suite looks green. | `t.Skip` |
 | The test program is also `tal`: it starts itself as the server, and git starts it as the hook | The tests kill a real process and use the real `main`. No second build is needed `[P]`. | A server inside the test process. It cannot be killed. |
@@ -682,6 +682,7 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+      - run: go install github.com/minio/minio@RELEASE.2025-10-15T17-29-55Z
       - run: test -z "$(gofmt -l .)"
       - run: go mod tidy -diff
       - run: go generate ./... && git diff --exit-code
@@ -704,6 +705,7 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+      - run: go install github.com/minio/minio@RELEASE.2025-10-15T17-29-55Z
       - run: CGO_ENABLED=0 go test -count=1 ./...
 
   # Every night and for every release: the public repositories, long fuzzing, the newest git.
@@ -718,6 +720,7 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+      - run: go install github.com/minio/minio@RELEASE.2025-10-15T17-29-55Z
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/repos
