@@ -5,6 +5,7 @@ package store
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/binary"
@@ -252,6 +253,67 @@ func difference(old, new []byte) []edit {
 	return []edit{{At: a, Len: len(old) - a - b, New: new[a : len(new)-b]}}
 }
 
+// lineEdits turns old into new with one edit for each place that differs. The
+// record stays after later removals, so it must not copy what a line keeps: a
+// later one may take that out.
+func lineEdits(ns needles, old, new []byte) []edit {
+	if e := ns.edits(old); bytes.Equal(apply(old, e), new) {
+		return e
+	}
+	o, n := slices.Collect(bytes.Lines(old)), slices.Collect(bytes.Lines(new))
+	if len(o) != len(n) {
+		return difference(old, new)
+	}
+	var out []edit
+	at := 0
+	for i := range o {
+		if !bytes.Equal(o[i], n[i]) {
+			e := ns.edits(o[i])
+			if !bytes.Equal(apply(o[i], e), n[i]) {
+				e = difference(o[i], n[i])
+			}
+			for _, x := range e {
+				x.At += at
+				out = append(out, x)
+			}
+		}
+		at += len(o[i])
+	}
+	return out
+}
+
+// tailEdits are the edits for a changeset or tag tail, from its plain form. The
+// header and the message are compared apart: a masked text of several lines
+// does not move the lines of the header.
+func tailEdits(ns needles, old, new []byte, tag bool) []edit {
+	dup := headerLine(new, "x-duplicate")
+	old, new = plainTail(old, tag), plainTail(new, tag)
+	oh, om, ok := bytes.Cut(old, []byte("\n\n"))
+	nh, nm, also := bytes.Cut(new, []byte("\n\n"))
+	var out []edit
+	if e := ns.edits(old); bytes.Equal(apply(old, e), new) {
+		out = e
+	} else if ok && also {
+		out = lineEdits(ns, oh, nh)
+		for _, x := range lineEdits(ns, om, nm) {
+			x.At += len(oh) + 2
+			out = append(out, x)
+		}
+	} else {
+		out = lineEdits(ns, old, new)
+	}
+	if dup == nil {
+		return out
+	}
+	// It goes back as the last header, as the first run had it.
+	end := len(old)
+	if ok {
+		end = len(oh) + 1
+	}
+	i, _ := slices.BinarySearchFunc(out, end+1, func(e edit, at int) int { return cmp.Compare(e.At, at) })
+	return slices.Insert(out, i, edit{At: end, New: append(bytes.TrimSuffix(dup, []byte{'\n'}), '\n')})
+}
+
 // RemovalWriteFile writes the file for a restore, outside the database, before
 // anything changes. A file that is there stays as it is.
 func (s *Store) RemovalWriteFile(ctx context.Context, id format.RowID) error {
@@ -300,11 +362,14 @@ func (s *Store) RemovalWriteFile(ctx context.Context, id format.RowID) error {
 		if err != nil {
 			return err
 		}
-		edits := j.ns.edits(old)
-		if !bytes.Equal(apply(old, edits), new) {
-			edits = difference(old, new)
+		switch {
+		case t.kind == "content":
+			f.Edits[t.id.String()] = lineEdits(j.ns, old, new)
+		case !bytes.Equal(old, new):
+			// An entry drops the signature when the edits run; a tail that
+			// stays whole has none.
+			f.Edits[t.id.String()] = tailEdits(j.ns, old, new, t.kind == "tag")
 		}
-		f.Edits[t.id.String()] = edits
 	}
 	if f.Dropped, err = s.dropped(ctx, j); err != nil {
 		return err
@@ -434,15 +499,26 @@ const (
 	heldSearch = 2 * time.Second
 )
 
+// searchEach is searchFile for each content, searchers of them at once.
+func (s *Store) searchEach(ctx context.Context, ns needles, list []*Content) ([]int, []error) {
+	at, errs := make([]int, len(list)), make([]error, len(list))
+	free := make(chan struct{}, searchers)
+	var wg sync.WaitGroup
+	for i, c := range list {
+		free <- struct{}{}
+		wg.Go(func() {
+			at[i], errs[i] = s.searchFile(ctx, c, ns)
+			<-free
+		})
+	}
+	wg.Wait()
+	return at, errs
+}
+
 // searchAll says whether one of the contents holds a needle.
 func (s *Store) searchAll(ctx context.Context, ns needles, list []*Content) (bool, error) {
 	for part := range slices.Chunk(list, searchers) {
-		at, errs := make([]int, len(part)), make([]error, len(part))
-		var wg sync.WaitGroup
-		for i, c := range part {
-			wg.Go(func() { at[i], errs[i] = s.searchFile(ctx, c, ns) })
-		}
-		wg.Wait()
+		at, errs := s.searchEach(ctx, ns, part)
 		if err := errors.Join(errs...); err != nil {
 			return false, err
 		}

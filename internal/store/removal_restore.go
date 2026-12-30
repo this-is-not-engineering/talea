@@ -108,7 +108,7 @@ func (s *Store) restore(ctx context.Context, records []RemovalRecord) error {
 	if err != nil {
 		return err
 	}
-	req := &request{Edits: f.Edits}
+	req := &request{}
 	for _, p := range f.Restore {
 		p.Key = key[:]
 		req.Prints = append(req.Prints, p)
@@ -186,6 +186,17 @@ func (s *Store) restore(ctx context.Context, records []RemovalRecord) error {
 				return err
 			}
 			repos = append(repos, repo)
+		}
+		// The modes come back first: else closeRepos would keep removing as the old
+		// mode, and the repository would stay closed.
+		old, err := removalRepos(ctx, tx, f.RemovalID)
+		if err != nil {
+			return err
+		}
+		for _, x := range old {
+			if err := s.openRepo(ctx, tx, f.RemovalID, x.repo); err != nil {
+				return err
+			}
 		}
 		if err := do(`DELETE FROM removal_repos WHERE removal_id=$1`, f.RemovalID[:]); err != nil {
 			return err

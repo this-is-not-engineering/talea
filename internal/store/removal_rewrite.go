@@ -9,9 +9,11 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"slices"
 	"strconv"
 
@@ -60,10 +62,36 @@ func edited(old []byte, edits []edit) []byte {
 	return apply(old, edits)
 }
 
-// restoredTail is the new tail that the record of a restore has, or nil.
-func (j *job) restoredTail(id format.ID, old []byte) []byte {
-	if edits, has := j.req.Edits[id.String()]; has {
-		return edited(old, edits)
+// plainTail is a tail without what a removal that ran before may have dropped
+// or added: after a restore it may have done so where the first run did not.
+func plainTail(tail []byte, tag bool) []byte {
+	if tag {
+		tail = format.CutTagSignature(tail)
+	}
+	return format.DropHeader(format.Unsigned(tail), "x-duplicate")
+}
+
+// recordedEdits gives the edits of the record of this removal. Only a removal
+// that runs again after a restore has one when its new values are chosen.
+func (s *Store) recordedEdits(ctx context.Context, id format.RowID) (map[string][]edit, error) {
+	b, err := s.readObject(ctx, "removals/"+id.String()+".json")
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var f RemovalRecord
+	if err := json.Unmarshal(b, &f); err != nil {
+		return nil, fmt.Errorf("%w: removals/%s: %w", format.ErrDamaged, id, err)
+	}
+	return f.Edits, nil
+}
+
+// restoredTail is the new tail that the edits of a record give, or nil.
+func restoredTail(recorded map[string][]edit, id format.ID, old []byte, tag bool) []byte {
+	if edits, has := recorded[id.String()]; has {
+		return edited(plainTail(old, tag), edits)
 	}
 	return nil
 }
@@ -76,6 +104,10 @@ func (s *Store) replacements(ctx context.Context, j *job) (targetSet, error) {
 		return nil, err
 	}
 	tags, err := poolTags(ctx, s.db.Read, j.pool)
+	if err != nil {
+		return nil, err
+	}
+	recorded, err := s.recordedEdits(ctx, j.id)
 	if err != nil {
 		return nil, err
 	}
@@ -100,7 +132,7 @@ func (s *Store) replacements(ctx context.Context, j *job) (targetSet, error) {
 			if err != nil {
 				return nil, err
 			}
-			if b := j.restoredTail(t.id, old); b != nil {
+			if b := restoredTail(recorded, t.id, old, t.kind == "tag"); b != nil {
 				value = b
 			} else if whole {
 				value = erasedTail(old, nil, newToken())
@@ -115,7 +147,7 @@ func (s *Store) replacements(ctx context.Context, j *job) (targetSet, error) {
 			if err != nil {
 				return nil, err
 			}
-			if b := j.restoredTail(t.id, old); b != nil {
+			if b := restoredTail(recorded, t.id, old, t.kind == "tag"); b != nil {
 				value = b
 			} else if whole {
 				value = erasedTail(old, j.ns.replace(headerLine(old, "tag")), newToken())
