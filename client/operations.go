@@ -649,6 +649,8 @@ type ChangesetCreateInput struct {
 	Replaces string `json:"replaces,omitempty"`
 	// whole seconds since 1970, default now; the same call with the same time gives the same changeset
 	Time *int64 `json:"time,omitempty"`
+	// Root asks for a changeset without a parent, with a nil ParentID.
+	Root bool `json:"-"`
 }
 
 type ChangesetCreateOutput struct {
@@ -1663,11 +1665,12 @@ type SSHKey struct {
 }
 
 type SSHKeyAddInput struct {
-	PublicKey string      `json:"public_key"`
-	Scope     []ScopeItem `json:"scope,omitzero"`
-	Label     string      `json:"label"`
-	Seconds   int64       `json:"seconds"`
-	Proof     string      `json:"proof"`
+	PublicKey string `json:"public_key"`
+	// narrows the key; without it the key may do all that the token which adds it may
+	Scope   []ScopeItem `json:"scope,omitzero"`
+	Label   string      `json:"label"`
+	Seconds int64       `json:"seconds"`
+	Proof   string      `json:"proof"`
 }
 
 type SSHKeyAdded struct {

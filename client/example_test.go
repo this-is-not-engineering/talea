@@ -22,9 +22,9 @@ func Example() {
 	if _, err := c.RepoCreate(ctx, client.RepoCreateInput{Repo: repo}); err != nil {
 		log.Fatal(err)
 	}
-	// A changeset is a draft: no branch has it yet. ParentID nil: the first one.
+	// A changeset is a draft: no branch has it yet. Root: the first one.
 	text := "# Hello\n"
-	draft, err := c.ChangesetCreate(ctx, client.ChangesetCreateInput{Repo: repo, Message: "Add the README",
+	draft, err := c.ChangesetCreate(ctx, client.ChangesetCreateInput{Repo: repo, Message: "Add the README", Root: true,
 		Changes: []client.FileChange{{Path: "README.md", Text: &text}}})
 	if err != nil {
 		log.Fatal(err)

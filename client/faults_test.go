@@ -4,6 +4,7 @@ package client_test
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -34,7 +35,7 @@ func TestInputIsUTF8(t *testing.T) {
 	ctx := context.Background()
 	latin1, markup := "caf\xe9\n", "<a>&</a>"
 	for _, change := range []client.FileChange{{Path: "a.txt", Text: &latin1}, {Path: "n\xe9.txt", Text: &markup}} {
-		_, err := c.ChangesetCreate(ctx, client.ChangesetCreateInput{Repo: "ana/app", Message: "m", Changes: []client.FileChange{change}})
+		_, err := c.ChangesetCreate(ctx, client.ChangesetCreateInput{Repo: "ana/app", Message: "m", Root: true, Changes: []client.FileChange{change}})
 		if err == nil || !strings.Contains(err.Error(), "UTF-8") {
 			t.Error(change.Path, err)
 		}
@@ -123,6 +124,42 @@ func TestContentIsFreeAfterUpload(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 	if n := content.reads.Load(); n != read {
 		t.Error("read on after the return:", n-read)
+	}
+}
+
+// The server answers before the body ends, and the end of the answer comes
+// later, as a refusal behind a proxy does.
+func TestAnswerInTwoFlushes(t *testing.T) {
+	const answer = `{"error":{"code":"too_large","message":"too large"},"content_id":"9b1c"}`
+	for _, two := range []bool{false, true} {
+		for _, status := range []int{http.StatusOK, http.StatusServiceUnavailable} {
+			s := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.NewResponseController(w).EnableFullDuplex() // HTTP/2 needs none
+				r.Body.Read(make([]byte, 1))                     // else no 100 and no body
+				w.WriteHeader(status)
+				io.WriteString(w, answer[:10])
+				w.(http.Flusher).Flush()
+				time.Sleep(50 * time.Millisecond)
+				io.WriteString(w, answer[10:])
+			}))
+			s.EnableHTTP2 = two
+			if two {
+				s.StartTLS()
+			} else {
+				s.Start()
+			}
+			t.Cleanup(s.Close)
+			c := must[*client.Client](t)(client.New(s.URL, "made-up"))
+			c.Transport = s.Client().Transport
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+			out, err := c.Upload(ctx, "ana/app", 1<<30, &slow{})
+			var refusal *client.Error
+			if status == http.StatusOK && (err != nil || out.ContentID != "9b1c") ||
+				status != http.StatusOK && (!errors.As(err, &refusal) || refusal.Code != client.CodeTooLarge) {
+				t.Error("HTTP/2", two, status, out, err)
+			}
+		}
 	}
 }
 

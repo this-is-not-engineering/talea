@@ -117,18 +117,17 @@ func (c *Client) put(ctx context.Context, repo, route string, size int64, conten
 		// A refused upload sends no bytes.
 		r.Header.Set("Expect", "100-continue")
 	})
-	// The transport can still run when the answer is there. The content is the
-	// caller's again only after this.
+	// First the whole answer: an end of the body while it comes makes the
+	// transport close the connection, and the answer is lost.
+	var data []byte
+	if err == nil {
+		data, err = Answer(res)
+	}
+	// The transport can still run now. The content is the caller's again only
+	// after this.
 	if long := sent.stop(); errors.Is(long, errLonger) {
-		if res != nil {
-			res.Body.Close()
-		}
 		return long
 	}
-	if err != nil {
-		return err
-	}
-	data, err := Answer(res)
 	if err != nil {
 		return err
 	}

@@ -61,8 +61,9 @@ var said = map[string]string{"RepoSetInput.ForkedFrom": "only null is valid: it 
 
 // added are fields that only this package has (client.go, check).
 var added = map[string]string{
-	"TokenCreateInput": "// FullScope asks for a token without limits, with a nil Scope.\nFullScope bool `json:\"-\"`\n",
-	"RefSetInput":      "// Delete asks to delete the ref, with a nil To.\nDelete bool `json:\"-\"`\n",
+	"ChangesetCreateInput": "// Root asks for a changeset without a parent, with a nil ParentID.\nRoot bool `json:\"-\"`\n",
+	"TokenCreateInput":     "// FullScope asks for a token without limits, with a nil Scope.\nFullScope bool `json:\"-\"`\n",
+	"RefSetInput":          "// Delete asks to delete the ref, with a nil To.\nDelete bool `json:\"-\"`\n",
 }
 
 var initials = map[string]string{"id": "ID", "lfs": "LFS", "ssh": "SSH"}
