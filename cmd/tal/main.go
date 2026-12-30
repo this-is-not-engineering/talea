@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 
 	"github.com/this-is-not-engineering/talea/internal/db"
@@ -31,6 +32,7 @@ On the machine of the server, each with [--config file]:
   restore <dir>
   verify [--rebuild]
   db restored
+  db copy --to <database>      sqlite or a postgres:// URL, as in "database"
   contents copy --to <file>    the file holds the wanted value of "contents"
 
 Sign in at the identity provider of a server (or set TAL_TOKEN):
@@ -167,7 +169,7 @@ func run(ctx context.Context, args []string) error {
 		name, rest = name+" "+rest[0], rest[1:]
 	}
 	switch name {
-	case "serve", "admin init", "admin key-new", "admin key-revoke", "backup", "restore", "verify", "db restored", "contents copy":
+	case "serve", "admin init", "admin key-new", "admin key-revoke", "backup", "restore", "verify", "db restored", "db copy", "contents copy":
 		return local(ctx, name, rest)
 	case "upload":
 		return upload(ctx, rest)
@@ -264,7 +266,7 @@ func local(ctx context.Context, name string, args []string) error {
 		account = c.String("name", "", "")
 	case "verify":
 		rebuild = c.Bool("rebuild", false, "")
-	case "contents copy":
+	case "db copy", "contents copy":
 		to = c.String("to", "", "")
 	case "backup", "restore", "admin key-revoke":
 		want = 1
@@ -276,7 +278,7 @@ func local(ctx context.Context, name string, args []string) error {
 		return fmt.Errorf("%w: admin init needs --name", errUsage)
 	}
 	if to != nil && *to == "" {
-		return fmt.Errorf("%w: contents copy needs --to", errUsage)
+		return fmt.Errorf("%w: %s needs --to", errUsage, name)
 	}
 	cfg, err := server.Load(*config)
 	if err != nil {
@@ -333,7 +335,7 @@ func local(ctx context.Context, name string, args []string) error {
 		}
 		sum, err := store.Restore(ctx, cfg.DSN(), cfg.DataDir, bucket, c.arg(0), printFault)
 		return verified(sum, err)
-	case "db restored":
+	case "db copy", "db restored":
 		lock, err := server.Lock(cfg.DataDir, 0)
 		if err != nil {
 			return err
@@ -358,6 +360,8 @@ func local(ctx context.Context, name string, args []string) error {
 	switch name {
 	case "contents copy":
 		return copyContents(ctx, cfg, s, *to)
+	case "db copy":
+		return copyDatabase(ctx, cfg, d, *to)
 	case "backup":
 		path, err := s.Backup(ctx, cfg.DSN(), c.arg(0))
 		if err != nil {
@@ -384,6 +388,20 @@ func local(ctx context.Context, name string, args []string) error {
 	default: // db restored
 		return s.DBRestored(ctx)
 	}
+}
+
+// copyDatabase is tal db copy: to is the wanted value of the setting database.
+func copyDatabase(ctx context.Context, cfg *server.Config, d *db.DB, to string) error {
+	wanted := *cfg
+	wanted.Database = to
+	if to != "sqlite" && !strings.HasPrefix(to, "postgres://") && !strings.HasPrefix(to, "postgresql://") {
+		return fmt.Errorf(`%w: --to is sqlite or a postgres:// URL`, errUsage)
+	}
+	if err := store.CopyDatabase(ctx, d, wanted.DSN()); err != nil {
+		return err
+	}
+	fmt.Fprintln(os.Stderr, "The database is copied. Set \"database\" and start the server.")
+	return nil
 }
 
 // copyContents is tal contents copy: the file at to holds the value of the
