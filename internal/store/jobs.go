@@ -255,7 +255,7 @@ func (s *Store) Work(ctx context.Context, j *Job) (time.Duration, error) {
 		}
 		return 10 * time.Minute, err
 	case "collect":
-		return Once, s.collectJob(ctx, j)
+		return s.collectJob(ctx, j)
 	case "unlink":
 		return Once, s.unlink(ctx, j)
 	case "objects_sweep":

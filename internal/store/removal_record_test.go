@@ -34,6 +34,8 @@ func restoredStore(t *testing.T, s *Store, dsn, backup string) *Store {
 		t.Error("tal restore counts", sum.Faults, "faults")
 	}
 	if s.bucket == nil {
+		// The newest records, also over those that the backup held.
+		must(t, os.RemoveAll(filepath.Join(dir, "removals")))
 		must(t, os.CopyFS(filepath.Join(dir, "removals"), os.DirFS(filepath.Join(s.dir, "removals"))))
 	}
 	d, err := db.Open(ctx, to)

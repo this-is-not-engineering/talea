@@ -206,6 +206,7 @@ type RemovalRecord struct {
 	StartedAt    int64             `json:"started_at"`
 	Repositories []format.RowID    `json:"repositories"`
 	Targets      []fileTarget      `json:"targets"`
+	Erase        []format.ID       `json:"erase,omitempty"` // of them, those that are replaced whole
 	Prints       []filePrint       `json:"prints"`
 	Edits        map[string][]edit `json:"edits"` // by target id: content and tail
 	Restore      []restorePrint    `json:"restore_prints"`
@@ -312,16 +313,19 @@ func tailEdits(ns needles, old, new []byte, tag bool) []edit {
 	} else {
 		out = lineEdits(ns, old, new)
 	}
-	if dup == nil {
-		return out
+	if dup != nil {
+		// It goes back as the last header, as the first run had it.
+		end := len(old)
+		if ok {
+			end = len(oh) + 1
+		}
+		i, _ := slices.BinarySearchFunc(out, end+1, func(e edit, at int) int { return cmp.Compare(e.At, at) })
+		out = slices.Insert(out, i, edit{At: end, New: append(bytes.TrimSuffix(dup, []byte{'\n'}), '\n')})
 	}
-	// It goes back as the last header, as the first run had it.
-	end := len(old)
-	if ok {
-		end = len(oh) + 1
+	for i := range out {
+		out[i].Of = len(old)
 	}
-	i, _ := slices.BinarySearchFunc(out, end+1, func(e edit, at int) int { return cmp.Compare(e.At, at) })
-	return slices.Insert(out, i, edit{At: end, New: append(bytes.TrimSuffix(dup, []byte{'\n'}), '\n')})
+	return out
 }
 
 // RemovalWriteFile writes the file for a restore, outside the database, before
@@ -337,7 +341,8 @@ func (s *Store) RemovalWriteFile(ctx context.Context, id format.RowID) error {
 		return err
 	}
 	f := RemovalRecord{RemovalID: j.id, CaseID: j.caseID, Pool: j.pool, Repo: j.repo, WholeRepo: j.whole,
-		CreatedBy: j.createdBy, CreatedAt: j.createdAt, StartedAt: j.startedAt.Int64, Edits: map[string][]edit{}, Took: j.req.Took}
+		CreatedBy: j.createdBy, CreatedAt: j.createdAt, StartedAt: j.startedAt.Int64, Edits: map[string][]edit{},
+		Took: j.req.Took, Erase: j.req.Erase}
 	repos, err := removalRepos(ctx, s.db.Read, id)
 	if err != nil {
 		return err

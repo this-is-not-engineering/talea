@@ -399,7 +399,7 @@ For an expired upload: lock the pool, delete the row, and call `collect` with it
 5. Delete each content, remembered or given, that has no row in `changeset_files`, `uploads` or `lfs_objects`.
 6. Put the names of the files into a job `unlink`, `run_after` in 14 days, payload `{"pool": "…", "names": […]}`, at most 1,000 names.
 
-The delete of the `collect` job is in the same transaction as its work. If the pool has no repository and no other `collect` job then, delete its `git_trees` and `snapshots`, and the pool.
+The delete of the `collect` job is in the same transaction as its work. If the pool has no repository and no other `collect` job then, delete its `git_trees` and `snapshots`, and the pool. Like `expire`, the job leaves a pool alone while a removal in it is `blocked` or `running`, and tries again a minute later: a changeset that it would take can have a new form that the removal has yet to switch to.
 
 **Why a create is safe against this.** A create inserts a row that points to a content, tree or parent. If the collector deletes it first, the insert finds no target and gets a foreign key error, and the create runs again: it writes the content again, or answers `not_found` for the parent. If the create is first, the delete gets the error and the collector runs again.
 
