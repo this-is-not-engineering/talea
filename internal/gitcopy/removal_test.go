@@ -570,3 +570,63 @@ func TestRemovalArrivesInRound(t *testing.T) {
 		})
 	}
 }
+
+// A push of the same rewrite, by git, after the new copy is built: the removal
+// takes another id and brings the copy to it.
+func TestRemovalSameRewritePushed(t *testing.T) {
+	eachServed(t, func(t *testing.T, e *served) {
+		const secret = "pw-4711-abc"
+		app := e.repo("ana/app")
+		e.set(app, "refs/heads/main", format.ID{}, e.commit(app, "clean", map[string]string{"f": "1\n"}))
+		_, err := e.s.RepoFork(bg, e.ana, e.server, store.RepoForkInput{Repo: "ana/app", To: "ana/fork"})
+		e.must(err)
+		e.forkJobs("base", "git_copy")
+		e.must(e.c.Hooks())
+		dir := t.TempDir()
+		trimmed(t, dir, "clone", "--quiet", e.url("ana/app"), "was")
+		was := dir + "/was"
+		// Fixed name and time: the same file and message give the same commit.
+		write := func(text string) {
+			e.must(os.WriteFile(filepath.Join(was, "s.env"), []byte("S="+text+"\n"), 0o600))
+			trimmed(t, was, "add", "s.env")
+			trimmed(t, was, "commit", "--quiet", "-m", "settings")
+		}
+		write(secret)
+		trimmed(t, was, "push", "--quiet", "origin", "HEAD:main")
+		id := e.block(secret)
+		e.startRemoval(id)
+		same := ""
+		fault.Hook = func(point string) {
+			if point != "removal.copies" || same != "" {
+				return
+			}
+			trimmed(t, was, "checkout", "--quiet", "-b", "again", "HEAD^")
+			write("***REMOVED***")
+			same = trimmed(t, was, "rev-parse", "HEAD")
+			trimmed(t, was, "push", "--quiet", e.url("ana/fork"), "HEAD:again")
+		}
+		defer func() { fault.Hook = nil }()
+		e.removalJobs()
+		if same == "" {
+			t.Fatal("the point was not reached")
+		}
+		e.removalDone(id)
+		trimmed(t, dir, "clone", "--quiet", e.url("ana/app"), "now")
+		raw := trimmed(t, dir+"/now", "cat-file", "commit", "origin/main")
+		if !strings.Contains(raw, "\nx-duplicate 1\n") || trimmed(t, dir+"/now", "show", "origin/main:s.env") != "S=***REMOVED***" {
+			t.Error("the commit of the source:", raw)
+		}
+		trimmed(t, dir, "clone", "--quiet", e.url("ana/fork"), "fork")
+		if got := trimmed(t, dir+"/fork", "rev-parse", "origin/again"); got != same {
+			t.Error("the pushed commit:", got, same)
+		}
+		faults, err := NoRetired(bg, e.s, e.c.DataDir, func(f store.Fault) { t.Error(f) })
+		e.must(err)
+		if found, _ := e.checkCopies(true); faults != 0 || len(found) != 0 {
+			t.Error("tal verify:", faults, found)
+		}
+		if found := holding(t, e.c.DataDir, secret); len(found) > 0 {
+			t.Error("the text is still in", found)
+		}
+	})
+}
