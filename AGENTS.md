@@ -31,7 +31,7 @@ Change them only when asked. The list is at the end of `docs/proposal.md`.
 
 ## Working here
 
-- Code: `internal/` and `cmd/tal`, packages as in the table "Packages and the order of work" of `docs/design/quality.md`. A package imports only those above it in that table. Test with `go test ./...`; it needs `git` and the PostgreSQL programs, and starts its own PostgreSQL.
+- Code: `internal/` and `cmd/tal`, packages as in the table "Packages and the order of work" of `docs/design/quality.md`. A package imports only those above it in that table. Test with `go test ./...`; it needs `git`, the PostgreSQL programs and MinIO, and starts its own PostgreSQL and MinIO.
 - To change the design, use the skill `change-design`. One decision usually stands in several files.
 - After a change to `schema.sql` or to the rules for `tal verify`: `docs/design/schema-test/run.sh`. It starts its own PostgreSQL and takes about 70 seconds.
 - Save research as a file in `docs/research/` and add it to the table in its `README.md`.

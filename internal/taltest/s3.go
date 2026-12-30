@@ -353,7 +353,8 @@ var s3Codes = map[int]string{403: "AccessDenied", 409: "ConditionalRequestConfli
 	500: "InternalError", 501: "NotImplemented", 503: "SlowDown"}
 
 // Without compression the proxy passes on what the client and MinIO said.
-var s3Transport = &http.Transport{DisableCompression: true, MaxIdleConnsPerHost: 64}
+// MinIO closes the connection after it refuses a PUT, so none is used again.
+var s3Transport = &http.Transport{DisableCompression: true, DisableKeepAlives: true}
 
 // ServeHTTP is the proxy. It keeps the Host header, so MinIO checks the
 // signature that the client made.
