@@ -6,6 +6,7 @@ package store
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -855,8 +856,9 @@ func TestCollectWaitsForRemoval(t *testing.T) {
 func TestRestoreOfBackupDuringCopiesThenAnother(t *testing.T) {
 	quick(t)
 	for _, place := range []string{"disk", "bucket"} {
-		for _, phase := range []string{"copies", "hold"} {
-			t.Run(place+", "+phase, func(t *testing.T) {
+		for _, when := range []string{"copies", "hold", "copies, the later one blocked"} {
+			phase, blocked := strings.CutSuffix(when, ", the later one blocked")
+			t.Run(place+", "+when, func(t *testing.T) {
 				eachBackup(t, func(t *testing.T, s *Store, dsn string) {
 					if place == "bucket" {
 						inBucket(t, s)
@@ -868,11 +870,25 @@ func TestRestoreOfBackupDuringCopiesThenAnother(t *testing.T) {
 					must(t, s.RemovalRewrite(ctx, id))
 					must(t, s.RemovalWriteFile(ctx, id))
 					exec(t, s, `UPDATE removals SET phase=$1 WHERE removal_id=$2`, phase, id[:])
+					var later format.RowID
+					second := func() {
+						made, err := s.RemovalCreate(ctx, ana, RemovalCreateInput{Repo: "ana/app",
+							Literals: []RemovalLiteral{{Find: secondSecret}}})
+						must(t, err)
+						later = made.RemovalID
+					}
+					// Then the backup has a row for each file of a removal.
+					if blocked {
+						second()
+					}
 					backup, err := s.Backup(ctx, dsn, filepath.Join(t.TempDir(), "backups"))
 					must(t, err)
 					must(t, s.RemovalSwitch(ctx, id, nil))
 					ended(t, s, repo, id)
-					removed(t, s, repo, secondSecret)
+					if !blocked {
+						second()
+					}
+					finishRemoval(t, s, later)
 
 					again := restoredStore(t, s, dsn, backup)
 					ran(t, again, repo)
@@ -950,4 +966,197 @@ func TestRestoreOfTwoRequestsMixed(t *testing.T) {
 			})
 		})
 	}
+}
+
+// One file erases bytes at its path, which another repository has with only the
+// literal masked. After a restore each gets back what its own row made.
+func TestBucketRestoreOfSameBytesTwoWays(t *testing.T) {
+	quick(t)
+	const file = "hunter2 and the diagnosis of eve"
+	for _, order := range []string{"app first", "other first"} {
+		t.Run(order, func(t *testing.T) {
+			eachBackup(t, func(t *testing.T, s *Store, dsn string) {
+				inBucket(t, s)
+				repo := appRepo(t, s)
+				serverAdminAccount(t, s, ana)
+				head := commit(t, s, repo, "one", map[string]string{".env": file})
+				move(t, s, repo, main_, head)
+				other, err := s.RepoCreate(ctx, ana, format.RowID{}, RepoCreateInput{Repo: "ana/other"})
+				must(t, err)
+				there := commit(t, s, other.ID, "two", map[string]string{"b": file})
+				move(t, s, other.ID, main_, there)
+				backup, err := s.Backup(ctx, dsn, filepath.Join(t.TempDir(), "backups"))
+				must(t, err)
+				made, err := s.RemovalCreate(ctx, ana, RemovalCreateInput{Repo: "ana/app", AllPools: true,
+					Literals: []RemovalLiteral{{Find: "hunter2"}}, Files: []RemovalFile{{Path: ".env"}}})
+				must(t, err)
+				if len(made.Blocked) != 2 {
+					t.Fatalf("%+v", made)
+				}
+				if (made.Blocked[0].RemovalID == made.RemovalID) != (order == "app first") {
+					slices.Reverse(made.Blocked)
+				}
+				for _, b := range made.Blocked {
+					finishRemoval(t, s, b.RemovalID)
+				}
+				again := restoredStore(t, s, dsn, backup)
+				ran(t, again, repo)
+				for _, x := range []struct {
+					repo format.RowID
+					head format.ID
+					path string
+				}{{repo, head, ".env"}, {other.ID, there, "b"}} {
+					want := fileAt(t, s, poolID(t, s, x.repo), x.head, x.path)
+					if got := fileAt(t, again, poolID(t, again, x.repo), x.head, x.path); got != want {
+						t.Errorf("%s is %q, the removals made %q", x.path, got, want)
+					}
+				}
+				noTrace(t, again, "hunter2 ")
+				noFaults(t, again)
+			})
+		})
+	}
+}
+
+// The purge of the first run deletes the new content of an upload, which nothing
+// uses. A backup from before that names it: the removal that runs again still
+// ends.
+func TestBucketRestoreOfPurgedNewContent(t *testing.T) {
+	quick(t)
+	// From rewrite it runs again by itself, from copies only after a later one.
+	for _, phase := range []string{"rewrite", "copies"} {
+		t.Run(phase, func(t *testing.T) {
+			eachBackup(t, func(t *testing.T, s *Store, dsn string) {
+				inBucket(t, s)
+				repo := appRepo(t, s)
+				serverAdminAccount(t, s, ana)
+				move(t, s, repo, main_, commit(t, s, repo, "one", map[string]string{"a": "a"}))
+				uploaded(t, s, repo, bucketSecret)
+				made, err := s.RemovalCreate(ctx, ana, RemovalCreateInput{Repo: "ana/app",
+					Literals: []RemovalLiteral{{Find: bucketSecret}}})
+				must(t, err)
+				id := made.RemovalID
+				must(t, s.RemovalScan(ctx, id, nil))
+				startNow(t, s, id)
+				must(t, s.RemovalRewrite(ctx, id))
+				must(t, s.RemovalWriteFile(ctx, id))
+				exec(t, s, `UPDATE removals SET phase=$1 WHERE removal_id=$2`, phase, id[:])
+				backup, err := s.Backup(ctx, dsn, filepath.Join(t.TempDir(), "backups"))
+				must(t, err)
+				exec(t, s, `UPDATE removals SET phase='copies' WHERE removal_id=$1`, id[:])
+				must(t, s.RemovalSwitch(ctx, id, nil))
+				ended(t, s, repo, id)
+				if phase == "copies" {
+					// In another pool, so that it does not list the content itself.
+					other, err := s.RepoCreate(ctx, ana, format.RowID{}, RepoCreateInput{Repo: "ana/other"})
+					must(t, err)
+					move(t, s, other.ID, main_, commit(t, s, other.ID, "two", map[string]string{"b": "b"}))
+					made, err := s.RemovalCreate(ctx, ana, RemovalCreateInput{Repo: "ana/other",
+						Literals: []RemovalLiteral{{Find: secondSecret}}})
+					must(t, err)
+					finishRemoval(t, s, made.RemovalID)
+				}
+				// tal restore looks before the server has run the removal again.
+				again := restoredStore(t, s, dsn, backup, "content_bytes")
+				ran(t, again, repo)
+				noTrace(t, again, bucketSecret)
+				noFaults(t, again)
+			})
+		})
+	}
+}
+
+// One row of a removal ends and another request takes the other one over. After
+// a restore of a backup from before the split both run in one pool: the edits of
+// the second do not fit what the first masked, and the message is not erased.
+func TestRestoreOfTakenOverRow(t *testing.T) {
+	quick(t)
+	for _, order := range []string{"app first", "copy first"} {
+		t.Run(order, func(t *testing.T) {
+			eachBackup(t, func(t *testing.T, s *Store, dsn string) {
+				repo, copied, shared := forkedApp(t, s, "hunter2 was here")
+				backup, err := s.Backup(ctx, dsn, filepath.Join(t.TempDir(), "backups"))
+				must(t, err)
+				_, err = visibility(t, s, "ana/app", "private", copied.String())
+				must(t, err)
+				runJobs(t, s, "split_pool")
+				runJobs(t, s, "collect")
+				made, err := s.RemovalCreate(ctx, ana, RemovalCreateInput{Repo: "ana/app",
+					Literals: []RemovalLiteral{{Find: "hunter2"}}})
+				must(t, err)
+				if len(made.Blocked) != 2 {
+					t.Fatalf("%+v", made)
+				}
+				if (made.Blocked[0].RemovalID == made.RemovalID) != (order == "app first") {
+					slices.Reverse(made.Blocked)
+				}
+				finishRemoval(t, s, made.Blocked[0].RemovalID)
+				taken, err := s.RemovalCreate(ctx, ana, RemovalCreateInput{From: &made.Blocked[1].RemovalID})
+				must(t, err)
+				for _, b := range taken.Blocked {
+					finishRemoval(t, s, b.RemovalID)
+				}
+				again := restoredStore(t, s, dsn, backup)
+				ran(t, again, repo)
+				for _, r := range []format.RowID{repo, copied} {
+					want, err := s.ReadTail(ctx, r, poolID(t, s, r), shared)
+					must(t, err)
+					got, err := again.ReadTail(ctx, r, poolID(t, again, r), shared)
+					must(t, err)
+					if string(got) != string(want) {
+						t.Errorf("the message %q, the removals made %q", got, want)
+					}
+				}
+				noTrace(t, again, "hunter2 ")
+				noFaults(t, again)
+			})
+		})
+	}
+}
+
+// Edits that do not fit a tail erase it only if their file replaced it whole.
+func TestRestoredTailMisfit(t *testing.T) {
+	id := format.ID{1}
+	of := func(erased bool) RemovalRecord {
+		f := RemovalRecord{Edits: map[string][]edit{id.String(): {{Len: 1, Of: 999}}}}
+		if erased {
+			f.Erase = []format.ID{id}
+		}
+		return f
+	}
+	for _, erased := range []bool{false, true} {
+		for name, x := range map[string]struct {
+			own    RemovalRecord
+			others []RemovalRecord
+		}{"its own file": {own: of(erased)}, "another file": {others: []RemovalRecord{of(erased)}}} {
+			b, misfit := restoredTail(x.own, x.others, id, []byte("tree\n\ntext\n"), false)
+			if b != nil || misfit != erased {
+				t.Errorf("%s, erased %v: %q, misfit %v", name, erased, b, misfit)
+			}
+		}
+	}
+}
+
+// A file with paths gives a row in the same pool all its targets, also a content
+// that a repository there has, and after a row of another pool was read. A row
+// in another pool does not take that one.
+func TestRestoreTargetsOfSamePool(t *testing.T) {
+	eachStore(t, func(t *testing.T, s *Store) {
+		repo := appRepo(t, s)
+		move(t, s, repo, main_, commit(t, s, repo, "one", map[string]string{"f": "x"}))
+		other, err := s.RepoCreate(ctx, ana, format.RowID{}, RepoCreateInput{Repo: "ana/other"})
+		must(t, err)
+		x := sha256.Sum256([]byte("x"))
+		f := RemovalRecord{RemovalID: format.RowID{1}}
+		elsewhere := RemovalRecord{RemovalID: format.RowID{2}, Repositories: []format.RowID{other.ID}}
+		for where, want := range map[format.RowID]int{repo: 1, other.ID: 0} {
+			g := RemovalRecord{RemovalID: format.RowID{3}, Repositories: []format.RowID{where}, Paths: []restorePrint{{}},
+				Targets: []fileTarget{{Kind: "content", ID: x[:]}}}
+			got, err := s.withCase(ctx, poolID(t, s, repo), []RemovalRecord{f, elsewhere, g}, f)
+			must(t, err)
+			if len(got.Targets) != want {
+				t.Errorf("%d targets, want %d", len(got.Targets), want)
+			}
+		}
+	})
 }

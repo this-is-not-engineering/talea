@@ -14,6 +14,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -25,12 +26,20 @@ import (
 
 // restoredStore restores a backup, brings the newest removals/ along and opens
 // it, as an operator and then the server do.
-func restoredStore(t *testing.T, s *Store, dsn, backup string) *Store {
+// known names the rules of the faults that tal restore is known to report.
+func restoredStore(t *testing.T, s *Store, dsn, backup string, known ...string) *Store {
 	t.Helper()
 	dir, to := t.TempDir(), target(t, s, dsn)
-	sum, err := Restore(ctx, to, dir, s.bucket, backup, func(f Fault) { t.Error("tal restore reports", f) })
+	passed := 0
+	sum, err := Restore(ctx, to, dir, s.bucket, backup, func(f Fault) {
+		if slices.Contains(known, f.Rule) {
+			passed++
+		} else {
+			t.Error("tal restore reports", f)
+		}
+	})
 	must(t, err)
-	if sum.Faults != 0 {
+	if int(sum.Faults) != passed {
 		t.Error("tal restore counts", sum.Faults, "faults")
 	}
 	if s.bucket == nil {
