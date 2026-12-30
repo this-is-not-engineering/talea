@@ -8,7 +8,9 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"slices"
 	"strings"
@@ -161,7 +163,7 @@ func (s *Store) search(ctx context.Context, j *job, since int64) error {
 		after = j.p.Scanned
 	}
 	// What a row of this removal made is the new text, not a target.
-	made := map[format.ID]bool{}
+	made, taken := map[format.ID]bool{}, map[format.ID]bool{}
 	targets, err := removalTargets(ctx, s.db.Read, j.id)
 	if err != nil {
 		return err
@@ -169,6 +171,9 @@ func (s *Store) search(ctx context.Context, j *job, since int64) error {
 	for _, t := range targets {
 		if t.kind == "content" && len(t.replacement) == 32 {
 			made[format.ID(t.replacement)] = true
+		}
+		if t.kind == "content" || t.kind == "lfs" {
+			taken[t.id] = true
 		}
 	}
 	for len(j.ns) > 0 {
@@ -185,6 +190,10 @@ func (s *Store) search(ctx context.Context, j *job, since int64) error {
 				continue
 			}
 			found, err := s.searchFile(ctx, &c.Content, j.ns)
+			// A restore of a backup: the run before this one wiped the file.
+			if errors.Is(err, fs.ErrNotExist) && taken[c.ID] {
+				continue
+			}
 			if err != nil {
 				return err
 			}

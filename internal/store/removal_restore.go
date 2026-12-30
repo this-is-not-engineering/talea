@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"path"
@@ -188,6 +189,87 @@ func (s *Store) restore(ctx context.Context, f *RemovalRecord) error {
 	})
 }
 
+// newAgain stores the new content of a target whose old bytes are gone. The
+// record keeps its id, and the file that the removal stored is still there: the
+// purge only takes what holds the text. Without it the whole content is erased.
+func (s *Store) newAgain(ctx context.Context, pool, was format.RowID, replacement []byte) (*Content, error) {
+	store := func(b []byte) (*Content, error) {
+		c, err := s.writeFile(ctx, pool, bytes.NewReader(b), int64(len(b)), nil)
+		return c, disk(err)
+	}
+	if len(replacement) != len(format.ID{}) {
+		return store([]byte(wholeToken(newToken())))
+	}
+	id := format.ID(replacement)
+	// A split that the backup does not know stored it under the other pool.
+	for _, in := range []format.RowID{was, pool} {
+		var names []string
+		prefix := "contents/" + in.String() + "/"
+		if err := s.objects().List(ctx, prefix+id.String()[:2]+"/"+id.String()+".", func(object string, _ int64, _ time.Time) error {
+			names = append(names, strings.TrimPrefix(object, prefix))
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+		for _, name := range names {
+			b, err := s.readContent(ctx, &Content{pool: in, name: name})
+			if errors.Is(err, format.ErrDamaged) {
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			c, err := store(b)
+			if err != nil || c.ID == id {
+				return c, err
+			}
+		}
+	}
+	return store([]byte(wholeToken(newToken())))
+}
+
+func (s *Store) readContent(ctx context.Context, c *Content) ([]byte, error) {
+	f, err := s.stored(ctx, c)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	b, err := io.ReadAll(f)
+	if lost := f.lost(); lost != nil {
+		return nil, lost
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", format.ErrDamaged, err)
+	}
+	return b, nil
+}
+
+// lostContent tells what the backup has of a content: whether its row names a
+// file that is gone, and whether only LFS names it, whose bytes are never
+// rewritten. Without a row both are false.
+func (s *Store) lostContent(ctx context.Context, pool format.RowID, id format.ID) (lost, pointer bool, err error) {
+	c := Content{pool: pool, ID: id}
+	var only int
+	err = s.db.Read.QueryRowContext(ctx, `SELECT c.file_name,
+		CASE WHEN EXISTS (SELECT 1 FROM lfs_objects l WHERE l.pool_id=c.pool_id AND l.oid=c.content_id)
+		AND NOT EXISTS (SELECT 1 FROM changeset_files f WHERE f.pool_id=c.pool_id AND f.content_id=c.content_id) THEN 1 ELSE 0 END
+		FROM contents c WHERE c.pool_id=$1 AND c.content_id=$2`, pool[:], id[:]).Scan(&c.name, &only)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, false, nil
+	}
+	if err != nil {
+		return false, false, err
+	}
+	r, err := s.objects().Get(ctx, c.object(), 0, 1)
+	if err == nil {
+		r.Close()
+	}
+	if errors.Is(err, fs.ErrNotExist) {
+		return true, only != 0, nil
+	}
+	return false, only != 0, disk(err)
+}
+
 // restoreTargets makes the new values of the file again from what the backup
 // has, so that the commits get the same git ids.
 func (s *Store) restoreTargets(ctx context.Context, pool format.RowID, f *RemovalRecord) (out []removalTarget, contents []*Content, err error) {
@@ -201,15 +283,41 @@ func (s *Store) restoreTargets(ctx context.Context, pool format.RowID, f *Remova
 		}
 		return apply(old, edits)
 	}
-	for _, t := range f.Targets {
+	all := f.Targets
+	for _, id := range f.Dropped {
+		all = append(all, fileTarget{Kind: "dropped", ID: id})
+	}
+	for _, t := range all {
 		x := removalTarget{kind: t.Kind, id: format.ID(t.ID)}
 		edits, has := f.Edits[x.id.String()]
 		var old []byte
 		switch t.Kind {
 		case "name":
 			x.replacement = t.Replacement
-		case "content":
-			old, err = s.contentBytes(ctx, pool, x.id)
+		case "content", "dropped":
+			lost, pointer, err := s.lostContent(ctx, pool, x.id)
+			if err != nil {
+				return nil, nil, err
+			}
+			// A dropped file that is still there is as any other.
+			if t.Kind == "dropped" && !lost {
+				continue
+			}
+			x.kind = "content"
+			switch {
+			case pointer:
+				x.kind = "lfs"
+			case lost: // the removal wiped it
+				c, err := s.newAgain(ctx, pool, f.Pool, t.Replacement)
+				if err != nil {
+					return nil, nil, err
+				}
+				contents, x.replacement = append(contents, c), c.ID[:]
+			default:
+				if old, err = s.contentBytes(ctx, pool, x.id); err != nil && !errors.Is(err, sql.ErrNoRows) {
+					return nil, nil, err
+				}
+			}
 		case "tail":
 			old, err = s.readText(ctx, "changeset", `SELECT tail FROM changesets WHERE pool_id=$1 AND changeset_id=$2`, pool, x.id)
 		case "tag":

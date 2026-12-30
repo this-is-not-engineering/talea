@@ -401,6 +401,10 @@ func (c *Copies) lfsPut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	body := &sent{r: &patient{r.Body, rc}}
+	// git-lfs gives up on a silent server, also while the object goes to a
+	// bucket. The work goes on, so that its next batch finds the object. A body
+	// that ends early fails it all the same, and the bucket has its own limits.
+	ctx = context.WithoutCancel(ctx)
 	cleanup, err := c.Store.PutObject(ctx, repo.Access.ID, caller.Principal, oid, body, size)
 	switch {
 	case body.err != nil, errors.Is(err, format.ErrInvalid):

@@ -552,7 +552,7 @@ The disk of the test machine does not wait for its own cache (`nobarrier`). On a
 - **What was removed does not come back.** `RefuseRemoved` runs in every create and upload, and once more under the lock of the pool if a removal began meanwhile. A split takes the block list along.
 - **SHA-1 collisions.** The unique git ids keep the first file. The second gets `invalid`.
 - **Limits** on uploads and drafts belong to the access part. Without them one account can fill the disk for 14 days.
-- **The file of a deleted content stays on disk for 14 days.** Nobody can read it through the server, because it has no row. A removal of a secret must not wait: it deletes the files at once, and runs the waiting `unlink` jobs of the pool.
+- **The file of a deleted content stays on disk for 14 days.** Nobody can read it through the server, because it has no row. A removal of a secret must not wait: it deletes at once the files that hold the text, also those that wait for a job `unlink` (`removal.md`, "`purge`").
 
 ## Left out
 

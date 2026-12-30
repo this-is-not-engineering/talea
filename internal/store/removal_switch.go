@@ -204,6 +204,8 @@ type RemovalRecord struct {
 	Edits        map[string][]edit `json:"edits"` // by target id: content and tail
 	Restore      []restorePrint    `json:"restore_prints"`
 	Paths        []restorePrint    `json:"restore_paths"`
+	// Contents without a row whose files the removal deletes, targets aside.
+	Dropped [][]byte `json:"dropped,omitempty"`
 }
 
 type fileTarget struct {
@@ -302,6 +304,9 @@ func (s *Store) RemovalWriteFile(ctx context.Context, id format.RowID) error {
 		}
 		f.Edits[t.id.String()] = edits
 	}
+	if f.Dropped, err = s.dropped(ctx, j); err != nil {
+		return err
+	}
 	err = each(ctx, s.db.Read, func(rows *sql.Rows) error {
 		var p filePrint
 		var roll []byte
@@ -341,6 +346,64 @@ func (s *Store) RemovalWriteFile(ctx context.Context, id format.RowID) error {
 	return disk(s.writeObject(ctx, object, b))
 }
 
+// dropped gives the contents without a row whose files the purge deletes,
+// because the collector dropped them: the scan does not see them, so they are
+// no targets. A backup from before names them, and its restore must know that
+// their bytes are gone.
+func (s *Store) dropped(ctx context.Context, j *job) (out [][]byte, err error) {
+	targets, _, err := s.targetSet(ctx, s.db.Read, j.id)
+	if err != nil {
+		return nil, err
+	}
+	seen := map[format.ID]bool{}
+	add := func(c Content, held bool) {
+		if held && !seen[c.ID] && !targets.removes(c.ID) {
+			seen[c.ID] = true
+			out = append(out, slices.Clone(c.ID[:]))
+		}
+	}
+	// It picks no version: wipeDeleted only walks here.
+	look := func(object string, open func() (io.ReadCloser, error)) (bool, error) {
+		c, ok := fileContent(object)
+		if !ok {
+			return false, nil
+		}
+		held := j.everyDropped()
+		if !held {
+			held, err = s.holdsRemoved(j, targets, &c, open)
+		}
+		add(c, held)
+		return false, err
+	}
+	found, err := s.rowless(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, f := range found {
+		if f.pool != j.pool.String() {
+			continue
+		}
+		c, ok := fileContent("contents/" + f.pool + "/" + f.name)
+		if !ok {
+			continue
+		}
+		held := f.unlinked && j.everyDropped()
+		if !held {
+			held, err = s.holdsRemoved(j, targets, &c, func() (io.ReadCloser, error) {
+				return s.objects().Get(ctx, c.object(), 0, -1)
+			})
+			if err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return nil, err
+			}
+		}
+		add(c, held)
+	}
+	if s.bucket != nil {
+		err = s.bucket.wipeDeleted(ctx, "contents/"+j.pool.String()+"/", look)
+	}
+	return out, err
+}
+
 func (s *Store) writeAtomic(path string, b []byte) error {
 	if err := s.mkdir(filepath.Dir(path)); err != nil {
 		return err
@@ -358,6 +421,34 @@ func (s *Store) writeAtomic(path string, b []byte) error {
 		return err
 	}
 	return syncDir(filepath.Dir(path))
+}
+
+// searchSince searches the contents that came after the round. The pool is not
+// held: a download may take long, and in the transaction of the switch it kept
+// writers waiting and ran into the idle limit of the database.
+func (s *Store) searchSince(ctx context.Context, j *job, since int64) (bool, error) {
+	var after []byte
+	for len(j.ns) > 0 {
+		batch, err := s.contentsSince(ctx, j.pool, since, after, scanStep)
+		if err != nil {
+			return false, err
+		}
+		for _, c := range batch {
+			after = c.ID[:]
+			if j.seen[c.ID] {
+				continue
+			}
+			at, err := s.searchFile(ctx, &c.Content, j.ns)
+			if err != nil || at >= 0 {
+				return at >= 0, err
+			}
+			j.seen[c.ID] = true
+		}
+		if len(batch) < scanStep {
+			break
+		}
+	}
+	return false, nil
 }
 
 // unswitched says whether something came after the round that started at since
@@ -408,13 +499,11 @@ func (s *Store) unswitched(ctx context.Context, tx *sql.Tx, j *job, since int64)
 			made[format.ID(to)] = true
 		}
 	}
-	unseen := map[format.ID]Content{}
 	var late []format.ID // at an erased path
 	err = each(ctx, tx, func(rows *sql.Rows) error {
 		var id, path []byte
-		var name sql.NullString
-		var size, at sql.NullInt64
-		if err := rows.Scan(&path, &id, &name, &size, &at); err != nil {
+		var at sql.NullInt64
+		if err := rows.Scan(&path, &id, &at); err != nil {
 			return err
 		}
 		// By component, as the search does: else the round finds nothing to do.
@@ -424,18 +513,17 @@ func (s *Store) unswitched(ctx context.Context, tx *sql.Tx, j *job, since int64)
 		if id == nil { // a deletion or a submodule
 			return nil
 		}
-		c := Content{ID: format.ID(id), name: name.String, Size: size.Int64, pool: j.pool}
-		to := targets["content"][c.ID]
+		c := format.ID(id)
+		to := targets["content"][c]
 		// A target that the round gave no new value stays as it is.
 		found = found || to != nil
-		if j.req.erasesPath(path) && !made[c.ID] {
-			late = append(late, c.ID)
+		if j.req.erasesPath(path) && !made[c] {
+			late = append(late, c)
 		}
-		if at.Int64 >= since && !j.seen[c.ID] {
-			unseen[c.ID] = c
-		}
+		// Came between the search and the lock: searched without it, next time.
+		found = found || len(j.ns) > 0 && at.Int64 >= since && !j.seen[c]
 		return nil
-	}, `SELECT f.path, f.content_id, c.file_name, c.size, c.created_at FROM changesets s
+	}, `SELECT f.path, f.content_id, c.created_at FROM changesets s
 		JOIN changeset_files f ON f.pool_id=s.pool_id AND f.changeset_id=s.changeset_id
 		LEFT JOIN contents c ON c.pool_id=f.pool_id AND c.content_id=f.content_id
 		WHERE s.pool_id=$1 AND s.created_at>=$2
@@ -448,21 +536,7 @@ func (s *Store) unswitched(ctx context.Context, tx *sql.Tx, j *job, since int64)
 	if late, err = lateVersions(ctx, tx, j, late); err != nil {
 		return false, err
 	}
-	found = found || len(late) > 0
-	if len(j.ns) == 0 {
-		return found, nil
-	}
-	for _, c := range unseen {
-		if found {
-			break
-		}
-		at, err := s.searchFile(ctx, &c, j.ns)
-		if err != nil {
-			return false, err
-		}
-		found = at >= 0
-	}
-	return found, nil
+	return found || len(late) > 0, nil
 }
 
 // reclose closes again each repository that the scan opened and that reaches
@@ -543,6 +617,11 @@ func (s *Store) RemovalSwitch(ctx context.Context, id format.RowID, base *NewBas
 			return err
 		}
 		fault.Point("removal.switch_round")
+		if found, err := s.searchSince(ctx, j, since); err != nil {
+			return err
+		} else if found {
+			continue // the next round takes it
+		}
 		again := false
 		var closed []format.RowID
 		err = s.removalTx(ctx, func(tx *sql.Tx) error {

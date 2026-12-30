@@ -179,6 +179,8 @@ Step 5 tells a writer that this repository has an object. It never tells that on
 4. Sync the file, rename it, sync the directory. This is the storage part's `putContent`.
 5. In one transaction: ask the block list again, insert into `contents` if absent, and insert the row in `lfs_objects` or set its time. Answer 200.
 
+A client that goes away after it sent the whole body does not stop steps 4 and 5. git-lfs gives up on a server that says nothing while the object goes to a bucket, and its next batch then finds the object.
+
 There is no total time limit on the body. Instead the connection's read deadline moves forward with each block, and a client that sends nothing for 60 seconds is cut. The bytes count for `upload_bytes_per_day`. The `PUT` does not count for `calls_per_minute`.
 
 **GET** uses `http.ServeContent`. Headers: `Content-Type: application/octet-stream`, `X-Content-Type-Options: nosniff`, `Cache-Control: private, no-cache`, `ETag: "<oid>"`. The read rule runs before the `ETag` is compared, on every request. A removed object answers 410.

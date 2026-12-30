@@ -194,6 +194,22 @@ func (c *Copies) removalNewBase(ctx context.Context, id, pool format.RowID) (*st
 	if err != nil || old == nil {
 		return nil, err
 	}
+	oldDir := filepath.Join(c.baseDir(old.ID), "r.git")
+	// The new copies of forks borrow from it, also if it does not change, and
+	// what is only in the bucket is checked too.
+	if _, err := os.Stat(oldDir); errors.Is(err, fs.ErrNotExist) {
+		if bucket := c.Store.Bucket(); bucket != nil {
+			err = c.fetchBase(ctx, bucket, old)
+		}
+		// Gone for good: with its row no new copy could be built.
+		if errors.Is(err, fs.ErrNotExist) {
+			c.Log.Warn("removal: the base of the pool is gone", "removal_id", id.String(), "cause", err.Error())
+			return nil, c.Store.DropBase(ctx, old.ID)
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
 	view, err := c.Store.RemovalRound(ctx, id)
 	if err != nil {
 		return nil, err
@@ -206,16 +222,6 @@ func (c *Copies) removalNewBase(ctx context.Context, id, pool format.RowID) (*st
 		if ok {
 			refs["refs/tags/tip"+strconv.Itoa(i)] = to // a tip may be an annotated tag
 		}
-	}
-	oldDir := filepath.Join(c.baseDir(old.ID), "r.git")
-	// What is only in the bucket is checked too.
-	if bucket := c.Store.Bucket(); bucket != nil && changes {
-		if err := c.fetchBase(ctx, bucket, old); err != nil {
-			return nil, err
-		}
-	}
-	if _, err := os.Stat(oldDir); errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
 	}
 	if !changes {
 		return nil, nil

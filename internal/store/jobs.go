@@ -283,7 +283,7 @@ func (s *Store) Work(ctx context.Context, j *Job) (time.Duration, error) {
 		if err := json.Unmarshal(j.Payload, &w); err != nil {
 			return 0, err
 		}
-		return Once, s.wipeGit(ctx, w.Repos)
+		return Once, s.wipeGit(ctx, w)
 	case "events_expire":
 		return 24 * time.Hour, errors.Join(s.ExpireEvents(ctx), s.expireChanges(ctx))
 	}

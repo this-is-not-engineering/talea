@@ -68,7 +68,7 @@ Found while the code was written, from 2026-12-29 on. Each line is a place where
 | `access.md`, "Sign-in" | No operation lists identities, and removing one does not end the tokens issued with it. | Open |
 | `access.md`, "`token_exchange`" | A provider that fails is asked again by each request. Only the limits per address bound this. An answer 200 with JSON that holds no keys is remembered for a minute. | Open, low |
 | `access.md`, "Sign-in" | `identity_set` accepts a disabled person. | Open, low |
-| `removal.md`, "Building one directory" | A damaged base of a pool is not replaced: the new base is built from the old one, so the removal stays in `copies` with `last_error`. A base that is not on the disk keeps its row. Read in the code, not run. | Open |
+| `removal.md`, "Building one directory" | A damaged base of a pool is not replaced: the new base is built from the old one, so the removal stays in `copies` with `last_error`. Read in the code, not run. | Open |
 | `removal.md`, "`hold`" | The phase refuses no new version of an erased path. A caller who writes them without a pause keeps the switch away, and the job tries again. Read in the code, not run. | Open, low |
 | `removal.md`, "`switch`", step 2 | A commit or tag with no affected parent or target can be taken once with its plain new form. Someone with many of them costs one rewrite each, with git closed and `hold` set. Read in the code, not run. | As the design says now. Open, low |
 | `removal.md`, "`switch`", with `git-side.md` | With a loop of such pushes on PostgreSQL, a review saw pushes fail because the query of `Reachable` ran for 60 s. A join there grew with the square of the pool and is repaired. Whether that was the cause is not proven. | Open, low |
@@ -94,6 +94,12 @@ Found while the code was written, from 2026-12-29 on. Each line is a place where
 | `removal.md`, "Step 3: the block" | Nothing expires in a pool while a removal is blocked or running. One that nobody starts or cancels keeps drafts, uploads and LFS objects for ever, and the drafts count against `open_drafts`. | As built. Open |
 | `removal.md` with `import.md` | An uploaded bundle that waits for import is lost at a removal. | It must be sent again |
 | `removal.md` with `servers.md` | A removal needs the base of the pool. A base file that is damaged in the bucket stops the removal until the operator puts it back from an older version. Reads stay blocked meanwhile. | Open |
+| `removal.md`, "`purge`" | With `files` without `rev` every dropped file of the pool goes with all its versions, so a backup from before their collection loses harmless contents too. | As the design says now. Open, low |
+| `removal.md`, "`purge`", in a bucket | The removal reads every deleted version and every dropped file of the pool twice, for the record and at the purge. Not measured. | Open, low |
+| `removal.md`, "Snapshots, backups and restore" | A removal that runs again after a restore stops at a content whose file is gone for another reason, until the operator puts the old version of the bucket back. | Open |
+| `removal.md`, "Building one directory", on a local disk | A review saw a removal fail at `fsck` with a missing alternate after the files of a base were lost. The tests of the repair could not make it happen on a disk. | Not reproduced |
+| `servers.md`, "Snapshots" | A copy with nothing new is looked at again after an hour, so 1,000 new changesets hardly ever make a snapshot earlier. Read in the code, not run. | Open, low |
+| `servers.md`, "Start" | A server with a bucket does not start while the bucket is away. Read in the code, not run. | Open, low |
 | `quality.md`, databases | The design names PostgreSQL 16. The tests ran on PostgreSQL 19.0 too: all packages, without the race detector, at commit 4f4abea. | No change |
 
 ## Settled in the code
@@ -115,4 +121,4 @@ Found while the code was written, from 2026-12-29 on. Each line is a place where
 | `servers.md`, "Making one" | The files of a pack other than `.pack` can change under their name, so a hash of an earlier row may be old. | Only the hash of a `.pack` is reused |
 | `servers.md`, "Snapshots" | The packs of a fork lack what its base holds. With no base they would pass for complete. | The snapshot is skipped, and the rows stand in |
 | `storage.md`, "Split" | "In a bucket, copy" inside the batch would keep a transaction and its locks open for the time of the copies. | The batch rolls back, copies, and runs again |
-| `removal.md`, "`purge`" | A base row can keep an older `removal_no`, so the old number is not a prefix that can be deleted as a whole. | All versions of the files that no row names |
+| `removal.md`, "`purge`" | A base row can keep an older `removal_no`, so the old number is not a prefix that can be deleted as a whole. | All versions of the files that no row names, except under the present number |

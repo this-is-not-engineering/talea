@@ -8,6 +8,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"slices"
 	"strconv"
 	"strings"
@@ -243,24 +244,40 @@ func (s *Store) sweepGit(ctx context.Context, prefix string, age time.Duration) 
 
 // wipeWork is the payload of a job "wipe_git".
 type wipeWork struct {
-	Repos []format.RowID `json:"repos"`
+	Repos []format.RowID `json:"repos"` // those of the removal
+	Base  []format.RowID `json:"base,omitempty"`
 }
 
 const wipeKind = "wipe_git"
 
-// wipeGit deletes, with all versions that the bucket keeps, every file of these
-// repositories that no row names. A removal needs it.
-func (s *Store) wipeGit(ctx context.Context, repos []format.RowID) error {
+// wipeGit deletes, with all versions that the bucket keeps, the files of these
+// repositories that no row names and that may hold what a removal took out.
+//
+// The switch raised the removal number of each repository of the removal. What
+// has the present number there was made from the new copies, and a snapshot
+// puts its files before its row: they stay. The repository that built the base
+// may be none of them; its number is as before, so all its unnamed files go.
+func (s *Store) wipeGit(ctx context.Context, w wipeWork) error {
 	if s.bucket == nil {
 		return nil
 	}
-	named, err := s.namedObjects(ctx)
-	if err != nil {
-		return err
-	}
+	repos := slices.Concat(w.Repos, w.Base)
 	slices.SortFunc(repos, func(a, b format.RowID) int { return strings.Compare(a.String(), b.String()) })
 	for _, repo := range slices.Compact(repos) {
-		if err := s.bucket.wipeBut(ctx, "git/"+repo.String()+"/", named); err != nil {
+		present := ""
+		if slices.Contains(w.Repos, repo) {
+			no, err := s.RemovalNo(ctx, repo)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			if err == nil {
+				present = SnapshotObject(repo, no, "")
+			}
+		}
+		if err := s.bucket.wipeBut(ctx, "git/"+repo.String()+"/", func() (func(string) bool, error) {
+			named, err := s.namedObjects(ctx)
+			return func(name string) bool { return named[name] || present != "" && strings.HasPrefix(name, present) }, err
+		}); err != nil {
 			return err
 		}
 	}

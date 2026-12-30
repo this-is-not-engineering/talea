@@ -14,6 +14,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/this-is-not-engineering/talea/internal/db"
@@ -31,7 +32,8 @@ func (s *Store) ContentBytes(ctx context.Context) (sum int64, err error) {
 
 // CopyContents puts into the bucket to, or for nil into the data directory,
 // each file that it lacks: contents, the records of removals and the files of
-// snapshots. It can run beside the server. baseRoot is where the bases of pools
+// snapshots. It takes out of the target what no row names and the source does
+// not have. It can run beside the server. baseRoot is where the bases of pools
 // lie on this server.
 func (s *Store) CopyContents(ctx context.Context, to *Bucket, baseRoot string) (copied int, err error) {
 	target := New(s.db, s.dir)
@@ -122,6 +124,9 @@ func (s *Store) CopyContents(ctx context.Context, to *Bucket, baseRoot string) (
 			return copied, err
 		}
 	}
+	if err := s.dropCopied(ctx, target, there); err != nil {
+		return copied, err
+	}
 	if to == nil {
 		return copied, nil // a base on disk stays in git/base/
 	}
@@ -150,6 +155,59 @@ func (s *Store) CopyContents(ctx context.Context, to *Bucket, baseRoot string) (
 		}
 	}
 	return copied, nil
+}
+
+// dropCopied takes out of the target, with every version, what an earlier run
+// put there and that has been deleted since, by a removal above all: no row
+// names it, and a content the source does not have either. there lists the
+// target from before the rows are read. Only below the pools and repositories of
+// this database: a place that is shared by mistake keeps the files of others.
+func (s *Store) dropCopied(ctx context.Context, target *Store, there map[string]bool) error {
+	source := map[string]bool{}
+	if err := s.objects().List(ctx, "contents/", func(name string, _ int64, _ time.Time) error {
+		source[name] = true
+		return nil
+	}); err != nil {
+		return err
+	}
+	named, err := s.namedObjects(ctx)
+	if err != nil {
+		return err
+	}
+	if err := each(ctx, s.db.Read, func(rows *sql.Rows) error {
+		var pool []byte
+		var c Content
+		err := rows.Scan(&pool, &c.name)
+		if err == nil {
+			c.pool = format.RowID(pool)
+			named[c.object()] = true
+		}
+		return err
+	}, `SELECT pool_id, file_name FROM contents`); err != nil {
+		return err
+	}
+	ours := map[string]bool{}
+	if err := each(ctx, s.db.Read, func(rows *sql.Rows) error {
+		var id []byte
+		err := rows.Scan(&id)
+		if err == nil {
+			ours[format.RowID(id).String()] = true
+		}
+		return err
+	}, `SELECT pool_id FROM pools UNION SELECT repo_id FROM repos UNION SELECT repo_id FROM removal_repos`); err != nil {
+		return err
+	}
+	for name := range there {
+		part, rest, _ := strings.Cut(name, "/")
+		owner, _, _ := strings.Cut(rest, "/")
+		if named[name] || source[name] || part == "removals" || !ours[owner] {
+			continue
+		}
+		if err := target.objects().Delete(ctx, name, true); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // verified fails a read whose bytes are not those of f.

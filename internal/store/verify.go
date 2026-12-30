@@ -269,7 +269,16 @@ func (v *verifier) checkContents(ctx context.Context) error {
 }
 
 // contentBytes tells whether the file of c holds what the rows say.
-func (v *verifier) contentBytes(ctx context.Context, c *Content) (bool, error) {
+func (v *verifier) contentBytes(ctx context.Context, c *Content) (ok bool, err error) {
+	// An answer of the bucket that is cut is asked for again.
+	err = retry(ctx, func() error {
+		ok, err = v.readContent(ctx, c)
+		return err
+	})
+	return ok, err
+}
+
+func (v *verifier) readContent(ctx context.Context, c *Content) (bool, error) {
 	f, err := v.stored(ctx, c)
 	if err != nil {
 		// Missing or unreadable is a fault. A bucket that does not answer is not.

@@ -261,7 +261,8 @@ func fetchOne(ctx context.Context, bucket *store.Bucket, dir string, file store.
 	}
 	h := sha256.New()
 	n, err := io.Copy(io.MultiWriter(f, h), body)
-	if err = errors.Join(err, f.Close()); err != nil {
+	// The directory gets its name later: its files must be on the disk then.
+	if err = errors.Join(err, f.Sync(), f.Close()); err != nil {
 		return busy("%w", err)
 	}
 	if n != file.Size || hex.EncodeToString(h.Sum(nil)) != file.SHA256 {

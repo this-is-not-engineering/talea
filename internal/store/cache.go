@@ -44,18 +44,25 @@ type contentCache struct {
 	used  *list.List // of *cached, the one that was used last first
 	files map[string]*list.Element
 	size  int64
-	busy  map[string]chan struct{} // closed when a download ends
-	drops map[string]int           // of a pool: how often it was dropped
+	busy  map[string]*loading
+	drops map[string]int // of a pool: how often it was dropped
 }
 
 type cached struct {
-	name string // <pool>/<ab>/<file>
-	size int64
+	name    string // <pool>/<ab>/<file>
+	size    int64
+	checked bool // this process has compared its hash
+}
+
+// loading is a download that others wait for.
+type loading struct {
+	done chan struct{} // closed when it ends
+	err  error         // why it failed, read after done
 }
 
 // newCache fills its list from the directory, oldest first.
 func newCache(s *Store) *contentCache {
-	c := &contentCache{s: s, used: list.New(), files: map[string]*list.Element{}, busy: map[string]chan struct{}{}, drops: map[string]int{}}
+	c := &contentCache{s: s, used: list.New(), files: map[string]*list.Element{}, busy: map[string]*loading{}, drops: map[string]int{}}
 	var disk syscall.Statfs_t
 	if err := syscall.Statfs(s.dir, &disk); err == nil {
 		c.max = int64(disk.Blocks) * int64(disk.Bsize) / 10
@@ -72,7 +79,7 @@ func newCache(s *Store) *contentCache {
 		info, err := e.Info()
 		rel, rerr := filepath.Rel(c.dir(), path)
 		if err == nil && rerr == nil {
-			found = append(found, file{cached{filepath.ToSlash(rel), info.Size()}, info.ModTime()})
+			found = append(found, file{cached{name: filepath.ToSlash(rel), size: info.Size()}, info.ModTime()})
 		}
 		return nil
 	})
@@ -129,34 +136,87 @@ func (c *contentCache) dropPool(pool format.RowID) error {
 	return os.RemoveAll(c.path(p))
 }
 
-// open gives the file of ct, downloaded if it is not there. Two calls for one
-// file share one download.
-func (c *contentCache) open(ctx context.Context, ct *Content) (*os.File, error) {
-	name := ct.pool.String() + "/" + ct.name
-	for {
+// hit gives the file of an entry, or nil if it is not good any more: another
+// size than it had, or, the first time, another hash. c.mu is held, and is free
+// while the hash is compared.
+func (c *contentCache) hit(e *list.Element, ct *Content) *os.File {
+	entry := e.Value.(*cached)
+	f, err := os.Open(c.path(entry.name))
+	if err != nil {
+		return nil
+	}
+	info, err := f.Stat()
+	ok := err == nil && info.Size() == entry.size
+	if ok && !entry.checked {
+		c.mu.Unlock()
+		ok = hashesTo(f, ct)
 		c.mu.Lock()
+		entry.checked = ok
+	}
+	if !ok {
+		f.Close()
+		return nil
+	}
+	return f
+}
+
+// hashesTo tells whether f, a stored file, gives the id of ct. It leaves f at its
+// start.
+func hashesTo(f *os.File, ct *Content) bool {
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return false
+	}
+	h := format.NewContentHash(uint64(ct.Size))
+	r, err := decode(f, ct.gzipped(), ct.Size)
+	if err == nil {
+		_, err = io.Copy(h, r)
+	}
+	var id format.ID
+	if err == nil {
+		id, _, err = h.Sum()
+	}
+	if _, serr := f.Seek(0, io.SeekStart); err != nil || serr != nil {
+		return false
+	}
+	return id == ct.ID
+}
+
+// open gives the file of ct, downloaded if it is not there or no longer good.
+// Calls for one file share one download, and its error.
+func (c *contentCache) open(ctx context.Context, ct *Content) (f *os.File, err error) {
+	name := ct.pool.String() + "/" + ct.name
+	c.mu.Lock()
+	for {
 		if e := c.files[name]; e != nil {
-			f, err := os.Open(c.path(name))
-			if err == nil {
-				c.used.MoveToFront(e)
+			if f := c.hit(e, ct); f != nil {
+				if c.files[name] == e {
+					c.used.MoveToFront(e)
+				}
 				c.mu.Unlock()
 				return f, nil
 			}
-			c.remove(name)
+			if c.files[name] == e {
+				c.remove(name)
+			}
+			continue
 		}
-		wait, loading := c.busy[name]
-		if !loading {
+		other := c.busy[name]
+		if other == nil {
 			break // c.mu stays held
 		}
 		c.mu.Unlock()
 		select {
-		case <-wait:
+		case <-other.done:
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
+		if other.err != nil {
+			return nil, other.err
+		}
+		c.mu.Lock()
 	}
-	done := make(chan struct{})
-	c.busy[name] = done
+	load := &loading{done: make(chan struct{})}
+	c.busy[name] = load
 	pool := ct.pool.String()
 	drops := c.drops[pool]
 	c.mu.Unlock()
@@ -164,7 +224,8 @@ func (c *contentCache) open(ctx context.Context, ct *Content) (*os.File, error) 
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		delete(c.busy, name)
-		close(done)
+		load.err = err
+		close(load.done)
 	}()
 
 	once, cancel := context.WithTimeout(context.WithoutCancel(ctx), downloadWithin)
@@ -173,7 +234,7 @@ func (c *contentCache) open(ctx context.Context, ct *Content) (*os.File, error) 
 	if err != nil {
 		return nil, err
 	}
-	f, err := os.Open(tmp)
+	f, err = os.Open(tmp)
 	if err != nil {
 		os.Remove(tmp)
 		return nil, disk(err)
@@ -193,7 +254,7 @@ func (c *contentCache) open(ctx context.Context, ct *Content) (*os.File, error) 
 		os.Remove(tmp) // the caller reads what it opened
 		return f, nil
 	}
-	c.add(cached{name, info.Size()})
+	c.add(cached{name, info.Size(), true})
 	return f, nil
 }
 
@@ -238,20 +299,12 @@ func (s *Store) download(ctx context.Context, ct *Content) (path string, err err
 	if err != nil {
 		return "", err
 	}
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return "", disk(err)
-	}
-	h := format.NewContentHash(uint64(ct.Size))
-	r, err := decode(f, ct.gzipped(), ct.Size)
-	if err == nil {
-		_, err = io.Copy(h, r)
-	}
-	var id format.ID
-	if err == nil {
-		id, _, err = h.Sum()
-	}
-	if err != nil || id != ct.ID {
+	if !hashesTo(f, ct) {
 		return "", badObject(ct.object())
+	}
+	// The cache renames it: a power loss must not leave the name without bytes.
+	if err := f.Sync(); err != nil {
+		return "", disk(err)
 	}
 	return f.Name(), nil
 }

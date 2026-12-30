@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"maps"
 	"slices"
@@ -238,10 +239,41 @@ func (s *Store) exchangeOnce(ctx context.Context, j *job, col textColumn, stmt s
 	return lost, nil
 }
 
+// fileContent reads the name of a content file, contents/<pool>/<ab>/<file>.
+func fileContent(object string) (c Content, ok bool) {
+	pool, name, _ := strings.Cut(strings.TrimPrefix(object, "contents/"), "/")
+	_, file, _ := strings.Cut(name, "/")
+	hexID, _, _ := strings.Cut(file, ".")
+	c.name = name
+	return c, c.pool.UnmarshalText([]byte(pool)) == nil && c.ID.UnmarshalText([]byte(hexID)) == nil
+}
+
+// holdsRemoved tells whether a file without a row holds what the removal takes
+// out: it is a target, or has a literal. A half-written or damaged one cannot be
+// read and counts as one that has.
+func (s *Store) holdsRemoved(j *job, targets targetSet, c *Content, open func() (io.ReadCloser, error)) (bool, error) {
+	if targets.removes(c.ID) {
+		return true, nil
+	}
+	if len(j.ns) == 0 {
+		return false, nil
+	}
+	body, err := open()
+	if err != nil {
+		return false, disk(err)
+	}
+	at, damaged, err := searchBody(body, c.gzipped(), j.ns)
+	return at >= 0 || damaged, err
+}
+
+// everyDropped tells that every dropped file goes: the removal takes all
+// versions of a path, and nobody knows which dropped files were such versions.
+func (j *job) everyDropped() bool { return len(j.req.Paths)+len(j.req.Restored) > 0 }
+
 // purgeBucket deletes what a bucket keeps of the removed text beyond the files
 // that are deleted by name: old versions, the files of the old snapshots and of
 // the old base, and the cache of the pool.
-func (s *Store) purgeBucket(ctx context.Context, j *job) error {
+func (s *Store) purgeBucket(ctx context.Context, j *job, targets targetSet) error {
 	if s.bucket == nil {
 		return nil
 	}
@@ -249,26 +281,32 @@ func (s *Store) purgeBucket(ctx context.Context, j *job) error {
 		return disk(err)
 	}
 	// A file that was deleted before may hold the text too.
-	if err := s.bucket.wipeDeleted(ctx, "contents/"+j.pool.String()+"/"); err != nil {
+	if err := s.bucket.wipeDeleted(ctx, "contents/"+j.pool.String()+"/", func(object string, open func() (io.ReadCloser, error)) (bool, error) {
+		c, ok := fileContent(object)
+		if !ok || j.everyDropped() {
+			return true, nil
+		}
+		return s.holdsRemoved(j, targets, &c, open)
+	}); err != nil {
 		return err
 	}
 	rows, err := removalRepos(ctx, s.db.Read, j.id)
 	if err != nil {
 		return err
 	}
-	var repos []format.RowID
+	var w wipeWork
 	for _, x := range rows {
-		repos = append(repos, x.repo)
+		w.Repos = append(w.Repos, x.repo)
 	}
 	if j.p.Base != nil {
-		repos = append(repos, j.p.Base.Repo)
+		w.Base = []format.RowID{j.p.Base.Repo}
 	}
-	if err := s.wipeGit(ctx, repos); err != nil {
+	if err := s.wipeGit(ctx, w); err != nil {
 		return err
 	}
 	// Once more a day later, for what a snapshot that was on its way sent late.
 	return s.update(ctx, func(tx *sql.Tx) error {
-		return s.AddJob(ctx, tx, wipeKind+"/"+j.id.String(), wipeKind, format.RowID{}, wipeWork{repos}, snapshotUpload)
+		return s.AddJob(ctx, tx, wipeKind+"/"+j.id.String(), wipeKind, format.RowID{}, w, snapshotUpload)
 	})
 }
 
@@ -408,9 +446,10 @@ func (s *Store) dropDeadTrees(ctx context.Context, tx *sql.Tx, pool format.RowID
 }
 
 // dropStrays deletes what has no row and holds removed bytes: an upload that was
-// refused, or what a crash left.
+// refused, what a crash left, or what the collector dropped and a job unlink
+// still keeps. Every other dropped file stays for that job.
 func (s *Store) dropStrays(ctx context.Context, j *job, targets targetSet) error {
-	found, err := s.strays(ctx)
+	found, err := s.rowless(ctx)
 	if err != nil {
 		return err
 	}
@@ -418,17 +457,12 @@ func (s *Store) dropStrays(ctx context.Context, j *job, targets targetSet) error
 		if f.pool != j.pool.String() {
 			continue
 		}
-		_, file, _ := strings.Cut(f.name, "/")
-		hexID, _, _ := strings.Cut(file, ".")
-		var id format.ID
-		removed := false
-		if id.UnmarshalText([]byte(hexID)) == nil {
-			_, content := targets["content"][id]
-			_, lfs := targets["lfs"][id]
-			removed = content || lfs
-		}
-		if !removed && len(j.ns) > 0 {
-			removed, err = s.strayHolds(ctx, j.pool, f.name, j.ns)
+		c, ok := fileContent("contents/" + f.pool + "/" + f.name)
+		removed := f.unlinked && j.everyDropped()
+		if ok && !removed {
+			removed, err = s.holdsRemoved(j, targets, &c, func() (io.ReadCloser, error) {
+				return s.objects().Get(ctx, c.object(), 0, -1)
+			})
 			if errors.Is(err, fs.ErrNotExist) {
 				continue
 			}
@@ -445,17 +479,19 @@ func (s *Store) dropStrays(ctx context.Context, j *job, targets targetSet) error
 	return nil
 }
 
-// strayHolds tells whether a file without a row has a needle. A half-written or
-// damaged one cannot be read and counts as one that has.
-func (s *Store) strayHolds(ctx context.Context, pool format.RowID, name string, ns needles) (bool, error) {
-	at, damaged, err := s.searchStored(ctx, &Content{pool: pool, name: name}, ns)
-	return at >= 0 || damaged, err
-}
-
 // searchStored searches a file straight in the object store, without the cache
 // and the check of its hash. A missing file is fs.ErrNotExist.
 func (s *Store) searchStored(ctx context.Context, c *Content, ns needles) (at int, damaged bool, err error) {
-	f, err := s.stored(ctx, c)
+	body, err := s.objects().Get(ctx, c.object(), 0, -1)
+	if err != nil {
+		return -1, false, disk(err)
+	}
+	return searchBody(body, c.gzipped(), ns)
+}
+
+// searchBody searches the bytes of a stored file. It closes body.
+func searchBody(body io.ReadCloser, gz bool, ns needles) (at int, damaged bool, err error) {
+	f, err := unpacked(body, gz)
 	if errors.Is(err, format.ErrDamaged) {
 		return -1, true, nil
 	}
@@ -468,41 +504,6 @@ func (s *Store) searchStored(ctx context.Context, c *Content, ns needles) (at in
 		return -1, false, lost
 	}
 	return at, err != nil, nil
-}
-
-// runUnlinks runs the waiting unlink jobs of the pool now: a content that the
-// collector dropped has no row, but its file is still there.
-func (s *Store) runUnlinks(ctx context.Context, pool format.RowID) error {
-	var waiting []*Job
-	err := each(ctx, s.db.Read, func(rows *sql.Rows) error {
-		j := &Job{}
-		var payload string
-		var w unlinkWork
-		err := rows.Scan(&j.Key, &payload)
-		if err == nil {
-			err = json.Unmarshal([]byte(payload), &w)
-		}
-		if err == nil && w.Pool == pool {
-			j.Payload = []byte(payload)
-			waiting = append(waiting, j)
-		}
-		return err
-	}, `SELECT job_key, payload FROM jobs WHERE kind='unlink'`)
-	if err != nil {
-		return err
-	}
-	for _, j := range waiting {
-		if err := s.unlinkFiles(ctx, j, true); err != nil {
-			return err
-		}
-		if err := s.update(ctx, func(tx *sql.Tx) error {
-			_, err := tx.ExecContext(ctx, `DELETE FROM jobs WHERE job_key=$1`, j.Key)
-			return err
-		}); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 // checkpointTries waits about half a minute for readers to end.
@@ -558,13 +559,10 @@ func (s *Store) RemovalPurge(ctx context.Context, id format.RowID) error {
 	if err := s.dropTreesAndContents(ctx, j, targets); err != nil {
 		return err
 	}
-	if err := s.runUnlinks(ctx, j.pool); err != nil {
-		return err
-	}
 	if err := s.dropStrays(ctx, j, targets); err != nil {
 		return err
 	}
-	if err := s.purgeBucket(ctx, j); err != nil {
+	if err := s.purgeBucket(ctx, j, targets); err != nil {
 		return err
 	}
 	if err := s.exchangeTexts(ctx, j); err != nil {

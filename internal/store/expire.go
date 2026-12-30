@@ -214,10 +214,6 @@ func (s *Store) collectJob(ctx context.Context, j *Job) error {
 // unlink deletes the files of one job "unlink". Names are never used again, so
 // it can run twice.
 func (s *Store) unlink(ctx context.Context, j *Job) error {
-	return s.unlinkFiles(ctx, j, false)
-}
-
-func (s *Store) unlinkFiles(ctx context.Context, j *Job, all bool) error {
 	var w unlinkWork
 	if err := json.Unmarshal(j.Payload, &w); err != nil {
 		return err
@@ -229,7 +225,7 @@ func (s *Store) unlinkFiles(ctx context.Context, j *Job, all bool) error {
 		if i == len(w.Names)/2 {
 			fault.Point("unlink.half")
 		}
-		if err := s.deleteFile(ctx, w.Pool, name, all); err != nil {
+		if err := s.deleteFile(ctx, w.Pool, name, false); err != nil {
 			return err
 		}
 	}
@@ -346,11 +342,19 @@ func (s *Store) expireRow(ctx context.Context, tx *sql.Tx, row expiredRow, t int
 type stray struct {
 	pool, name string // name is below the directory of the pool
 	old        bool   // so old that the sweep takes it
+	unlinked   bool   // a job unlink names it, and keeps it until it runs
 }
 
-// strays lists them. It reads contents first and jobs second: the collector
-// moves a name from the one to the other in one transaction.
+// strays lists them without those that a job unlink keeps.
 func (s *Store) strays(ctx context.Context) ([]stray, error) {
+	found, err := s.rowless(ctx)
+	return slices.DeleteFunc(found, func(f stray) bool { return f.unlinked }), err
+}
+
+// rowless lists every content file without a row. It reads contents first and
+// jobs second: the collector moves a name from the one to the other in one
+// transaction.
+func (s *Store) rowless(ctx context.Context) ([]stray, error) {
 	var found []stray
 	err := s.objects().List(ctx, "contents/", func(object string, _ int64, modified time.Time) error {
 		poolName, name, _ := strings.Cut(strings.TrimPrefix(object, "contents/"), "/")
@@ -364,7 +368,7 @@ func (s *Store) strays(ctx context.Context) ([]stray, error) {
 				return err
 			}
 		}
-		found = append(found, stray{poolName, name, time.Since(modified) > strayKept})
+		found = append(found, stray{pool: poolName, name: name, old: time.Since(modified) > strayKept})
 		return nil
 	})
 	if err != nil || len(found) == 0 {
@@ -386,7 +390,10 @@ func (s *Store) strays(ctx context.Context) ([]stray, error) {
 	if err != nil {
 		return nil, err
 	}
-	return slices.DeleteFunc(found, func(f stray) bool { return kept[f.pool+"/"+f.name] }), nil
+	for i := range found {
+		found[i].unlinked = kept[found[i].pool+"/"+found[i].name]
+	}
+	return found, nil
 }
 
 // Sweep deletes the content files that have had no row for 7 days: those that a

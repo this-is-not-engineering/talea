@@ -103,6 +103,11 @@ func (s *Store) stored(ctx context.Context, c *Content) (*storedFile, error) {
 	if err != nil {
 		return nil, disk(err)
 	}
+	return unpacked(body, c.gzipped())
+}
+
+// unpacked reads the raw bytes of what body, a stored file, holds.
+func unpacked(body io.ReadCloser, gz bool) (*storedFile, error) {
 	f := &storedFile{body: body}
 	f.Reader = readFunc(func(p []byte) (int, error) {
 		n, err := body.Read(p)
@@ -111,7 +116,7 @@ func (s *Store) stored(ctx context.Context, c *Content) (*storedFile, error) {
 		}
 		return n, err
 	})
-	if c.gzipped() {
+	if gz {
 		z, err := gzip.NewReader(f.Reader)
 		if err != nil {
 			defer f.Close()

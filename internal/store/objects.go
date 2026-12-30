@@ -14,6 +14,7 @@ import (
 	"io"
 	"io/fs"
 	"net"
+	"net/http"
 	"net/netip"
 	"net/url"
 	"os"
@@ -167,7 +168,79 @@ var (
 	bucketWithin        = time.Minute
 	bucketPause         = 200 * time.Millisecond // doubles with each try
 	headerTimeout       = time.Minute            // for the answer of the bucket to begin
+	idleTimeout         = time.Minute            // for the next bytes of a body
 )
+
+var errStalled = errors.New("nothing moved for too long")
+
+// idleCut cuts a request of which no byte of a body moves for idleTimeout. The
+// header timeout ends where the answer begins, and others wait for a body.
+type idleCut struct{ http.RoundTripper }
+
+func (c idleCut) RoundTrip(r *http.Request) (*http.Response, error) {
+	ctx, cancel := context.WithCancelCause(r.Context())
+	r = r.WithContext(ctx)
+	// The time between two reads of the body is the time of a write.
+	var send *time.Timer
+	if r.Body != nil && r.Body != http.NoBody {
+		send = time.AfterFunc(idleTimeout, func() { cancel(errStalled) })
+		r.Body = &sentBody{r.Body, send}
+	}
+	res, err := c.RoundTripper.RoundTrip(r)
+	if send != nil {
+		send.Stop()
+	}
+	if err != nil {
+		if context.Cause(ctx) == errStalled {
+			err = errStalled
+		}
+		cancel(nil)
+		return nil, err
+	}
+	// Only while a read runs: a slow reader of ours is not the bucket's fault.
+	t := time.AfterFunc(idleTimeout, func() { cancel(errStalled) })
+	t.Stop()
+	res.Body = &answerBody{res.Body, ctx, cancel, t}
+	return res, nil
+}
+
+type sentBody struct {
+	io.ReadCloser
+	t *time.Timer
+}
+
+func (b *sentBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil {
+		b.t.Stop()
+	} else {
+		b.t.Reset(idleTimeout)
+	}
+	return n, err
+}
+
+type answerBody struct {
+	io.ReadCloser
+	ctx    context.Context
+	cancel context.CancelCauseFunc
+	t      *time.Timer
+}
+
+func (b *answerBody) Read(p []byte) (int, error) {
+	b.t.Reset(idleTimeout)
+	n, err := b.ReadCloser.Read(p)
+	b.t.Stop()
+	if err != nil && err != io.EOF && context.Cause(b.ctx) == errStalled {
+		err = errStalled
+	}
+	return n, err
+}
+
+func (b *answerBody) Close() error {
+	err := b.ReadCloser.Close()
+	b.cancel(nil)
+	return err
+}
 
 // Bucket is Objects in S3-compatible storage.
 type Bucket struct {
@@ -196,7 +269,7 @@ func OpenBucket(cfg BucketConfig) (*Bucket, error) {
 	}
 	transport.ResponseHeaderTimeout = headerTimeout
 	transport.DialContext = (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext
-	c, err := minio.New(u.Host, &minio.Options{Creds: creds, Secure: secure, Region: cfg.Region, Transport: transport,
+	c, err := minio.New(u.Host, &minio.Options{Creds: creds, Secure: secure, Region: cfg.Region, Transport: idleCut{transport},
 		TrailingHeaders: true, MaxRetries: 1}) // the tries are ours: retry
 	if err != nil {
 		return nil, fmt.Errorf("contents: %w", err)
@@ -287,8 +360,17 @@ func (b *Bucket) Get(ctx context.Context, name string, off, n int64) (io.ReadClo
 	if err != nil {
 		return nil, fail("get", name, err)
 	}
+	return b.get(ctx, name, o)
+}
+
+// version is Get of one version that the bucket keeps.
+func (b *Bucket) version(ctx context.Context, name, id string) (io.ReadCloser, error) {
+	return b.get(ctx, name, minio.GetObjectOptions{VersionID: id})
+}
+
+func (b *Bucket) get(ctx context.Context, name string, o minio.GetObjectOptions) (io.ReadCloser, error) {
 	var body io.ReadCloser
-	err = retry(ctx, func() (err error) {
+	err := retry(ctx, func() (err error) {
 		body, _, _, err = minio.Core{Client: b.c}.GetObject(ctx, b.name, b.prefix+name, o)
 		return err
 	})
@@ -320,11 +402,15 @@ func (b *Bucket) wipe(ctx context.Context, prefix string) error {
 	return b.versions(ctx, prefix, func(all []minio.ObjectInfo) []minio.ObjectInfo { return all })
 }
 
-// wipeDeleted deletes what the bucket still keeps of the names below prefix
-// that were deleted. A removal needs it: they may hold the removed text.
-func (b *Bucket) wipeDeleted(ctx context.Context, prefix string) error {
-	return b.versions(ctx, prefix, func(all []minio.ObjectInfo) []minio.ObjectInfo {
-		gone := map[string]bool{}
+// wipeDeleted deletes, of the names below prefix that were deleted, the
+// versions that holds picks: a removal needs those that have the removed text.
+// The others stay as long as the bucket keeps them: a backup from before their
+// deletion may name them. A delete marker goes with the last of its versions.
+func (b *Bucket) wipeDeleted(ctx context.Context, prefix string,
+	holds func(name string, open func() (io.ReadCloser, error)) (bool, error)) error {
+	var bad error
+	err := b.versions(ctx, prefix, func(all []minio.ObjectInfo) []minio.ObjectInfo {
+		gone, stays := map[string]bool{}, map[string]bool{}
 		for _, o := range all {
 			if o.IsLatest && o.IsDeleteMarker {
 				gone[o.Key] = true
@@ -332,12 +418,32 @@ func (b *Bucket) wipeDeleted(ctx context.Context, prefix string) error {
 		}
 		var out []minio.ObjectInfo
 		for _, o := range all {
-			if gone[o.Key] {
+			if !gone[o.Key] || o.IsDeleteMarker {
+				continue
+			}
+			name := strings.TrimPrefix(o.Key, b.prefix)
+			ok, err := holds(name, func() (io.ReadCloser, error) { return b.version(ctx, name, o.VersionID) })
+			if errors.Is(err, fs.ErrNotExist) {
+				continue // the bucket let it go meanwhile
+			}
+			if err != nil {
+				bad = err
+				return nil
+			}
+			if ok {
+				out = append(out, o)
+			} else {
+				stays[o.Key] = true
+			}
+		}
+		for _, o := range all {
+			if gone[o.Key] && o.IsDeleteMarker && !stays[o.Key] {
 				out = append(out, o)
 			}
 		}
 		return out
 	})
+	return errors.Join(bad, err)
 }
 
 // versions deletes the versions that choose picks of those below prefix.
@@ -382,11 +488,19 @@ func (b *Bucket) List(ctx context.Context, prefix string, each func(string, int6
 	return ctx.Err()
 }
 
-// wipeBut is wipe for every name below prefix that keep does not have.
-func (b *Bucket) wipeBut(ctx context.Context, prefix string, keep map[string]bool) error {
-	return b.versions(ctx, prefix, func(all []minio.ObjectInfo) []minio.ObjectInfo {
-		return slices.DeleteFunc(all, func(o minio.ObjectInfo) bool { return keep[strings.TrimPrefix(o.Key, b.prefix)] })
+// wipeBut is wipe for every name below prefix that keep does not pick. keep
+// comes after the list: a row that was written meanwhile keeps its file.
+func (b *Bucket) wipeBut(ctx context.Context, prefix string, keep func() (func(name string) bool, error)) error {
+	var bad error
+	err := b.versions(ctx, prefix, func(all []minio.ObjectInfo) []minio.ObjectInfo {
+		kept, err := keep()
+		if err != nil {
+			bad = err
+			return nil
+		}
+		return slices.DeleteFunc(all, func(o minio.ObjectInfo) bool { return kept(strings.TrimPrefix(o.Key, b.prefix)) })
 	})
+	return errors.Join(bad, err)
 }
 
 // copy is a copy inside the bucket, for the split of a pool.

@@ -105,7 +105,7 @@ In shape C the whole directory can be lost, if you have a copy of `keys/`. The d
 
 **B to C.**
 
-1. While the server runs: `tal contents copy --to contents.json`. It reads the rows of `contents`, and puts each file that the bucket lacks. Files never change, so a copy made while running is good. It also copies `removals/`.
+1. While the server runs: `tal contents copy --to contents.json`. It reads the rows of `contents`, and puts each file that the bucket lacks. Files never change, so a copy made while running is good. It also copies `removals/`, and takes out of the bucket, with all versions, what no row names and the source does not have, so that a removal between two runs leaves nothing there. It does so only below the pools and repositories of this database.
 2. Stop the server. Run the same command again. It sends only what is new.
 3. Change `contents` and start. Then start more servers, each with its own `internal_addr`.
 4. Run `tal verify`. When it passes, delete the local `contents/`.
@@ -148,7 +148,11 @@ A store that ignores `If-None-Match` is no danger: the same name always carries 
 
 **Read cache.** A `Get` of a content of at most 64 MiB goes through `cache/contents/`: download to `tmp/`, check the SHA-256, rename into the cache, serve. Two requests for one file share one download. The cache holds at most a tenth of the disk, and it drops the files that were unused for the longest time (a list in memory, filled from the directory at start). A file above 64 MiB is streamed while it is hashed. The server holds back the last 64 KiB until the hash is right, and otherwise breaks the connection. A range of such a file cannot be checked and is served from the store as it is.
 
+A downloaded file is synced before the rename. A cached file with another size, or with another hash at its first use after a start, is downloaded again. Those who wait for a download that fails get its error.
+
 A wrong hash gives `unavailable`, an error in the log with the name, and the metric `tal_object_bad_total`. The file is not cached.
+
+A request to the bucket of whose body nothing moves for a minute is cut, in both directions. A reader that is slow itself is not cut.
 
 The cache never answers alone. Every read first asks the database whether this repository shows these contents. So after a removal the cached file cannot be served. Once a minute each server reads `repo_id`, `pool_id` and `removal_no` of the repositories where `removal_no > 0`. For a number that is new to it, it deletes the cached files and the cached trees of that pool.
 
@@ -405,7 +409,7 @@ Reads through the tool API do not stop during this time.
 
 - While it runs, `repos.mode` is `removing`. No server starts a git run for the repository. Every server that sends from it asks for the mode every 2 seconds, and stops its git processes, long downloads and running mirror pushes. No repack, prune, snapshot or `base` job runs.
 - At the end the new git copy takes the place of the old one. The same transaction raises `repos.removal_no` and deletes the rows in `snapshots`. The number is in the row of every snapshot, in the names of the files, in the file `removal_no` beside every copy, and in memory.
-- The files of the repository that no row names are deleted with `Delete(all = true)`, which also removes old versions. A snapshot that was on its way cannot register, because step 5 of "Making one" compares the number. One day later a job does this a second time, for files that such a snapshot sent late.
+- The files of the repository that no row names are deleted with `Delete(all = true)`, which also removes old versions. Files under the present number stay, because a snapshot puts its files before its row. A snapshot that was on its way cannot register, because step 5 of "Making one" compares the number. One day later a job does this a second time, for files that such a snapshot sent late.
 - A read copy or a restored directory with the old number is thrown away, never served.
 - The base of the pool is replaced in the same way if it holds the secret.
 - If the home is lost in the middle, the new home finds no usable snapshot and derives the copy from the rows. That takes the full rebuild time.
@@ -895,4 +899,4 @@ All on 2026-12-27, on Linux with 4 processors that other work loaded heavily (lo
 
 **Built (2026-12-29):** the base of a pool and `unborrow` with git on one machine.
 
-**Built (2026-12-30):** shape C with one server, on SQLite and on PostgreSQL: `Objects` for a directory and a bucket, the read cache, the sweep, backup and restore, `tal verify`, removal, `tal contents copy`, and snapshots with their restore. The tests ran against a small S3 server in Go (`internal/taltest`) that checks signatures and can fail on demand. No run used another S3 server or a cloud, and the multipart upload ran only with a lowered limit. Not built: homes, leases, moves of a home, gRPC between servers, the pack cache, read copies, `tal db copy` and the snapshot that `repo_place` asks for. The read cache is cleared by the removal job itself; the look once a minute at `removal_no` comes with several servers. Of the tests above, parts of 6, 7, 19 and 20 ran.
+**Built (2026-12-30):** shape C with one server, on SQLite and on PostgreSQL: `Objects` for a directory and a bucket, the read cache, the sweep, backup and restore, `tal verify`, removal, `tal contents copy`, and snapshots with their restore. The tests ran against a small S3 server in Go (`internal/taltest`) that checks signatures and can fail on demand. No run used another S3 server or a cloud, and the multipart upload ran only with a lowered limit. Not built: homes, leases, moves of a home, gRPC between servers, the pack cache, read copies, `tal db copy` and the snapshot that `repo_place` asks for. The read cache is cleared by the removal job itself; the look once a minute at `removal_no` comes with several servers. Of the tests above, parts of 6, 7, 19 and 20 ran. The test server also held a body in the middle, and the request was cut.

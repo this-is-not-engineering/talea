@@ -62,6 +62,8 @@ type S3Fault struct {
 	Delay  time.Duration // wait first: a timeout
 	Cut    bool          // send half of the body and drop the connection
 	Lose   bool          // do the write, then drop the connection
+	// Stall holds a body that long: a PUT is not read, a GET stops in the middle.
+	Stall time.Duration
 }
 
 // NewS3 starts a server. The credentials are made now and put into the
@@ -245,6 +247,14 @@ func (s *S3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	key = strings.TrimPrefix(key, "/")
 	q := r.URL.Query()
+	listed := key
+	if key == "" {
+		listed = q.Get("prefix")
+	}
+	f := s.fault(r.Method, listed)
+	if f != nil && r.Method == http.MethodPut {
+		time.Sleep(f.Stall)
+	}
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
 		return
@@ -258,11 +268,6 @@ func (s *S3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.refuse(w, 400, "IncompleteBody")
 		return
 	}
-	listed := key
-	if key == "" {
-		listed = q.Get("prefix")
-	}
-	f := s.fault(r.Method, listed)
 	if f != nil {
 		time.Sleep(f.Delay)
 		if f.Status != 0 {
@@ -287,6 +292,12 @@ func (s *S3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		panic(http.ErrAbortHandler)
 	}
 	w.WriteHeader(rec.Code)
+	if f != nil && f.Stall > 0 && r.Method == http.MethodGet {
+		w.Write(out[:len(out)/2])
+		w.(http.Flusher).Flush()
+		time.Sleep(f.Stall)
+		out = out[len(out)/2:]
+	}
 	w.Write(out)
 }
 
@@ -361,6 +372,14 @@ func (s *S3) serve(w http.ResponseWriter, r *http.Request, key string, q url.Val
 		}
 		s.add(key, s3Version{data: body, at: time.Now()})
 		w.Header().Set("ETag", etag(body))
+	case r.Method == http.MethodGet && q.Get("versionId") != "":
+		for _, v := range s.objects[key] {
+			if v.id == q.Get("versionId") && !v.marker {
+				http.ServeContent(w, r, "", v.at, bytes.NewReader(v.data))
+				return
+			}
+		}
+		s.refuse(w, 404, "NoSuchVersion")
 	case r.Method == http.MethodGet:
 		if top == nil {
 			s.refuse(w, 404, "NoSuchKey")

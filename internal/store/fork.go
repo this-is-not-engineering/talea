@@ -238,6 +238,15 @@ func (s *Store) AddBase(ctx context.Context, repo, pool, id format.RowID, epoch,
 	})
 }
 
+// DropBase deletes the row of a base whose files are gone: nothing can borrow
+// from it, and copies are then built complete from the rows.
+func (s *Store) DropBase(ctx context.Context, id format.RowID) error {
+	return s.update(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `DELETE FROM snapshots WHERE snapshot_id=$1 AND kind='base'`, id[:])
+		return err
+	})
+}
+
 // Bases lists the bases that have a row.
 func (s *Store) Bases(ctx context.Context) (out map[format.RowID]bool, err error) {
 	err = s.view(ctx, func(tx *sql.Tx) error {
