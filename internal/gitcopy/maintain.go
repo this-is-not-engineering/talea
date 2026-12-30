@@ -239,6 +239,9 @@ func (c *Copies) Repack(ctx context.Context, j *store.Job) (time.Duration, error
 		if err := errors.Join(os.WriteFile(marker, nil, 0o600), os.Chtimes(marker, now, now)); err != nil {
 			return 0, unavailable(err)
 		}
+		if err := c.Store.SnapshotDue(ctx, j.Repo); err != nil {
+			return 0, err
+		}
 	}
 	if err := dropTemporary(dir); err != nil {
 		return 0, unavailable(err)

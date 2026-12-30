@@ -6,9 +6,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"io/fs"
-	"os"
-	"path/filepath"
+
+	"path"
 	"slices"
 	"strings"
 	"time"
@@ -215,6 +214,10 @@ func (s *Store) collectJob(ctx context.Context, j *Job) error {
 // unlink deletes the files of one job "unlink". Names are never used again, so
 // it can run twice.
 func (s *Store) unlink(ctx context.Context, j *Job) error {
+	return s.unlinkFiles(ctx, j, false)
+}
+
+func (s *Store) unlinkFiles(ctx context.Context, j *Job, all bool) error {
 	var w unlinkWork
 	if err := json.Unmarshal(j.Payload, &w); err != nil {
 		return err
@@ -226,8 +229,8 @@ func (s *Store) unlink(ctx context.Context, j *Job) error {
 		if i == len(w.Names)/2 {
 			fault.Point("unlink.half")
 		}
-		if err := os.Remove(s.contentPath(&Content{pool: w.Pool, name: name})); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return disk(err)
+		if err := s.deleteFile(ctx, w.Pool, name, all); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -348,23 +351,9 @@ type stray struct {
 // strays lists them. It reads contents first and jobs second: the collector
 // moves a name from the one to the other in one transaction.
 func (s *Store) strays(ctx context.Context) ([]stray, error) {
-	root := filepath.Join(s.dir, "contents")
 	var found []stray
-	err := filepath.WalkDir(root, func(path string, e fs.DirEntry, err error) error {
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil
-		}
-		if err != nil || e.IsDir() {
-			return err
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		rel, err := filepath.Rel(root, path)
-		if err != nil {
-			return err
-		}
-		poolName, name, _ := strings.Cut(filepath.ToSlash(rel), "/")
+	err := s.objects().List(ctx, "contents/", func(object string, _ int64, modified time.Time) error {
+		poolName, name, _ := strings.Cut(strings.TrimPrefix(object, "contents/"), "/")
 		var pool format.RowID
 		var id format.ID
 		_, file, _ := strings.Cut(name, "/")
@@ -375,14 +364,7 @@ func (s *Store) strays(ctx context.Context) ([]stray, error) {
 				return err
 			}
 		}
-		info, err := e.Info()
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		found = append(found, stray{poolName, name, time.Since(info.ModTime()) > strayKept})
+		found = append(found, stray{poolName, name, time.Since(modified) > strayKept})
 		return nil
 	})
 	if err != nil || len(found) == 0 {
@@ -418,10 +400,9 @@ func (s *Store) Sweep(ctx context.Context) error {
 		if !f.old {
 			continue
 		}
-		path := filepath.Join(s.dir, "contents", f.pool, filepath.FromSlash(f.name))
-		if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return disk(err)
+		if err := s.objects().Delete(ctx, path.Join("contents", f.pool, f.name), false); err != nil {
+			return err
 		}
 	}
-	return nil
+	return s.sweepSnapshots(ctx)
 }

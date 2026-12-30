@@ -38,6 +38,13 @@ func contentFiles(t testing.TB, s *Store) []string {
 		out = append(out, filepath.ToSlash(name))
 		return err
 	}))
+	if s.bucket != nil {
+		out = nil
+		must(t, s.bucket.List(ctx, "", func(name string, _ int64, _ time.Time) error {
+			out = append(out, name)
+			return nil
+		}))
+	}
 	return out
 }
 

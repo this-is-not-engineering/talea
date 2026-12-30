@@ -44,10 +44,11 @@ const (
 
 // instance is one running tal serve.
 type instance struct {
-	cfg *Config
-	log *slog.Logger
-	db  *db.DB
-	id  format.RowID
+	cfg   *Config
+	log   *slog.Logger
+	db    *db.DB
+	store *store.Store
+	id    format.RowID
 
 	renewed  atomic.Pointer[time.Time] // when the last update that worked was sent
 	draining atomic.Bool
@@ -100,7 +101,11 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger, listening func(net.
 	}
 	access.Host, access.AnonymousRead = cfg.Host(), cfg.AnonymousRead
 
-	st := store.New(d, cfg.DataDir)
+	st, err := cfg.Store(d)
+	if err != nil {
+		return err
+	}
+	s.store = st
 	if err := st.StartJobs(ctx); err != nil {
 		return err
 	}
@@ -167,7 +172,7 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger, listening func(net.
 	go func() {
 		defer close(jobsDone)
 		defer loseChecks(jobs, st, s.leased, log)()
-		runJobs(jobs, st, imports.Run, copies.Removal, map[string]work{"repack": copies.Repack, "purge_repo": copies.Purge,
+		runJobs(jobs, st, imports.Run, copies.Removal, map[string]work{"repack": copies.Repack, "snapshot": copies.Snapshot, "purge_repo": copies.Purge,
 			"base": copies.Base, "git_copy": copies.ForkCopy, "unborrow": copies.Unborrow}, s.leased, log)
 	}()
 	// After the homes are taken: the copies of this server that lack a move.

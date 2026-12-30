@@ -10,8 +10,10 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/this-is-not-engineering/talea/internal/access"
@@ -40,6 +42,174 @@ type Content struct {
 	name    string // below the directory of the pool
 	stored  int64  // bytes of the file
 	pointer *format.Pointer
+	gone    bool // the file is deleted: no row may name it
+}
+
+// object is the name of the file in the object store.
+func (c *Content) object() string { return "contents/" + c.pool.String() + "/" + c.name }
+
+func (c *Content) gzipped() bool { return strings.HasSuffix(c.name, ".gz") }
+
+// UseBucket puts the files that never change into a bucket. Call it before the
+// first use.
+func (s *Store) UseBucket(b *Bucket) { s.bucket, s.cache = b, newCache(s) }
+
+func (s *Store) objects() Objects {
+	if s.bucket != nil {
+		return s.bucket
+	}
+	return dirObjects{s}
+}
+
+// open reads a content: from its file, or in a bucket through the cache. A file
+// that is too large for the cache is streamed.
+func (s *Store) open(ctx context.Context, c *Content) (io.ReadSeekCloser, error) {
+	if s.bucket == nil {
+		return openFile(s.contentPath(c), c.Size)
+	}
+	if c.Size > cachedUpTo {
+		r, err := s.stream(ctx, *c)
+		if errors.Is(err, fs.ErrNotExist) {
+			err = fmt.Errorf("%w: %w", db.ErrUnavailable, err)
+		}
+		if err != nil {
+			return nil, err
+		}
+		return r, nil
+	}
+	f, err := s.cache.open(ctx, c)
+	if errors.Is(err, fs.ErrNotExist) {
+		err = fmt.Errorf("%w: %w", db.ErrUnavailable, err)
+	}
+	if err != nil {
+		return nil, err
+	}
+	r, err := decode(f, c.gzipped(), c.Size)
+	if err != nil || c.gzipped() {
+		f.Close()
+	}
+	return r, err
+}
+
+// storedFile reads the raw bytes of a content straight from the object store.
+type storedFile struct {
+	io.Reader
+	body io.ReadCloser
+	read error // of the body, not of what it holds
+}
+
+func (s *Store) stored(ctx context.Context, c *Content) (*storedFile, error) {
+	body, err := s.objects().Get(ctx, c.object(), 0, -1)
+	if err != nil {
+		return nil, disk(err)
+	}
+	f := &storedFile{body: body}
+	f.Reader = readFunc(func(p []byte) (int, error) {
+		n, err := body.Read(p)
+		if err != nil && err != io.EOF {
+			f.read = err
+		}
+		return n, err
+	})
+	if c.gzipped() {
+		z, err := gzip.NewReader(f.Reader)
+		if err != nil {
+			defer f.Close()
+			if f.lost() != nil {
+				return nil, f.lost()
+			}
+			return nil, fmt.Errorf("%w: %w", format.ErrDamaged, err)
+		}
+		f.Reader = z
+	}
+	return f, nil
+}
+
+func (f *storedFile) lost() error {
+	if f.read == nil {
+		return nil
+	}
+	return fmt.Errorf("%w: %w", db.ErrUnavailable, f.read)
+}
+
+func (f *storedFile) Close() error { return f.body.Close() }
+
+type readFunc func([]byte) (int, error)
+
+func (f readFunc) Read(p []byte) (int, error) { return f(p) }
+
+// deleteFile deletes one content file. all also removes what a bucket keeps of
+// it, for a removed text.
+func (s *Store) deleteFile(ctx context.Context, pool format.RowID, name string, all bool) error {
+	if s.cache != nil {
+		s.cache.forget(pool.String() + "/" + name)
+	}
+	return s.objects().Delete(ctx, (&Content{pool: pool, name: name}).object(), all)
+}
+
+// putFile stores the file at path under name. The path is gone afterwards.
+func (s *Store) putFile(ctx context.Context, name, path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return disk(err)
+	}
+	defer os.Remove(path)
+	defer f.Close()
+	var sum [32]byte
+	var size int64
+	if s.bucket != nil {
+		if sum, size, err = sum256(f); err != nil {
+			return disk(err)
+		}
+	}
+	return s.objects().Put(ctx, name, f, size, sum)
+}
+
+func (s *Store) tmpFile(pattern string) (*os.File, error) {
+	tmp := filepath.Join(s.dir, "tmp")
+	if err := s.mkdir(tmp); err != nil {
+		return nil, disk(err)
+	}
+	f, err := os.CreateTemp(tmp, pattern)
+	return f, disk(err)
+}
+
+func (s *Store) writeObject(ctx context.Context, name string, b []byte) error {
+	f, err := s.tmpFile("object-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	_, err = f.Write(b)
+	if err := errors.Join(err, f.Close()); err != nil {
+		return disk(err)
+	}
+	return s.putFile(ctx, name, f.Name())
+}
+
+func (s *Store) readObject(ctx context.Context, name string) ([]byte, error) {
+	r, err := s.objects().Get(ctx, name, 0, -1)
+	if err != nil {
+		return nil, disk(err)
+	}
+	defer r.Close()
+	b, err := io.ReadAll(r)
+	if err != nil {
+		return nil, fmt.Errorf("%w: get %s: %w", db.ErrUnavailable, name, err)
+	}
+	return b, nil
+}
+
+// discard deletes files that no row needs. The sweep takes what stays.
+func (s *Store) discard(all bool, contents ...*Content) {
+	ctx, stop := context.WithTimeout(context.Background(), time.Minute)
+	defer stop()
+	for _, c := range contents {
+		c.gone = true
+		if err := s.deleteFile(ctx, c.pool, c.name, all); err != nil {
+			slog.Warn("a file that no row needs stays until the sweep", "error", err)
+		}
+	}
 }
 
 func (s *Store) contentPath(c *Content) string {
@@ -100,21 +270,17 @@ func (s *Store) WriteContent(ctx context.Context, repo format.RowID, r io.Reader
 	if err != nil {
 		return nil, err
 	}
-	c, err := s.writeFile(pool, r, size)
+	// A text that was removed is not stored at all.
+	c, err := s.writeFile(ctx, pool, r, size, func(c *Content, f *os.File) error { return s.refuseBytes(ctx, repo, c, f) })
 	if err != nil {
 		return nil, disk(err)
-	}
-	// A text that was removed does not stay on disk until the sweep.
-	if err := s.refuseBytes(ctx, repo, c); err != nil {
-		if used, e := named(ctx, s.db.Read, c); e == nil && !used {
-			removeFiles([]string{s.contentPath(c)})
-		}
-		return nil, err
 	}
 	return c, nil
 }
 
-func (s *Store) writeFile(pool format.RowID, r io.Reader, size int64) (*Content, error) {
+// writeFile stores a new file of the pool. check, if set, reads it before it is
+// stored.
+func (s *Store) writeFile(ctx context.Context, pool format.RowID, r io.Reader, size int64, check func(*Content, *os.File) error) (*Content, error) {
 	tmp := filepath.Join(s.dir, "tmp")
 	if err := s.mkdir(tmp); err != nil {
 		return nil, err
@@ -162,23 +328,30 @@ func (s *Store) writeFile(pool format.RowID, r io.Reader, size int64) (*Content,
 		return nil, err
 	}
 	fault.Point("content.temp_written")
-	if err := f.Sync(); err != nil {
-		return nil, err
-	}
 
 	var random [8]byte
 	rand.Read(random[:])
 	id := c.ID.String()
 	c.name = fmt.Sprintf("%s/%s.%x%s", id[:2], id, random, suffix)
-	path := s.contentPath(c)
-	if err := s.mkdir(filepath.Dir(path)); err != nil {
-		return nil, err
+	if check != nil {
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			return nil, err
+		}
+		if err := check(c, f); err != nil {
+			return nil, err
+		}
 	}
-	if err := os.Rename(f.Name(), path); err != nil {
+	var sum [32]byte
+	if s.bucket != nil { // the directory needs no checksum
+		if sum, _, err = sum256(f); err != nil {
+			return nil, err
+		}
+	}
+	if err := s.objects().Put(ctx, c.object(), f, c.stored, sum); err != nil {
 		return nil, err
 	}
 	fault.Point("content.renamed")
-	return c, syncDir(filepath.Dir(path))
+	return c, nil
 }
 
 // named tells whether a row names the file of c. Only a file that no row names
@@ -212,8 +385,14 @@ func (s *Store) insertContent(ctx context.Context, tx *sql.Tx, pool format.RowID
 		return false, err
 	}
 	// An earlier call can have deleted it. A row must never name a missing file.
-	if _, err := os.Stat(s.contentPath(c)); err != nil {
-		return false, disk(err)
+	// A bucket is not asked inside a transaction.
+	if c.gone {
+		return false, fmt.Errorf("%w: the file of the content is gone", db.ErrUnavailable)
+	}
+	if s.bucket == nil {
+		if _, err := os.Stat(s.contentPath(c)); err != nil {
+			return false, disk(err)
+		}
 	}
 	res, err := tx.ExecContext(ctx, `INSERT INTO contents (pool_id, content_id, git_id, size, file_name, stored_size, created_at)
 		VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (pool_id, content_id) DO NOTHING`,
@@ -241,15 +420,14 @@ type Upload struct {
 	Git       format.GitID
 	Size      int64
 	ExpiresAt int64 // microseconds
-	unused    []string
+	store     *Store
+	unused    []*Content
 }
 
 // Cleanup deletes the file that no row needs. Call it after the answer is sent.
-func (u *Upload) Cleanup() { removeFiles(u.unused) }
-
-func removeFiles(paths []string) {
-	for _, p := range paths {
-		os.Remove(p) // the sweep takes what stays
+func (u *Upload) Cleanup() {
+	if len(u.unused) > 0 {
+		u.store.discard(false, u.unused...)
 	}
 }
 
@@ -262,7 +440,7 @@ func (s *Store) Upload(ctx context.Context, repo, principal format.RowID, r io.R
 	}
 	var out *Upload
 	err = s.db.Retry(ctx, func() error {
-		out = &Upload{ID: c.ID, Git: c.Git, Size: c.Size, ExpiresAt: now() + uploadLife.Microseconds()}
+		out = &Upload{ID: c.ID, Git: c.Git, Size: c.Size, ExpiresAt: now() + uploadLife.Microseconds(), store: s}
 		return s.db.Tx(ctx, func(tx *sql.Tx) error {
 			if err := s.db.LockPool(ctx, tx, c.pool); err != nil {
 				return err
@@ -275,7 +453,7 @@ func (s *Store) Upload(ctx context.Context, repo, principal format.RowID, r io.R
 				return err
 			}
 			if !used {
-				out.unused = []string{s.contentPath(c)}
+				out.unused = []*Content{c}
 			}
 			_, err = tx.ExecContext(ctx, `INSERT INTO uploads (repo_id, content_id, principal_id, pool_id, expires_at)
 				VALUES ($1,$2,$3,$4,$5) ON CONFLICT (repo_id, content_id, principal_id) DO UPDATE SET expires_at = excluded.expires_at`,
@@ -285,7 +463,7 @@ func (s *Store) Upload(ctx context.Context, repo, principal format.RowID, r io.R
 	})
 	if err != nil {
 		if errors.Is(err, access.ErrDenied) {
-			removeFiles([]string{s.contentPath(c)})
+			s.discard(true, c)
 		}
 		return nil, err
 	}

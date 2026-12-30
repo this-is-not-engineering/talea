@@ -477,7 +477,7 @@ For 5,687 changesets, all trees, changesets and `reached` took 0.9 s `[P]`. The 
 1. Make `<dir>/<UTC time>.partial/`.
 2. SQLite: `VACUUM INTO '…/tal.db'` on an own connection. PostgreSQL: `pg_dump -Fc`. Both give one consistent state while others write, and the collector goes on.
 3. Read the names of the content files from that same state: on SQLite from the copy, on PostgreSQL in a transaction whose snapshot `pg_dump --snapshot` also used. This connection sets `idle_in_transaction_session_timeout` and `statement_timeout` to 0. For each `file_name`: hard-link it from the newest finished backup in `<dir>` if it is there. Otherwise copy it. If a file is missing, a removal ran meanwhile: start again. If it is missing again, stop with an error.
-4. Copy `removals/`. `fsync` everything. `keys/` is **not** copied, and the command says so at its end: keep a copy of it in another place.
+4. Copy `removals/`. `fsync` everything. `keys/` is **not** copied, and the command says so at its end: keep a copy of it in another place. With a bucket, step 3 is left out: the contents stay in the bucket, and its versions keep what was deleted. `tal restore` then needs the same `contents` setting, and puts back the missing files of `removals/`.
 5. Write `manifest.json` (release, schema version, database kind, counts, time). Rename the directory without `.partial`.
 
 To drop an old backup, delete its directory. A backup must end within 14 days, or step 5 refuses. The database copy holds `salt_key`, token hashes and all messages, so protect it like the server. With PostgreSQL and archived logs, copy the contents **after** the time you want to return to. In a bucket, versions do this part (`servers.md`).
@@ -645,7 +645,7 @@ From memory, not read again: `CREATE INDEX CONCURRENTLY`, `syncfs`, advisory loc
 - A forced push that drops very many commits. It writes one draft for each.
 - The speed of "create and move" with the join of chains and the drafts of step 8. The table has it without them.
 - The other parts' share of `moveRefs`, `repo_fork`, `expire` and `purge_repo`.
-- A real power loss. A bucket. Several servers.
+- A real power loss. A real object store (the tests of 2026-12-30 used the test server of `internal/taltest`, see `servers.md`). Several servers.
 - `forced`, the walk over chains for protected branches, `draft_keep`, the daily limit in step 9 of create, the renewal of leases.
 - The delay before `unlink`. The probe deleted at once, which is harder for the races.
 - The answers for SHA-1 collisions. They follow from the unique indexes.

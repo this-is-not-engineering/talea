@@ -98,10 +98,19 @@ func (c *Copies) makeBase(ctx context.Context, repo, pool format.RowID, from str
 	if err != nil {
 		return err
 	}
+	removalNo, err := c.Store.RemovalNo(ctx, repo)
+	if err != nil {
+		return err
+	}
+	if bucket := c.Store.Bucket(); bucket != nil {
+		if err := putBase(ctx, bucket, dir, repo, removalNo, files); err != nil {
+			return err
+		}
+	}
 	if err := os.Rename(tmp, c.baseDir(id)); err != nil {
 		return busy("%w", err)
 	}
-	return c.Store.AddBase(ctx, repo, pool, id, epoch, files, tips, size)
+	return c.Store.AddBase(ctx, repo, pool, id, epoch, removalNo, files, tips, size)
 }
 
 func packFiles(dir string) (out []store.SnapshotFile, total int64, err error) {
@@ -145,10 +154,17 @@ func (c *Copies) borrow(ctx context.Context, info *store.Repo, dir string) (how 
 	if err != nil {
 		return haveNone, "", busy("%w", err)
 	}
-	// shortcut: a base that is not on this disk, after a restore, makes a copy
-	// that borrows nothing; fetch it when there is object storage.
+	// A base that is not on this disk comes from the bucket. Without one, or if
+	// it cannot be fetched, the copy borrows nothing and is built complete.
 	if _, err := os.Stat(objects); errors.Is(err, fs.ErrNotExist) {
-		return haveNone, "", nil
+		bucket := c.Store.Bucket()
+		if bucket == nil {
+			return haveNone, "", nil
+		}
+		if err := c.fetchBase(ctx, bucket, base); err != nil {
+			c.Log.Warn("fetch the base of a pool", "repo_id", info.Access.ID.String(), "cause", err.Error())
+			return haveNone, "", nil
+		}
 	}
 	if err := os.WriteFile(filepath.Join(dir, "objects", "info", "alternates"), []byte(objects+"\n"), 0o600); err != nil {
 		return haveNone, "", busy("%w", err)
@@ -262,5 +278,9 @@ func (c *Copies) Unborrow(ctx context.Context, j *store.Job) (time.Duration, err
 	if err := os.Remove(alternates); err != nil {
 		return 0, busy("%w", err)
 	}
-	return store.Once, nil
+	// The snapshots from before need the base.
+	if err := c.Store.DropCopySnapshots(ctx, j.Repo); err != nil {
+		return 0, err
+	}
+	return store.Once, c.Store.SnapshotDue(ctx, j.Repo)
 }

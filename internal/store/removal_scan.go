@@ -140,8 +140,8 @@ func (s *Store) contentsSince(ctx context.Context, pool format.RowID, since int6
 }
 
 // searchFile gives the place in ns of a needle that the content holds, or -1.
-func (s *Store) searchFile(c *Content, ns needles) (int, error) {
-	r, err := openFile(s.contentPath(c), c.Size)
+func (s *Store) searchFile(ctx context.Context, c *Content, ns needles) (int, error) {
+	r, err := s.open(ctx, c)
 	if err != nil {
 		return -1, disk(err)
 	}
@@ -184,7 +184,7 @@ func (s *Store) search(ctx context.Context, j *job, since int64) error {
 			if made[c.ID] {
 				continue
 			}
-			found, err := s.searchFile(&c.Content, j.ns)
+			found, err := s.searchFile(ctx, &c.Content, j.ns)
 			if err != nil {
 				return err
 			}

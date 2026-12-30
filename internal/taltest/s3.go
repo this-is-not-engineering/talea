@@ -164,24 +164,31 @@ func (s *S3) Age(by time.Duration) {
 	}
 }
 
-// Contains tells whether any version that is kept has part in its bytes, as
-// they are or unpacked.
-func (s *S3) Contains(part string) bool {
+// Each gives every version that the bucket keeps of the keys below prefix.
+func (s *S3) Each(prefix string, f func(key string, data []byte)) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for _, versions := range s.objects {
+	for key, versions := range s.objects {
 		for _, v := range versions {
-			if bytes.Contains(v.data, []byte(part)) {
-				return true
-			}
-			if z, err := gzip.NewReader(bytes.NewReader(v.data)); err == nil {
-				if raw, err := io.ReadAll(z); err == nil && bytes.Contains(raw, []byte(part)) {
-					return true
-				}
+			if strings.HasPrefix(key, prefix) && !v.marker {
+				f(key, v.data)
 			}
 		}
 	}
-	return false
+}
+
+// Contains tells whether any version that is kept has part in its bytes, as
+// they are or unpacked.
+func (s *S3) Contains(part string) (found bool) {
+	s.Each("", func(_ string, data []byte) {
+		if z, err := gzip.NewReader(bytes.NewReader(data)); err == nil {
+			if raw, err := io.ReadAll(z); err == nil {
+				data = raw
+			}
+		}
+		found = found || bytes.Contains(data, []byte(part))
+	})
+	return found
 }
 
 // Requests counts the requests with this method whose key has part.

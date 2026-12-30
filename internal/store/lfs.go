@@ -84,10 +84,10 @@ func (s *Store) PutObject(ctx context.Context, repo, principal format.RowID, oid
 		return nil, err
 	}
 	if c.ID != oid {
-		removeFiles([]string{s.contentPath(c)})
+		s.discard(false, c)
 		return nil, fmt.Errorf("%w: the bytes do not have the id %s", format.ErrInvalid, oid)
 	}
-	var unused []string
+	var unused []*Content
 	err = s.update(ctx, func(tx *sql.Tx) error {
 		unused = nil
 		if err := s.db.LockPool(ctx, tx, c.pool); err != nil {
@@ -101,17 +101,17 @@ func (s *Store) PutObject(ctx context.Context, repo, principal format.RowID, oid
 			return err
 		}
 		if !used {
-			unused = []string{s.contentPath(c)}
+			unused = []*Content{c}
 		}
 		return insertObject(ctx, tx, repo, c.pool, principal, oid)
 	})
 	if err != nil {
 		if errors.Is(err, access.ErrDenied) {
-			removeFiles([]string{s.contentPath(c)})
+			s.discard(true, c)
 		}
 		return nil, err
 	}
-	return func() { removeFiles(unused) }, nil
+	return func() { s.discard(false, unused...) }, nil
 }
 
 // keptOut refuses what a removal keeps out, in the transaction that would give
@@ -142,7 +142,7 @@ type Object struct {
 }
 
 // giveObject writes the rows of one object of a new changeset.
-func (s *Store) giveObject(ctx context.Context, tx *sql.Tx, repo, pool format.RowID, c *access.Caller, o Object) (unused []string, err error) {
+func (s *Store) giveObject(ctx context.Context, tx *sql.Tx, repo, pool format.RowID, c *access.Caller, o Object) (unused []*Content, err error) {
 	if err := keptOut(ctx, tx, pool, repo, o.ID); err != nil {
 		return nil, err
 	}
@@ -152,7 +152,7 @@ func (s *Store) giveObject(ctx context.Context, tx *sql.Tx, repo, pool format.Ro
 			return nil, err
 		}
 		if !used {
-			unused = []string{s.contentPath(o.Content)}
+			unused = []*Content{o.Content}
 		}
 		return unused, insertObject(ctx, tx, repo, pool, c.Principal, o.ID)
 	}
