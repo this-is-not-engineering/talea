@@ -1,56 +1,59 @@
 package taltest
 
-// A small S3 server with versions, only what this program uses. It checks the
-// signature of each request, and a test can switch faults on.
+// A real MinIO server, one for each test program, behind a small proxy that
+// counts the requests and can fail on demand. What looks into a bucket asks
+// MinIO itself.
 
 import (
 	"bytes"
 	"compress/gzip"
-	"crypto/hmac"
+	"context"
 	"crypto/rand"
-	"crypto/sha1"
-	"crypto/sha256"
-	"encoding/base64"
-	"encoding/binary"
 	"encoding/hex"
-	"encoding/xml"
+	"errors"
 	"fmt"
-	"hash/crc32"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
+
+	"github.com/minio/minio-go/v7"
+	"github.com/minio/minio-go/v7/pkg/credentials"
 )
 
-const (
-	s3Bucket = "tal"
-	s3Region = "us-east-1"
-)
+const s3Region = "us-east-1"
 
-// S3 is one server with one bucket, which keeps versions.
+// S3 is one bucket of the server, which keeps versions.
 type S3 struct {
-	URL, KeyID, Secret string
+	URL, KeyID, Secret string // URL is the proxy
 
-	mu      sync.Mutex
-	objects map[string][]s3Version // newest last
-	uploads map[string]map[int][]byte
-	faults  []*S3Fault
-	log     []string // "METHOD key", for the tests to count
-	page    int      // entries of one page of a list
-	n       int
+	t      *testing.T
+	bucket string
+	c      *minio.Client // straight to MinIO
+
+	mu     sync.Mutex
+	faults []*S3Fault
+	log    []string // "METHOD key", for the tests to count
+	aged   map[s3Listed]time.Duration
 }
 
-type s3Version struct {
-	id     string
-	data   []byte
-	marker bool // a delete marker
-	at     time.Time
+// s3Listed is one version, as a list names it.
+type s3Listed struct {
+	key string
+	ms  int64
 }
 
 // S3Fault changes the answer of the requests that it matches.
@@ -66,23 +69,126 @@ type S3Fault struct {
 	Stall time.Duration
 }
 
-// NewS3 starts a server. The credentials are made now and put into the
+// NewS3 makes an empty bucket with versions. The credentials are put into the
 // environment, where the client looks for them.
 func NewS3(t *testing.T) *S3 {
 	t.Helper()
-	secret := func() string {
-		var b [20]byte
-		rand.Read(b[:])
-		return hex.EncodeToString(b[:])
+	m := &minioServer
+	m.once.Do(startMinio)
+	if m.err != nil {
+		t.Fatalf("MinIO is needed (go install %s): %v", minioModule, m.err)
 	}
-	s := &S3{KeyID: "KEY" + secret()[:16], Secret: secret(), objects: map[string][]s3Version{}, uploads: map[string]map[int][]byte{}, page: 2}
-	server := httptest.NewServer(s)
-	t.Cleanup(server.Close)
-	s.URL = server.URL
+	s := &S3{t: t, KeyID: m.keyID, Secret: m.secret, c: m.c,
+		bucket: "tal-" + strconv.FormatInt(m.buckets.Add(1), 10), aged: map[s3Listed]time.Duration{}}
+	if err := m.c.MakeBucket(background, s.bucket, minio.MakeBucketOptions{Region: s3Region}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.c.EnableVersioning(background, s.bucket); err != nil {
+		t.Fatal(err)
+	}
+	proxy := httptest.NewServer(s)
+	t.Cleanup(proxy.Close)
+	s.URL = proxy.URL
 	t.Setenv("AWS_ACCESS_KEY_ID", s.KeyID)
 	t.Setenv("AWS_SECRET_ACCESS_KEY", s.Secret)
 	t.Setenv("AWS_SESSION_TOKEN", "")
 	return s
+}
+
+// The release whose source builds the program. dl.min.io has no binaries of it.
+const minioModule = "github.com/minio/minio@RELEASE.2025-10-15T17-29-55Z"
+
+var minioServer struct {
+	once                sync.Once
+	err                 error
+	addr, keyID, secret string
+	c                   *minio.Client
+	pipe                io.Closer // held open: when it closes, the server ends
+	buckets             atomic.Int64
+}
+
+// As for PostgreSQL, the shell outlives the test program, also after kill -9:
+// the pipe closes, cat ends, and the shell kills MinIO and removes its data.
+const minioScript = `trap '' HUP INT TERM PIPE
+dir=$1 bin=$2 addr=$3
+trap 'rm -rf "$dir"' EXIT
+"$bin" server --quiet --address "$addr" "$dir/data" >"$dir/log" 2>&1 & p=$!
+cat >/dev/null
+kill -KILL "$p" 2>/dev/null
+wait "$p"
+`
+
+func startMinio() {
+	m := &minioServer
+	m.err = func() error {
+		bin, err := minioBin()
+		if err != nil {
+			return err
+		}
+		// shortcut: another process can take the port before MinIO does; try
+		// another port if that is ever seen.
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			return err
+		}
+		m.addr = l.Addr().String()
+		l.Close()
+		secret := func() string {
+			var b [20]byte
+			rand.Read(b[:])
+			return hex.EncodeToString(b[:])
+		}
+		m.keyID, m.secret = "KEY"+secret()[:16], secret()
+		dir, err := os.MkdirTemp("", "tal-minio-")
+		if err != nil {
+			return err
+		}
+		cmd := exec.Command("/bin/sh", "-c", minioScript, "sh", dir, bin, m.addr)
+		cmd.Dir = dir
+		// Nothing of this machine: no proxy, no settings, no check for updates.
+		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + dir, "MINIO_ROOT_USER=" + m.keyID,
+			"MINIO_ROOT_PASSWORD=" + m.secret, "MINIO_BROWSER=off", "MINIO_UPDATE=off", "MINIO_CI_CD=1"}
+		// Its own group: a Ctrl-C in the terminal must not stop the cleanup.
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		pipe, err := cmd.StdinPipe()
+		if err == nil {
+			err = cmd.Start()
+		}
+		if err != nil {
+			os.RemoveAll(dir)
+			return err
+		}
+		m.pipe = pipe
+		if m.c, err = minio.New(m.addr, &minio.Options{Creds: credentials.NewStaticV4(m.keyID, m.secret, ""),
+			Region: s3Region, MaxRetries: 1}); err != nil {
+			return err
+		}
+		for deadline := time.Now().Add(time.Minute); ; time.Sleep(100 * time.Millisecond) {
+			if _, err = m.c.ListBuckets(background); err == nil {
+				return nil
+			}
+			if time.Now().After(deadline) {
+				log, _ := os.ReadFile(filepath.Join(dir, "log"))
+				pipe.Close()
+				cmd.Wait()
+				return fmt.Errorf("it does not answer: %v\n%s", err, log)
+			}
+		}
+	}()
+}
+
+// minioBin finds the program in PATH, or else where go install puts it.
+func minioBin() (string, error) {
+	if p, err := exec.LookPath("minio"); err == nil {
+		return filepath.Abs(p)
+	}
+	out, err := exec.Command("go", "env", "GOPATH").Output()
+	if list := filepath.SplitList(strings.TrimSpace(string(out))); err == nil && len(list) > 0 {
+		if p, err := exec.LookPath(filepath.Join(list[0], "bin", "minio")); err == nil {
+			return p, nil
+		}
+	}
+	return "", errors.New("minio is not in PATH or in the bin directory of GOPATH")
 }
 
 // Env is what another program needs to reach the server.
@@ -92,7 +198,7 @@ func (s *S3) Env() []string {
 
 // Contents is the value of the setting "contents".
 func (s *S3) Contents(prefix string) string {
-	return fmt.Sprintf(`{"endpoint":%q,"region":%q,"bucket":%q,"prefix":%q}`, s.URL, s3Region, s3Bucket, prefix)
+	return fmt.Sprintf(`{"endpoint":%q,"region":%q,"bucket":%q,"prefix":%q}`, s.URL, s3Region, s.bucket, prefix)
 }
 
 // Fail switches a fault on.
@@ -109,72 +215,89 @@ func (s *S3) Heal() {
 	s.faults = nil
 }
 
-// Keys are the names that are there, below prefix.
-func (s *S3) Keys(prefix string) []string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var out []string
-	for k, v := range s.objects {
-		if strings.HasPrefix(k, prefix) && !v[len(v)-1].marker {
-			out = append(out, k)
+// list asks MinIO. An error fails the test: an empty answer could pass it.
+func (s *S3) list(prefix string, versions bool) (out []minio.ObjectInfo) {
+	ctx, stop := context.WithCancel(background)
+	defer stop()
+	for o := range s.c.ListObjects(ctx, s.bucket, minio.ListObjectsOptions{Prefix: prefix, Recursive: true, WithVersions: versions}) {
+		if o.Err != nil {
+			s.t.Error("MinIO:", o.Err)
+			break
 		}
+		out = append(out, o)
 	}
-	slices.Sort(out)
+	return out
+}
+
+// Keys are the names that are there, below prefix.
+func (s *S3) Keys(prefix string) (out []string) {
+	for _, o := range s.list(prefix, false) {
+		out = append(out, o.Key)
+	}
 	return out
 }
 
 // Versions are the names of which any version is kept, below prefix.
-func (s *S3) Versions(prefix string) []string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var out []string
-	for k := range s.objects {
-		if strings.HasPrefix(k, prefix) {
-			out = append(out, k)
-		}
+func (s *S3) Versions(prefix string) (out []string) {
+	for _, o := range s.list(prefix, true) {
+		out = append(out, o.Key)
 	}
-	slices.Sort(out)
-	return out
+	return slices.Compact(out)
+}
+
+func (s *S3) get(key, version string) []byte {
+	o, err := s.c.GetObject(background, s.bucket, key, minio.GetObjectOptions{VersionID: version})
+	var data []byte
+	if err == nil {
+		defer o.Close()
+		data, err = io.ReadAll(o)
+	}
+	if err != nil {
+		if minio.ToErrorResponse(err).Code != "NoSuchKey" {
+			s.t.Error("MinIO:", err)
+		}
+		return nil
+	}
+	return data
 }
 
 // Data is what the server holds under key, or nil.
-func (s *S3) Data(key string) []byte {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if v := s.objects[key]; len(v) > 0 && !v[len(v)-1].marker {
-		return slices.Clone(v[len(v)-1].data)
-	}
-	return nil
-}
+func (s *S3) Data(key string) []byte { return s.get(key, "") }
 
-// Set writes under key without a request: damage, or a file that nobody made.
+// Set writes under key without the proxy: damage, or a file that nobody made.
 // age sets the time of the change back.
 func (s *S3) Set(key string, data []byte, age time.Duration) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.add(key, s3Version{data: slices.Clone(data), at: time.Now().Add(-age)})
+	if _, err := s.c.PutObject(background, s.bucket, key, bytes.NewReader(data), int64(len(data)), minio.PutObjectOptions{}); err != nil {
+		s.t.Error("MinIO:", err)
+	}
+	if age != 0 {
+		s.older(key, age, func(o minio.ObjectInfo) bool { return o.Key == key && o.IsLatest })
+	}
 }
 
 // Age sets the time of the change of every version back.
 func (s *S3) Age(by time.Duration) {
+	s.older("", by, func(minio.ObjectInfo) bool { return true })
+}
+
+// older notes what the proxy takes from the times of a list: MinIO sets the
+// times itself.
+func (s *S3) older(prefix string, by time.Duration, pick func(minio.ObjectInfo) bool) {
+	all := s.list(prefix, true)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for _, versions := range s.objects {
-		for i := range versions {
-			versions[i].at = versions[i].at.Add(-by)
+	for _, o := range all {
+		if pick(o) {
+			s.aged[s3Listed{o.Key, o.LastModified.UnixMilli()}] += by
 		}
 	}
 }
 
 // Each gives every version that the bucket keeps of the keys below prefix.
 func (s *S3) Each(prefix string, f func(key string, data []byte)) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for key, versions := range s.objects {
-		for _, v := range versions {
-			if strings.HasPrefix(key, prefix) && !v.marker {
-				f(key, v.data)
-			}
+	for _, o := range s.list(prefix, true) {
+		if !o.IsDeleteMarker {
+			f(o.Key, s.get(o.Key, o.VersionID))
 		}
 	}
 }
@@ -206,14 +329,8 @@ func (s *S3) Requests(method, part string) (n int) {
 	return n
 }
 
-// add puts a new version on top. s.mu is held.
-func (s *S3) add(key string, v s3Version) {
-	s.n++
-	v.id = strconv.Itoa(s.n)
-	s.objects[key] = append(s.objects[key], v)
-}
-
-func (s *S3) fault(method, key string) *S3Fault {
+// fault notes the request and gives the fault for it, or an empty one.
+func (s *S3) fault(method, key string) S3Fault {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.log = append(s.log, method+" "+key)
@@ -222,344 +339,98 @@ func (s *S3) fault(method, key string) *S3Fault {
 			if f.Times > 0 {
 				f.Times--
 			}
-			return f
+			return *f
 		}
 	}
-	return nil
-}
-
-// refuse answers with an error. The message repeats the key id, as a real
-// server does: no error of the program may show it.
-func (s *S3) refuse(w http.ResponseWriter, status int, code string) {
-	w.Header().Set("Content-Type", "application/xml")
-	w.WriteHeader(status)
-	fmt.Fprintf(w, "<Error><Code>%s</Code><Message>no, %s</Message><AWSAccessKeyId>%s</AWSAccessKeyId></Error>", code, s.KeyID, s.KeyID)
+	return S3Fault{}
 }
 
 var s3Codes = map[int]string{403: "AccessDenied", 409: "ConditionalRequestConflict", 412: "PreconditionFailed",
 	500: "InternalError", 503: "SlowDown"}
 
+// Without compression the proxy passes on what the client and MinIO said.
+var s3Transport = &http.Transport{DisableCompression: true, MaxIdleConnsPerHost: 64}
+
+// ServeHTTP is the proxy. It keeps the Host header, so MinIO checks the
+// signature that the client made.
 func (s *S3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	key, ok := strings.CutPrefix(r.URL.Path, "/"+s3Bucket)
-	if !ok {
-		s.refuse(w, 404, "NoSuchBucket")
-		return
-	}
-	key = strings.TrimPrefix(key, "/")
-	q := r.URL.Query()
-	listed := key
+	_, key, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/")
+	list := r.Method == http.MethodGet && key == ""
 	if key == "" {
-		listed = q.Get("prefix")
+		key = r.URL.Query().Get("prefix")
 	}
-	f := s.fault(r.Method, listed)
-	if f != nil && r.Method == http.MethodPut {
+	f := s.fault(r.Method, key)
+	if r.Method == http.MethodPut {
 		time.Sleep(f.Stall)
 	}
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
 		return
 	}
-	if code := s.signed(r, body); code != "" {
-		s.refuse(w, 403, code)
+	time.Sleep(f.Delay)
+	if f.Status != 0 {
+		// The message repeats the key id, as a real server does: no error of the
+		// program may show it.
+		w.Header().Set("Content-Type", "application/xml")
+		w.WriteHeader(f.Status)
+		fmt.Fprintf(w, "<Error><Code>%s</Code><Message>no, %s</Message><AWSAccessKeyId>%s</AWSAccessKeyId></Error>", s3Codes[f.Status], s.KeyID, s.KeyID)
 		return
 	}
-	body, err = unchunk(r, body)
+	// A client that gave up does not stop what it asked for.
+	out := r.Clone(context.WithoutCancel(r.Context()))
+	out.RequestURI, out.URL.Scheme, out.URL.Host = "", "http", minioServer.addr
+	out.Body, out.ContentLength, out.TransferEncoding = io.NopCloser(bytes.NewReader(body)), int64(len(body)), nil
+	if len(body) == 0 {
+		out.Body = http.NoBody
+	}
+	res, err := s3Transport.RoundTrip(out)
 	if err != nil {
-		s.refuse(w, 400, "IncompleteBody")
-		return
-	}
-	if f != nil {
-		time.Sleep(f.Delay)
-		if f.Status != 0 {
-			s.refuse(w, f.Status, s3Codes[f.Status])
-			return
-		}
-	}
-	rec := httptest.NewRecorder()
-	s.serve(rec, r, key, q, body)
-	if f != nil && f.Lose {
 		panic(http.ErrAbortHandler)
 	}
-	for k, v := range rec.Header() {
+	defer res.Body.Close()
+	answer, err := io.ReadAll(res.Body)
+	if err != nil || f.Lose {
+		panic(http.ErrAbortHandler)
+	}
+	if list {
+		answer = s.backdate(answer)
+	}
+	for k, v := range res.Header {
 		w.Header()[k] = v
 	}
-	out := rec.Body.Bytes()
-	if f != nil && f.Cut {
-		w.Header().Set("Content-Length", strconv.Itoa(len(out)))
-		w.WriteHeader(rec.Code)
-		w.Write(out[:len(out)/2])
+	w.WriteHeader(res.StatusCode)
+	if f.Cut {
+		w.Write(answer[:len(answer)/2])
 		w.(http.Flusher).Flush()
 		panic(http.ErrAbortHandler)
 	}
-	w.WriteHeader(rec.Code)
-	if f != nil && f.Stall > 0 && r.Method == http.MethodGet {
-		w.Write(out[:len(out)/2])
+	if f.Stall > 0 && r.Method == http.MethodGet {
+		w.Write(answer[:len(answer)/2])
 		w.(http.Flusher).Flush()
 		time.Sleep(f.Stall)
-		out = out[len(out)/2:]
+		answer = answer[len(answer)/2:]
 	}
-	w.Write(out)
+	w.Write(answer)
 }
 
-func (s *S3) serve(w http.ResponseWriter, r *http.Request, key string, q url.Values, body []byte) {
+var listedTime = regexp.MustCompile(`<Key>([^<]*)</Key><LastModified>([^<]*)</LastModified>`)
+
+// backdate takes the age from the times of a list. A time has a fixed width, so
+// the length of the answer stays.
+func (s *S3) backdate(answer []byte) []byte {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var top *s3Version
-	if v := s.objects[key]; len(v) > 0 && !v[len(v)-1].marker {
-		top = &v[len(v)-1]
+	if len(s.aged) == 0 {
+		return answer
 	}
-	etag := func(b []byte) string { h := sha1.Sum(b); return `"` + hex.EncodeToString(h[:]) + `"` }
-	switch {
-	case key == "" && r.Method == http.MethodGet && q.Has("location"):
-		fmt.Fprintf(w, "<LocationConstraint>%s</LocationConstraint>", s3Region)
-	case key == "" && r.Method == http.MethodGet && q.Has("versions"):
-		s.listVersions(w, q)
-	case key == "" && r.Method == http.MethodGet:
-		s.list(w, q)
-	case r.Method == http.MethodPost && q.Has("uploads"):
-		s.n++
-		id := "upload-" + strconv.Itoa(s.n)
-		s.uploads[id] = map[int][]byte{}
-		fmt.Fprintf(w, "<InitiateMultipartUploadResult><Bucket>%s</Bucket><Key>%s</Key><UploadId>%s</UploadId></InitiateMultipartUploadResult>", s3Bucket, key, id)
-	case r.Method == http.MethodPut && q.Has("partNumber"):
-		parts := s.uploads[q.Get("uploadId")]
-		n, err := strconv.Atoi(q.Get("partNumber"))
-		if parts == nil || err != nil {
-			s.refuse(w, 404, "NoSuchUpload")
-			return
+	return listedTime.ReplaceAllFunc(answer, func(m []byte) []byte {
+		g := listedTime.FindSubmatch(m)
+		key, err := url.QueryUnescape(string(g[1])) // minio-go asks for encoded keys
+		at, err2 := time.Parse(time.RFC3339, string(g[2]))
+		if err != nil || err2 != nil {
+			return m
 		}
-		if !checksums(r, body) {
-			s.refuse(w, 400, "BadDigest")
-			return
-		}
-		parts[n] = body
-		w.Header().Set("ETag", etag(body))
-	case r.Method == http.MethodPost && q.Has("uploadId"):
-		parts := s.uploads[q.Get("uploadId")]
-		var all []byte
-		for i := 1; i <= len(parts); i++ {
-			all = append(all, parts[i]...)
-		}
-		delete(s.uploads, q.Get("uploadId"))
-		if parts == nil {
-			s.refuse(w, 404, "NoSuchUpload")
-			return
-		}
-		s.add(key, s3Version{data: all, at: time.Now()})
-		fmt.Fprintf(w, "<CompleteMultipartUploadResult><Bucket>%s</Bucket><Key>%s</Key><ETag>%s</ETag></CompleteMultipartUploadResult>", s3Bucket, key, etag(all))
-	case r.Method == http.MethodDelete && q.Has("uploadId"):
-		delete(s.uploads, q.Get("uploadId"))
-		w.WriteHeader(http.StatusNoContent)
-	case r.Method == http.MethodPut && r.Header.Get("x-amz-copy-source") != "":
-		from, _ := url.PathUnescape(r.Header.Get("x-amz-copy-source"))
-		from, _ = strings.CutPrefix(strings.TrimPrefix(from, "/"), s3Bucket+"/")
-		v := s.objects[from]
-		if len(v) == 0 || v[len(v)-1].marker {
-			s.refuse(w, 404, "NoSuchKey")
-			return
-		}
-		data := v[len(v)-1].data
-		s.add(key, s3Version{data: data, at: time.Now()})
-		fmt.Fprintf(w, "<CopyObjectResult><ETag>%s</ETag><LastModified>%s</LastModified></CopyObjectResult>", etag(data), s3Time(time.Now()))
-	case r.Method == http.MethodPut:
-		if r.Header.Get("If-None-Match") == "*" && top != nil {
-			s.refuse(w, 412, "PreconditionFailed")
-			return
-		}
-		if !checksums(r, body) {
-			s.refuse(w, 400, "BadDigest")
-			return
-		}
-		s.add(key, s3Version{data: body, at: time.Now()})
-		w.Header().Set("ETag", etag(body))
-	case r.Method == http.MethodGet && q.Get("versionId") != "":
-		for _, v := range s.objects[key] {
-			if v.id == q.Get("versionId") && !v.marker {
-				http.ServeContent(w, r, "", v.at, bytes.NewReader(v.data))
-				return
-			}
-		}
-		s.refuse(w, 404, "NoSuchVersion")
-	case r.Method == http.MethodGet:
-		if top == nil {
-			s.refuse(w, 404, "NoSuchKey")
-			return
-		}
-		w.Header().Set("ETag", etag(top.data))
-		http.ServeContent(w, r, "", top.at, bytes.NewReader(top.data))
-	case r.Method == http.MethodDelete:
-		if id := q.Get("versionId"); id != "" {
-			s.objects[key] = slices.DeleteFunc(s.objects[key], func(v s3Version) bool { return v.id == id })
-			if len(s.objects[key]) == 0 {
-				delete(s.objects, key)
-			}
-		} else if top != nil {
-			s.add(key, s3Version{marker: true, at: time.Now()})
-		}
-		w.WriteHeader(http.StatusNoContent)
-	default:
-		s.refuse(w, 501, "NotImplemented")
-	}
-}
-
-func s3Time(t time.Time) string { return t.UTC().Format("2006-01-02T15:04:05.000Z") }
-
-func (s *S3) keysBelow(prefix, after string) []string {
-	var out []string
-	for k := range s.objects {
-		if strings.HasPrefix(k, prefix) && k > after {
-			out = append(out, k)
-		}
-	}
-	slices.Sort(out)
-	return out
-}
-
-func escaped(s string) string {
-	var b bytes.Buffer
-	xml.EscapeText(&b, []byte(s))
-	return b.String()
-}
-
-// list is ListObjectsV2. The token is the last key of the page before.
-func (s *S3) list(w io.Writer, q url.Values) {
-	keys := slices.DeleteFunc(s.keysBelow(q.Get("prefix"), q.Get("continuation-token")), func(k string) bool {
-		v := s.objects[k]
-		return v[len(v)-1].marker
+		old := at.Add(-s.aged[s3Listed{key, at.UnixMilli()}]).UTC().Format("2006-01-02T15:04:05.000Z")
+		return bytes.Replace(m, g[2], []byte(old), 1)
 	})
-	more := len(keys) > s.page
-	if more {
-		keys = keys[:s.page]
-	}
-	fmt.Fprintf(w, "<ListBucketResult><Name>%s</Name><KeyCount>%d</KeyCount><IsTruncated>%t</IsTruncated>", s3Bucket, len(keys), more)
-	if more {
-		fmt.Fprintf(w, "<NextContinuationToken>%s</NextContinuationToken>", escaped(keys[len(keys)-1]))
-	}
-	for _, k := range keys {
-		v := s.objects[k][len(s.objects[k])-1]
-		fmt.Fprintf(w, "<Contents><Key>%s</Key><LastModified>%s</LastModified><Size>%d</Size></Contents>", escaped(k), s3Time(v.at), len(v.data))
-	}
-	fmt.Fprint(w, "</ListBucketResult>")
-}
-
-// listVersions is ListObjectVersions, all versions of a key on one page.
-func (s *S3) listVersions(w io.Writer, q url.Values) {
-	keys := s.keysBelow(q.Get("prefix"), q.Get("key-marker"))
-	more := len(keys) > s.page
-	if more {
-		keys = keys[:s.page]
-	}
-	fmt.Fprintf(w, "<ListVersionsResult><Name>%s</Name><IsTruncated>%t</IsTruncated>", s3Bucket, more)
-	if more {
-		fmt.Fprintf(w, "<NextKeyMarker>%s</NextKeyMarker>", escaped(keys[len(keys)-1]))
-	}
-	for _, k := range keys {
-		for i := len(s.objects[k]) - 1; i >= 0; i-- {
-			v, tag := s.objects[k][i], "Version"
-			if v.marker {
-				tag = "DeleteMarker"
-			}
-			fmt.Fprintf(w, "<%s><Key>%s</Key><VersionId>%s</VersionId><IsLatest>%t</IsLatest><LastModified>%s</LastModified><Size>%d</Size></%s>",
-				tag, escaped(k), v.id, i == len(s.objects[k])-1, s3Time(v.at), len(v.data), tag)
-		}
-	}
-	fmt.Fprint(w, "</ListVersionsResult>")
-}
-
-// checksums compares the checksum headers that the request names with the body.
-func checksums(r *http.Request, body []byte) bool {
-	sum := sha256.Sum256(body)
-	want := map[string]string{
-		"x-amz-checksum-sha256": base64.StdEncoding.EncodeToString(sum[:]),
-		"x-amz-checksum-crc32c": base64.StdEncoding.EncodeToString(binary.BigEndian.AppendUint32(nil, crc32.Checksum(body, crc32.MakeTable(crc32.Castagnoli)))),
-	}
-	for name, is := range want {
-		// A trailer is in r.Trailer once unchunk has read it.
-		if got := r.Header.Get(name) + r.Trailer.Get(name); got != "" && got != is {
-			return false
-		}
-	}
-	return true
-}
-
-// unchunk takes the body of the client's streaming form apart: chunks, then
-// trailers, which go into r.Trailer.
-func unchunk(r *http.Request, body []byte) ([]byte, error) {
-	if !strings.HasPrefix(r.Header.Get("x-amz-content-sha256"), "STREAMING-") {
-		return body, nil
-	}
-	var out []byte
-	r.Trailer = http.Header{}
-	for {
-		line, rest, ok := bytes.Cut(body, []byte("\r\n"))
-		size, _, _ := strings.Cut(string(line), ";")
-		n, err := strconv.ParseInt(size, 16, 64)
-		if !ok || err != nil || n < 0 || n > int64(len(rest)) {
-			return nil, fmt.Errorf("not a chunk")
-		}
-		if n == 0 {
-			for _, l := range strings.Split(string(rest), "\n") {
-				if name, value, ok := strings.Cut(strings.TrimSpace(l), ":"); ok {
-					r.Trailer.Set(name, value)
-				}
-			}
-			return out, nil
-		}
-		out = append(out, rest[:n]...)
-		body = bytes.TrimPrefix(rest[n:], []byte("\r\n"))
-	}
-}
-
-// signed checks Signature Version 4 of the headers. It gives the error code, or "".
-func (s *S3) signed(r *http.Request, body []byte) string {
-	auth, ok := strings.CutPrefix(r.Header.Get("Authorization"), "AWS4-HMAC-SHA256 ")
-	if !ok {
-		return "AccessDenied"
-	}
-	field := map[string]string{}
-	for _, p := range strings.Split(auth, ",") {
-		k, v, _ := strings.Cut(strings.TrimSpace(p), "=")
-		field[k] = v
-	}
-	id, scope, _ := strings.Cut(field["Credential"], "/")
-	if id != s.KeyID {
-		return "InvalidAccessKeyId"
-	}
-	date, _, _ := strings.Cut(scope, "/")
-	payload := r.Header.Get("x-amz-content-sha256")
-	if len(payload) == 2*sha256.Size {
-		sum := sha256.Sum256(body)
-		if payload != hex.EncodeToString(sum[:]) {
-			return "XAmzContentSHA256Mismatch"
-		}
-	}
-	var headers strings.Builder
-	for _, name := range strings.Split(field["SignedHeaders"], ";") {
-		value := strings.Join(r.Header.Values(name), ",")
-		switch name {
-		case "host":
-			value = r.Host
-		case "content-length":
-			value = strconv.FormatInt(r.ContentLength, 10)
-		}
-		headers.WriteString(name + ":" + strings.TrimSpace(value) + "\n")
-	}
-	path, _, _ := strings.Cut(r.RequestURI, "?")
-	query := strings.ReplaceAll(r.URL.Query().Encode(), "+", "%20")
-	canonical := strings.Join([]string{r.Method, path, query, headers.String(), field["SignedHeaders"], payload}, "\n")
-	sum := sha256.Sum256([]byte(canonical))
-	key := []byte("AWS4" + s.Secret)
-	mac := func(data string) []byte {
-		h := hmac.New(sha256.New, key)
-		h.Write([]byte(data))
-		return h.Sum(nil)
-	}
-	for _, part := range []string{date, s3Region, "s3", "aws4_request"} {
-		key = mac(part)
-	}
-	want := hex.EncodeToString(mac("AWS4-HMAC-SHA256\n" + r.Header.Get("x-amz-date") + "\n" + scope + "\n" + hex.EncodeToString(sum[:])))
-	if !hmac.Equal([]byte(want), []byte(field["Signature"])) {
-		return "SignatureDoesNotMatch"
-	}
-	return ""
 }

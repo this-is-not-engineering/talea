@@ -286,7 +286,7 @@ func fail(op, name string, err error) error {
 	switch {
 	case err == nil:
 		return nil
-	case r.StatusCode == 404 && r.Code == "NoSuchKey":
+	case r.StatusCode == 404 && (r.Code == "NoSuchKey" || r.Code == "NoSuchVersion"):
 		return fmt.Errorf("the bucket: %s %s: %w", op, name, fs.ErrNotExist)
 	case r.StatusCode != 0 || r.Code != "":
 		code := r.Code
