@@ -103,11 +103,41 @@ func coded(code, message string, details map[string]any) *apiError {
 		Details: details, status: statuses[code]}
 }
 
+// Remote is the answer to an error as it travels between servers: what toError
+// lets a caller see. The home of a repository makes it with Describe, and the
+// server that got the call returns it as an error.
+type Remote struct {
+	Code, Message string
+	Retry         bool
+	RetryAfter    time.Duration
+	Details       map[string]any
+	Cause         string // for the log of the home; it does not travel
+}
+
+func (r *Remote) Error() string { return r.Code + ": " + r.Message }
+
+// Is gives the errors of the packages below that have the code.
+func (r *Remote) Is(target error) bool {
+	for _, c := range codes {
+		if c.err == target {
+			return c.code == r.Code
+		}
+	}
+	return false
+}
+
+// Describe is toError for an error that another server answers with.
+func Describe(err error) Remote {
+	e := (&api{}).toError(nil, err)
+	return Remote{e.Code, e.Message, e.Retry, time.Duration(e.RetryAfterMS) * time.Millisecond, e.Details, e.cause}
+}
+
 // toError is the only way from an error to an answer. An error that it does not
 // know says nothing to the caller: its text may hold paths, SQL or addresses.
 func (a *api) toError(st *request, err error) *apiError {
 	var (
 		known   *apiError
+		remote  *Remote
 		refused *merge.Error
 		count   *store.LimitError
 		removed *store.RemovedError
@@ -122,6 +152,13 @@ func (a *api) toError(st *request, err error) *apiError {
 	switch {
 	case errors.As(err, &known): // one of this package
 		return known
+	case errors.As(err, &remote): // of the home, which has been through here
+		status := statuses[remote.Code]
+		if status == 0 { // a code of a later release
+			status = http.StatusServiceUnavailable
+		}
+		return &apiError{Code: remote.Code, Message: remote.Message, Retry: remote.Retry,
+			RetryAfterMS: remote.RetryAfter.Milliseconds(), Details: remote.Details, status: status, cause: remote.Cause}
 	case errors.As(err, &refused) && codeOf(refused.Code) != "":
 		e := coded(codeOf(refused.Code), refused.Message, refused.Details)
 		return e.wait(refused.RetryAfter)

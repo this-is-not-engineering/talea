@@ -134,7 +134,7 @@ func (s *Store) RefList(ctx context.Context, c *access.Caller, in RefListInput) 
 				out.Cursor = nextPage(out.Refs[limit-1].Ref)
 				return nil
 			}
-			row.ChangesetID, row.GitID, row.TagID = format.ID(changeset), format.GitID(git), eitherID(tag, nil)
+			row.ChangesetID, row.GitID, row.TagID = format.ID(changeset), format.GitID(git), EitherID(tag, nil)
 			out.Refs = append(out.Refs, row)
 			return nil
 		}, stmt+` ORDER BY r.name LIMIT $`+strconv.Itoa(len(args)), args...)
@@ -215,7 +215,7 @@ func (s *Store) RefLog(ctx context.Context, c *access.Caller, in RefLogInput) (m
 				if id == nil {
 					return nil
 				}
-				v := &RefValue{ChangesetID: format.ID(id), TagID: eitherID(tag, nil)}
+				v := &RefValue{ChangesetID: format.ID(id), TagID: EitherID(tag, nil)}
 				if git != nil {
 					g := format.GitID(git)
 					v.GitID = &g

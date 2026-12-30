@@ -146,7 +146,7 @@ func TestHomesAfterDaysDown(t *testing.T) {
 		}
 
 		// With internal ports only the homes of its own name are its own.
-		w.cfg.InternalAddr = "192.0.2.1:7443"
+		w.cfg.InternalAddr = freePorts(t)
 		for _, id := range [][]byte{nil, make([]byte, 16)} {
 			restart(`UPDATE homes SET server_id = $1`, id)
 			if taken() {
@@ -206,7 +206,7 @@ func TestRefusedStart(t *testing.T) {
 			refused("needs internal_addr")
 			serverRow(t, w.cfg, "other", "", db.Release, time.Hour)
 			refused("needs internal_addr")
-			w.cfg.InternalAddr = "192.0.2.1:7443"
+			w.cfg.InternalAddr = freePorts(t)
 			serverRow(t, w.cfg, "other", "", db.Release, time.Hour)
 			refused("without internal_addr")
 			serverRow(t, w.cfg, name, there, db.Release, time.Hour)
@@ -258,7 +258,7 @@ func TestStartAlongside(t *testing.T) {
 		setWait(t, time.Hour)
 		// The row of a process that was killed: same name, same address.
 		starts("a restart", 10*time.Second)
-		w.cfg.InternalAddr = "192.0.2.1:7443"
+		w.cfg.InternalAddr = freePorts(t)
 		serverRow(t, w.cfg, name, w.cfg.InternalAddr, db.Release, time.Hour)
 		starts("a restart with internal_addr", 10*time.Second)
 		serverRow(t, w.cfg, name, "", db.Release, time.Hour)

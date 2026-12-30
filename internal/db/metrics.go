@@ -48,7 +48,7 @@ func histogram(name string, labels ...string) *Metric {
 }
 
 // The metrics of step 2 and of follows; those of checks are in
-// metrics_checks.go. Not here: tal_scanned_rows and several servers.
+// metrics_checks.go. Not here: tal_scanned_rows.
 var (
 	ObjectBad         = counter("tal_object_bad_total")
 	Requests          = counter("tal_requests_total", "op", "via", "code")
@@ -70,6 +70,7 @@ var (
 	DiskFreeBytes     = gauge("tal_disk_free_bytes")
 	JobLateSeconds    = gauge("tal_job_late_seconds", "kind")
 	JobFailures       = counter("tal_job_failures_total", "kind")
+	ForwardFailures   = counter("tal_forward_failures_total", "call")
 	VerifyFaults      = gauge("tal_verify_faults", "rule")
 	ProcessCPUSeconds = counter("tal_process_cpu_seconds_total")
 	HeapBytes         = gauge("tal_heap_bytes")

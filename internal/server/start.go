@@ -207,8 +207,12 @@ func (s *instance) register(ctx context.Context, name string) error {
 				return err
 			}
 			// Without internal ports there is no address and no certificate.
+			var cert [32]byte
+			if s.peers != nil {
+				cert = s.peers.hash()
+			}
 			if _, err := tx.ExecContext(ctx, `INSERT INTO servers (server_id, name, addr, cert_sha256, release, disk_free, started_at, lease_until)
-				VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`, s.id[:], name, s.cfg.InternalAddr, make([]byte, 32), db.Release, free,
+				VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`, s.id[:], name, s.cfg.InternalAddr, cert[:], db.Release, free,
 				now, now+leaseLife.Microseconds()); err != nil {
 				return err
 			}

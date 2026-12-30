@@ -1020,7 +1020,7 @@ func requested(ctx context.Context, tx *sql.Tx, pool, repo format.RowID, c *acce
 			return nil, dropped
 		}
 	}
-	e := &Earlier{MoveNo: moveNo, Old: eitherID(oldTag, oldID), New: eitherID(newTag, newID)}
+	e := &Earlier{MoveNo: moveNo, Old: EitherID(oldTag, oldID), New: EitherID(newTag, newID)}
 	err = tx.QueryRowContext(ctx, `SELECT event_no FROM events WHERE repo_id=$1 AND move_no=$2 ORDER BY event_no DESC LIMIT 1`,
 		repo[:], moveNo).Scan(&e.EventNo)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -1029,8 +1029,8 @@ func requested(ctx context.Context, tx *sql.Tx, pool, repo format.RowID, c *acce
 	return e, err
 }
 
-// eitherID is the tag of a value, else its changeset. nil: absent.
-func eitherID(tag, changeset []byte) *format.ID {
+// EitherID is the tag of a side of a move, else its changeset. nil: absent.
+func EitherID(tag, changeset []byte) *format.ID {
 	for _, b := range [][]byte{tag, changeset} {
 		if b != nil {
 			id := format.ID(b)

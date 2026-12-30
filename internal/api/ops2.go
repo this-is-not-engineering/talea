@@ -36,7 +36,7 @@ func historyTools() []*operation {
 			}).read().tool("Show which changeset last changed each line of a file."),
 		op("land", func(in merge.Land) (string, []string) { return in.Repo, []string{in.Source} },
 			func(ctx context.Context, a *api, c *access.Caller, in merge.Land) (merge.LandOutput, error) {
-				return a.merge.Land(ctx, c, in)
+				return a.Writes.Land(ctx, c, in)
 			}).tool("Put a changeset, and the unlanded ones below it, on a branch. Rebases if the branch has moved. " +
 			"Reports conflicts and missing checks.").needs("land"),
 		op("changeset_combine", func(in merge.Combine) (string, []string) {
@@ -62,7 +62,7 @@ func historyTools() []*operation {
 			}
 			return in.Repo, revs
 		}, func(ctx context.Context, a *api, c *access.Caller, in merge.RefSet) (merge.RefSetOutput, error) {
-			return a.merge.SetRef(ctx, c, in)
+			return a.Writes.SetRef(ctx, c, in)
 		}).tool("Create, move or delete a branch, or create a tag.").needs("land"),
 	}
 }

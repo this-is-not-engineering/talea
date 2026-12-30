@@ -18,11 +18,14 @@ import (
 	"syscall"
 	"time"
 
+	"google.golang.org/grpc"
+
 	"github.com/this-is-not-engineering/talea/internal/access"
 	"github.com/this-is-not-engineering/talea/internal/api"
 	"github.com/this-is-not-engineering/talea/internal/db"
 	"github.com/this-is-not-engineering/talea/internal/format"
 	"github.com/this-is-not-engineering/talea/internal/gitcopy"
+	"github.com/this-is-not-engineering/talea/internal/internalpb"
 	"github.com/this-is-not-engineering/talea/internal/merge"
 	"github.com/this-is-not-engineering/talea/internal/store"
 )
@@ -55,6 +58,9 @@ type instance struct {
 	copies *gitcopy.Copies
 	stale  *time.Timer
 	unread bool // the lease had ended, and the homes are not read since
+	// The certificate and the connections to other servers; nil without
+	// internal_addr.
+	peers *peers
 
 	renewed  atomic.Pointer[time.Time] // when the last update that worked was sent
 	since    atomic.Pointer[time.Time] // when the lease last had a break
@@ -98,6 +104,14 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger, listening func(net.
 		return err
 	}
 	access.Host, access.AnonymousRead = cfg.Host(), cfg.AnonymousRead
+	internal, err := s.listenInternal()
+	if err != nil {
+		return err
+	}
+	if internal != nil {
+		defer internal.Close()
+		defer s.peers.close()
+	}
 	if err := s.enter(ctx, name, key); err != nil {
 		if errors.Is(err, context.Canceled) && ctx.Err() != nil {
 			return nil // a signal while the start waited
@@ -145,7 +159,7 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger, listening func(net.
 	signInRoutes(mux, d, limiter, issuers, publicURL, log)
 	mux.Handle("/", api.New(api.Config{DB: d, Store: st, Limiter: limiter, Key: key, Server: s.id, DataDir: cfg.DataDir, Log: log,
 		Copies: copies, CredentialKey: credentials, Importer: imports, Probe: imports.Probe,
-		PublicURL: publicURL, Issuers: issuers}))
+		PublicURL: publicURL, Issuers: issuers, Merger: landing, Writes: writes{s, landing}}))
 	web := &http.Server{Handler: cfg.withCallerAddr(withFollowHook(mux, followHook(d, st, limiter, log))), ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout: time.Minute, // an upload moves it with each read
 		IdleTimeout: 2 * time.Minute, ErrorLog: slog.NewLogLogger(log.Handler(), slog.LevelWarn)}
@@ -181,7 +195,19 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger, listening func(net.
 	go func() { defer close(keptDone); copies.KeepCurrent(jobs) }()
 	go st.WatchRemovals(run)
 	go func() { defer close(leaseDone); s.keepLease(run, fail) }()
-	served := make(chan error, 2)
+	served := make(chan error, 3)
+	var rpc *grpc.Server
+	if internal != nil {
+		// Only now is the server complete; who called since register has waited.
+		rpc = s.peers.grpcServer(log)
+		internalpb.RegisterWriteServiceServer(rpc, writeService{s: s, m: landing})
+		defer rpc.Stop()
+		go func() {
+			if err := rpc.Serve(internal); err != nil {
+				served <- err
+			}
+		}()
+	}
 	var overSSH *sshServer
 	if cfg.SSHAddr != "" {
 		host, err := readKey(cfg.DataDir, hostKey)
@@ -236,6 +262,13 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger, listening func(net.
 		web.Close()
 	}
 	<-sshClosed
+	// The internal port last, in what is left of the time: the requests of other
+	// servers may wait for this one.
+	if rpc != nil {
+		cut := context.AfterFunc(closing, rpc.Stop)
+		rpc.GracefulStop()
+		cut()
+	}
 	stopJobs()
 	<-jobsDone
 	<-keptDone

@@ -77,6 +77,15 @@ func newPeers(d *db.DB) (*peers, error) {
 		known: map[[32]byte]knownCert{}, conns: map[string]peerConn{}}, nil
 }
 
+// close closes the connections to other servers.
+func (p *peers) close() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, c := range p.conns {
+		c.Close()
+	}
+}
+
 // hash is servers.cert_sha256.
 func (p *peers) hash() [32]byte { return sha256.Sum256(p.cert.Certificate[0]) }
 
