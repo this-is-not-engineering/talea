@@ -105,7 +105,7 @@ In shape C the whole directory can be lost, if you have a copy of `keys/`. The d
 
 **B to C.**
 
-1. While the server runs: `tal contents copy --to contents.json`. It reads the rows of `contents`, and puts each file that the bucket lacks. Files never change, so a copy made while running is good. It also copies `removals/`, and takes out of the bucket, with all versions, what no row names and the source does not have, so that a removal between two runs leaves nothing there. It does so only below the pools and repositories of this database.
+1. While the server runs: `tal contents copy --to contents.json`. It reads the rows of `contents`, and puts each file that the bucket lacks. Files never change, so a copy made while running is good. It also copies `removals/`, and takes out of the bucket, with all versions, what no row names and the source does not have, so that a removal between two runs leaves nothing there. It does so only below the pools and repositories of this database, also a pool that only a removal still names.
 2. Stop the server. Run the same command again. It sends only what is new.
 3. Change `contents` and start. Then start more servers, each with its own `internal_addr`.
 4. Run `tal verify`. When it passes, delete the local `contents/`.
