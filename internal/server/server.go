@@ -49,8 +49,10 @@ type instance struct {
 	db    *db.DB
 	store *store.Store
 	id    format.RowID
+	name  string // of the data directory
 
 	renewed  atomic.Pointer[time.Time] // when the last update that worked was sent
+	since    atomic.Pointer[time.Time] // when the lease last had a break
 	draining atomic.Bool
 }
 
@@ -159,8 +161,8 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger, listening func(net.
 	go func() {
 		defer close(jobsDone)
 		defer loseChecks(jobs, st, s.leased, log)()
-		runJobs(jobs, st, imports.Run, copies.Removal, map[string]work{"repack": copies.Repack, "snapshot": copies.Snapshot, "purge_repo": copies.Purge,
-			"base": copies.Base, "git_copy": copies.ForkCopy, "unborrow": copies.Unborrow}, s.leased, log)
+		s.runJobs(jobs, imports.Run, copies.Removal, map[string]work{"repack": copies.Repack, "snapshot": copies.Snapshot, "purge_repo": copies.Purge,
+			"base": copies.Base, "git_copy": copies.ForkCopy, "unborrow": copies.Unborrow})
 	}()
 	// After the homes are taken: the copies of this server that lack a move.
 	keptDone := make(chan struct{})
@@ -309,12 +311,22 @@ func (s *instance) renew(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	lapsed := false // the lease had ended, so another server may have taken a home
 	err = s.db.Retry(ctx, func() error {
 		return s.db.Tx(ctx, func(tx *sql.Tx) error {
 			now, err := s.clock(ctx, tx)
 			if err != nil {
 				return err
 			}
+			var until int64
+			err = tx.QueryRowContext(ctx, `SELECT lease_until FROM servers WHERE server_id = $1`, s.id[:]).Scan(&until)
+			if errors.Is(err, sql.ErrNoRows) {
+				return errNoRow
+			}
+			if err != nil {
+				return err
+			}
+			lapsed = s.db.Postgres() && until <= now
 			res, err := tx.ExecContext(ctx, `UPDATE servers SET lease_until = $1, disk_free = $2 WHERE server_id = $3`,
 				now+leaseLife.Microseconds(), free, s.id[:])
 			if err != nil {
@@ -327,8 +339,16 @@ func (s *instance) renew(ctx context.Context) error {
 			return err
 		})
 	})
+	// A renewal that failed is a break too: the database may have been away, and
+	// then others are as late as this one.
+	if err != nil || lapsed {
+		s.since.Store(&sent)
+	}
 	if err == nil {
 		s.renewed.Store(&sent)
+		if lapsed {
+			s.log.Warn("the lease had ended")
+		}
 	}
 	return err
 }
@@ -356,7 +376,11 @@ func (s *instance) keepLease(ctx context.Context, fail context.CancelCauseFunc) 
 	}
 }
 
-func (s *instance) leased() bool { return time.Since(*s.renewed.Load()) < leaseGood }
+// leased says whether the lease is good. SQLite has one server, from which
+// nobody takes, and a long write there holds its connection for up to 45 s.
+func (s *instance) leased() bool {
+	return !s.db.Postgres() || time.Since(*s.renewed.Load()) < leaseGood
+}
 
 // ready is GET /readyz. The reason of a "no" is in the log.
 func (s *instance) ready(ctx context.Context) bool {

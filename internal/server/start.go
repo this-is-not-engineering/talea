@@ -18,6 +18,7 @@ import (
 
 	"github.com/this-is-not-engineering/talea/internal/db"
 	"github.com/this-is-not-engineering/talea/internal/format"
+	"github.com/this-is-not-engineering/talea/internal/store"
 )
 
 // otherWait is how long a start waits for another server to go. A test changes
@@ -193,6 +194,7 @@ func (s *instance) restoreRemovals(ctx context.Context, name string) error {
 // this data directory. Its lock proves that the old process with this name is
 // dead.
 func (s *instance) register(ctx context.Context, name string) error {
+	s.name = name
 	_, free, err := freeShare(s.cfg.DataDir)
 	if err != nil {
 		return err
@@ -229,11 +231,15 @@ func (s *instance) register(ctx context.Context, name string) error {
 					return err
 				}
 			}
+			if err := store.ResetHomeJobs(ctx, tx, now, `IN (SELECT repo_id FROM homes WHERE server_id = $2)`, s.id[:]); err != nil {
+				return err
+			}
 			// Last: a row of this name must be there while its homes are taken.
 			_, err = tx.ExecContext(ctx, `DELETE FROM servers WHERE lease_until < $1`, old)
 			return err
 		})
 	})
 	s.renewed.Store(&sent)
+	s.since.Store(&sent) // a new server takes nothing for one lease
 	return err
 }
