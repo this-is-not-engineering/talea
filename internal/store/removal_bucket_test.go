@@ -133,8 +133,14 @@ func TestBucketRestoreAfterRemoval(t *testing.T) {
 }
 
 // A second run of tal contents copy takes out what a removal between the runs
-// deleted.
+// deleted, also when the pool is gone by then.
 func TestCopyContentsAfterRemoval(t *testing.T) {
+	for _, pool := range []string{"kept", "collected"} {
+		t.Run(pool, func(t *testing.T) { copyAfterRemoval(t, pool == "collected") })
+	}
+}
+
+func copyAfterRemoval(t *testing.T, collected bool) {
 	quick(t)
 	eachStore(t, func(t *testing.T, s *Store) {
 		repo := appRepo(t, s)
@@ -145,6 +151,22 @@ func TestCopyContentsAfterRemoval(t *testing.T) {
 		_, err := s.CopyContents(ctx, b, t.TempDir())
 		must(t, err)
 		remove(t, s, repo, bucketSecret)
+		if collected {
+			_, err := s.RepoDelete(ctx, ana, RepoGetInput{Repo: "ana/app"})
+			must(t, err)
+			exec(t, s, `UPDATE jobs SET run_after=0 WHERE kind='purge_repo'`)
+			j, err := s.TakeJob(ctx, "purge_repo")
+			must(t, err)
+			gone, _, err := s.PurgeRepo(ctx, j)
+			must(t, err)
+			if !gone {
+				t.Fatal("the repository stays")
+			}
+			runJobs(t, s, "collect")
+			if n := one[int](t, s, `SELECT count(*) FROM pools`); n != 0 {
+				t.Fatal("the pool stays")
+			}
+		}
 		other := "main/contents/" + strings.Repeat("ab", 16) + "/cd/other"
 		fake.Set(other, []byte("of another installation"), 0)
 		_, err = s.CopyContents(ctx, b, t.TempDir())
