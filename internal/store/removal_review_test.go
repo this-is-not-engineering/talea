@@ -233,15 +233,22 @@ func TestRemovalEndsFollowOfOpenFork(t *testing.T) {
 func TestRemovalHoldDeletion(t *testing.T) {
 	eachStore(t, func(t *testing.T, s *Store) {
 		_, pool := newRepo(t, s, "r")
-		b, err := json.Marshal(&request{Literals: []removalText{{Find: []byte(shortSecret)}}})
+		b, err := json.Marshal(&request{Literals: []removalText{{Find: []byte(shortSecret)}}, Paths: [][]byte{[]byte("erased")}})
 		must(t, err)
 		id := format.RowID{5}
 		exec(t, s, `INSERT INTO removals (removal_id, case_id, pool_id, state, phase, whole_repo, request, reason, created_by,
 			created_at, started_at) VALUES ($1,$1,$2,'running','hold',0,$3,'',$4,0,0)`, id[:], pool[:], b, ana.Principal[:])
-		deletion := []format.Change{{Path: []byte(shortSecret), Mode: format.ModeDeleted}}
-		must(t, s.inTx(func(tx *sql.Tx) error {
-			return heldForRewrite(ctx, tx, pool, nil, []byte("x"), deletion, searched{})
-		}))
+		held := func(path string, mode format.Mode) error {
+			return s.inTx(func(tx *sql.Tx) error {
+				return heldForRewrite(ctx, tx, pool, nil, []byte("x"), []format.Change{{Path: []byte(path), Mode: mode}}, searched{})
+			})
+		}
+		must(t, held(shortSecret, format.ModeDeleted))
+		must(t, held("erased", format.ModeDeleted))
+		// Also a call that was searched before the removal ran.
+		if err := held("erased", format.ModeFile); !errors.Is(err, db.ErrUnavailable) {
+			t.Error("a new version of an erased path:", err)
+		}
 	})
 }
 

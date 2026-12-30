@@ -4,6 +4,7 @@ package store
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"errors"
 	"io"
@@ -420,6 +421,46 @@ func TestBucketMissingAskedOnce(t *testing.T) {
 		_, err := fromBucket(t, s, repo, pool, id)
 		if n := fake.Requests("GET", id.String()); err == nil || n > 2 {
 			t.Errorf("%d requests: %v", n, err)
+		}
+	})
+}
+
+// A bucket that does not answer takes a minute for each content: after the
+// first failure, or the end of the context, no more reads begin.
+func TestBucketSearchStopsAtFailure(t *testing.T) {
+	eachBucket(t, func(t *testing.T, s *Store, fake *taltest.S3) {
+		pool := format.RowID{1}
+		list := make([]*Content, 100)
+		for i := range list {
+			id := format.ID{byte(i)}
+			list[i] = &Content{pool: pool, ID: id, Size: 1, name: id.String()[:2] + "/" + id.String() + ".raw"}
+		}
+		ns := needles{{lit: []byte(shortSecret)}}
+		search := func(ctx context.Context) {
+			t.Helper()
+			_, errs := s.searchEach(ctx, ns, list)
+			for i, err := range errs {
+				if err == nil {
+					t.Fatal("content", i, "counts as searched")
+				}
+			}
+		}
+		stopped, cancel := context.WithCancel(ctx)
+		cancel()
+		search(stopped)
+		if n := fake.Requests("GET", "contents/"); n != 0 {
+			t.Error("reads after the end of the context:", n)
+		}
+		fake.Fail(taltest.S3Fault{Method: "GET", Times: -1, Status: 500})
+		search(ctx)
+		if fake.Requests("GET", list[0].name) == 0 {
+			t.Error("nothing was read")
+		}
+		// Each read in the first slots fails, so none of the later ones begins.
+		for _, c := range list[searchers:] {
+			if n := fake.Requests("GET", c.name); n != 0 {
+				t.Fatal("a read began after a failure:", c.name, n)
+			}
 		}
 	})
 }

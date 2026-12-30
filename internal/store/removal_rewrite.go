@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strconv"
 
+	"github.com/this-is-not-engineering/talea/internal/access"
 	"github.com/this-is-not-engineering/talea/internal/db"
 	"github.com/this-is-not-engineering/talea/internal/fault"
 	"github.com/this-is-not-engineering/talea/internal/format"
@@ -65,10 +66,13 @@ func edited(old []byte, edits []edit) []byte {
 // plainTail is a tail without what a removal that ran before may have dropped
 // or added: after a restore it may have done so where the first run did not.
 func plainTail(tail []byte, tag bool) []byte {
+	// Of a tag a removal cuts only the signature at its end; its headers stay.
 	if tag {
 		tail = format.CutTagSignature(tail)
+	} else {
+		tail = format.Unsigned(tail)
 	}
-	return format.DropHeader(format.Unsigned(tail), "x-duplicate")
+	return format.DropHeader(tail, "x-duplicate")
 }
 
 // recordedEdits gives the edits of the record of this removal. Only a removal
@@ -132,6 +136,9 @@ func (s *Store) replacements(ctx context.Context, j *job) (targetSet, error) {
 			value = []byte("erased-" + newToken())
 		case "tail":
 			old, err := s.readText(ctx, "changeset", `SELECT tail FROM changesets WHERE pool_id=$1 AND changeset_id=$2`, j.pool, t.id)
+			if errors.Is(err, access.ErrNotFound) {
+				continue // a restored target that the backup does not have, as a tag below
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -831,7 +838,7 @@ func heldForRewrite(ctx context.Context, tx *sql.Tx, pool format.RowID, parents 
 		if err != nil {
 			return err
 		}
-		held = holdsText(req.needles(), tail, changes)
+		held = holdsText(req.needles(), tail, changes) || newVersion(req, changes)
 	}
 	if held || !bytes.Equal(format.DropHeader(tail, "x-duplicate"), tail) {
 		return again

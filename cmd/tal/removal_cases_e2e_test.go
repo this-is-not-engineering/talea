@@ -500,12 +500,21 @@ func restoreRemovals(t *testing.T, dsn string, fake *taltest.S3) {
 	}
 	backup := strings.TrimSpace(ok(t, nil, "backup", "--config", f.in.config, t.TempDir()))
 	f.start()
+	// A commit that the backup does not have, as with a backup of last night.
+	f.commit(f.work, "late "+one, "late.txt", "C="+two+"\n")
+	f.push(f.work, f.url(f.admin, "ana/shop"), "HEAD:late") // another port now
 	for _, secret := range []string{one, two} {
 		id := f.block(secret)
 		f.startRemoval(id)
 		f.removal(id, "done", "")
 	}
-	refs := f.refIDs()
+	// The restored server has no late branch.
+	var refs strings.Builder
+	for line := range strings.Lines(f.refIDs()) {
+		if !strings.HasSuffix(line, "refs/heads/late\n") {
+			refs.WriteString(line)
+		}
+	}
 	old := f.in.dataDir
 	f.p.cmd.Process.Signal(syscall.SIGTERM)
 	f.p.wait(t)
@@ -566,8 +575,8 @@ func restoreRemovals(t *testing.T, dsn string, fake *taltest.S3) {
 			t.Error("the bucket still has the text")
 		}
 	}
-	if got := f.refIDs(); got != refs {
-		t.Errorf("the ids after the restore:\n%s\nbefore it:\n%s", got, refs)
+	if got := f.refIDs(); got != refs.String() {
+		t.Errorf("the ids after the restore:\n%s\nbefore it:\n%s", got, refs.String())
 	}
 	if got, want := taltest.Git(t, f.cloned("ana/shop"), "show", "HEAD:both.env"), "keep\n"+masked+"\nalso\n"+masked+"\n"; got != want {
 		t.Errorf("the file with both texts: %q", got)

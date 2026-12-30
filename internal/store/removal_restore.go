@@ -92,6 +92,7 @@ func (s *Store) restore(ctx context.Context, records []RemovalRecord) error {
 	err := s.db.Read.QueryRowContext(ctx, `SELECT 1 FROM pools WHERE pool_id=$1`, pool[:]).Scan(&one)
 	if errors.Is(err, sql.ErrNoRows) {
 		// The backup is older than a split: the repositories are in another pool.
+		err = access.ErrNotFound
 		for _, repo := range f.Repositories {
 			if pool, err = poolOf(ctx, s.db.Read, repo); !errors.Is(err, access.ErrNotFound) {
 				break
@@ -203,6 +204,22 @@ func (s *Store) restore(ctx context.Context, records []RemovalRecord) error {
 		}
 		if _, err := s.closeRepos(ctx, tx, &f.CreatedBy, f.RemovalID, repos); err != nil {
 			return err
+		}
+		// A block that this one took over with from ended then, so it ends again.
+		// Only in this pool: a block of another one holds until its own file runs.
+		for _, id := range f.Took {
+			r, err := readRemoval(ctx, tx, id)
+			if errors.Is(err, access.ErrNotFound) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			if r.state == "blocked" && r.pool == pool {
+				if err := s.cancel(ctx, tx, &access.Caller{Principal: f.CreatedBy}, r); err != nil {
+					return err
+				}
+			}
 		}
 		// A job of the earlier run may wait.
 		if err := do(`DELETE FROM jobs WHERE job_key IN ($1,$2)`, "removal_scan "+f.RemovalID.String(),

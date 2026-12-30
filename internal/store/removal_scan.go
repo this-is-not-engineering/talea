@@ -438,7 +438,10 @@ func (t targetSet) name(part []byte) ([]byte, bool) {
 func (s *Store) affected(ctx context.Context, pool format.RowID, g *graph, tags map[format.ID]*poolTag, t targetSet) (changesets, tagged map[format.ID]bool, err error) {
 	changesets, tagged = map[format.ID]bool{}, map[format.ID]bool{}
 	for id := range t["tail"] {
-		changesets[id] = true
+		// A restore has targets that the backup does not know.
+		if g.nodes[id] != nil {
+			changesets[id] = true
+		}
 	}
 	for id := range t["content"] {
 		holders, err := idList(ctx, s.db.Read, `SELECT changeset_id FROM changeset_files WHERE pool_id=$1 AND content_id=$2`, pool[:], id[:])

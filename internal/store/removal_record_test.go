@@ -346,6 +346,11 @@ func TestTailEdits(t *testing.T) {
 		{old: head + sig + "x-duplicate 1\n\nsecret\n", restored: head + "\nsecret\n", want: head + "x-duplicate 1\n\n***\n"},
 		{old: head + "\nsecret\n", restored: head + sig + "x-duplicate 2\n\nsecret\n", want: head + "\n***\n"},
 		{old: "tag v1\n\nsecret\n-----BEGIN PGP SIGNATURE-----\nmade-up\n", restored: "tag v1\n\nsecret\n", want: "tag v1\n\n***\n", tag: true},
+		// A removal cuts no header of a tag.
+		{old: "tag v1\ngpgsig-sha256 made-up\n\nsecret\n", restored: "tag v1\ngpgsig-sha256 made-up\n\nsecret\n",
+			want: "tag v1\ngpgsig-sha256 made-up\n\n***\n", tag: true},
+		// A header of the writer's own is not copied into the record.
+		{old: head + "x-duplicate made-up-text\n\nsecret\n", restored: head + "\nsecret\n", want: head + "\n***\n"},
 	} {
 		edits := tailEdits(ns, []byte(x.old), ns.replace([]byte(x.old)), x.tag)
 		if got := edited(plainTail([]byte(x.restored), x.tag), edits); string(got) != x.want {

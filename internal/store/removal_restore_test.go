@@ -6,11 +6,13 @@ package store
 import (
 	"bytes"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"github.com/this-is-not-engineering/talea/internal/access"
 	"github.com/this-is-not-engineering/talea/internal/db"
 	"github.com/this-is-not-engineering/talea/internal/format"
 )
@@ -27,9 +29,13 @@ func removed(t *testing.T, s *Store, repo format.RowID, find string) {
 	ended(t, s, repo, made.RemovalID)
 }
 
-func ended(t *testing.T, s *Store, repo, id format.RowID) {
+func ended(t *testing.T, s *Store, _, id format.RowID) {
 	t.Helper()
-	must(t, s.RemovalOpened(ctx, id, repo))
+	st, err := s.RemovalStateOf(ctx, id)
+	must(t, err)
+	for _, x := range st.Repos {
+		must(t, s.RemovalOpened(ctx, id, x.ID))
+	}
 	must(t, s.RemovalPhase(ctx, id, "open", "purge"))
 	must(t, s.RemovalPurge(ctx, id))
 	if state := one[string](t, s, `SELECT state FROM removals WHERE removal_id=$1`, id[:]); state != "done" {
@@ -143,4 +149,202 @@ func TestRestoreAfterTwoRemovals(t *testing.T) {
 			})
 		})
 	}
+}
+
+// The record names what the removal took. The backup may have none of it: not
+// the changeset, tag, content, object, fork, repository or account that came
+// after it. The removals run again all the same and hold nothing afterwards.
+func TestRestoreWithoutWhatWasRemoved(t *testing.T) {
+	quick(t)
+	const secret = bucketSecret
+	type world struct {
+		t          *testing.T
+		s          *Store
+		repo       format.RowID
+		main, fork format.ID
+		copy       format.RowID
+		block      format.RowID
+		by         *access.Caller
+	}
+	literal := RemovalCreateInput{Literals: []RemovalLiteral{{Find: secret}}}
+	private := RemovalCreateInput{Literals: []RemovalLiteral{{Find: "private words"}}}
+	late := func(w *world, message string, files map[string]string) format.ID {
+		id := commit(w.t, w.s, w.repo, message, files, w.main)
+		move(w.t, w.s, w.repo, "refs/heads/late", id)
+		return id
+	}
+	tagged := func(w *world, on format.ID, message string) {
+		taggedAs(w.t, w.s, w.repo, on, "tag v1\ntagger ana <ana@example.com> 1700000000 +0000\n\n"+message+"\n")
+	}
+	block := func(w *world, from *format.RowID, c *access.Caller) format.RowID {
+		in := literal
+		if in.From = from; from == nil {
+			in.Repo = "ana/app"
+		}
+		made, err := w.s.RemovalCreate(ctx, c, in)
+		must(w.t, err)
+		return made.RemovalID
+	}
+	bob := func(w *world) *access.Caller { return holder(w.t, w.s, 7, "bob", w.repo, "repo_admin") }
+	for name, x := range map[string]struct {
+		before func(w *world)                    // what the backup has
+		after  func(w *world) RemovalCreateInput // what it does not have
+	}{
+		"message": {after: func(w *world) RemovalCreateInput {
+			late(w, "log in with "+secret, map[string]string{"late": "x"})
+			return literal
+		}},
+		"author": {after: func(w *world) RemovalCreateInput {
+			in := input(w.t, w.s, w.repo, "x", map[string]string{"late": "x"}, w.main)
+			in.Tail = []byte("author " + secret + " <eve@example.com> 1 +0000\ncommitter ana <ana@example.com> 1 +0000\n\nx\n")
+			move(w.t, w.s, w.repo, "refs/heads/late", store(w.t, w.s, in).ID)
+			return literal
+		}},
+		"file": {after: func(w *world) RemovalCreateInput {
+			late(w, "two", map[string]string{"late": secret})
+			return literal
+		}},
+		"path name": {after: func(w *world) RemovalCreateInput {
+			late(w, "two", map[string]string{"dir/" + secret: "x"})
+			return literal
+		}},
+		"tag": {after: func(w *world) RemovalCreateInput {
+			tagged(w, w.main, "log in with "+secret)
+			return literal
+		}},
+		"tag on a late commit": {after: func(w *world) RemovalCreateInput {
+			tagged(w, late(w, "two", map[string]string{"late": "x"}), "log in with "+secret)
+			return literal
+		}},
+		"named changeset": {after: func(w *world) RemovalCreateInput {
+			id := late(w, "private words", map[string]string{"late": "x"})
+			return RemovalCreateInput{Changesets: []format.ID{id}, Literals: private.Literals}
+		}},
+		"named tag": {after: func(w *world) RemovalCreateInput {
+			tagged(w, w.main, "private words")
+			return RemovalCreateInput{Tags: []string{"v1"}}
+		}},
+		"named file": {after: func(w *world) RemovalCreateInput {
+			late(w, "two", map[string]string{"late": "private words"})
+			return RemovalCreateInput{Files: []RemovalFile{{Path: "late", Rev: "refs/heads/late"}}}
+		}},
+		"erased path": {after: func(w *world) RemovalCreateInput {
+			late(w, "two", map[string]string{"late": "private words"})
+			return RemovalCreateInput{Files: []RemovalFile{{Path: "late"}}}
+		}},
+		"upload": {after: func(w *world) RemovalCreateInput {
+			uploaded(w.t, w.s, w.repo, secret)
+			return literal
+		}},
+		"LFS object": {after: func(w *world) RemovalCreateInput {
+			put(w.t, w.s, w.repo, secret)
+			return literal
+		}},
+		"fork": {after: func(w *world) RemovalCreateInput {
+			fork := forkOf(w.t, w.s, w.repo, "f")
+			move(w.t, w.s, fork, "refs/heads/late", commit(w.t, w.s, fork, secret, map[string]string{"late": secret}, w.main))
+			return literal
+		}},
+		"pool": {
+			before: func(w *world) {
+				_, err := visibility(w.t, w.s, "ana/app", "public")
+				must(w.t, err)
+				fork, err := w.s.RepoFork(ctx, ana, format.RowID{}, RepoForkInput{Repo: "ana/app", To: "ana/copy"})
+				must(w.t, err)
+				w.copy = fork.ID
+			},
+			after: func(w *world) RemovalCreateInput {
+				_, err := visibility(w.t, w.s, "ana/app", "private", w.copy.String())
+				must(w.t, err)
+				runJobs(w.t, w.s, "split_pool")
+				if poolID(w.t, w.s, w.repo) == poolID(w.t, w.s, w.copy) {
+					w.t.Fatal("no split")
+				}
+				id := commit(w.t, w.s, w.copy, secret, map[string]string{"late": secret}, w.main)
+				move(w.t, w.s, w.copy, "refs/heads/late", id)
+				return RemovalCreateInput{Repo: "ana/copy", Literals: literal.Literals}
+			},
+		},
+		"repository": {after: func(w *world) RemovalCreateInput {
+			other, err := w.s.RepoCreate(ctx, ana, format.RowID{}, RepoCreateInput{Repo: "ana/other"})
+			must(w.t, err)
+			move(w.t, w.s, other.ID, main_, commit(w.t, w.s, other.ID, secret, map[string]string{"late": secret}))
+			return RemovalCreateInput{Repo: "ana/other", Literals: literal.Literals}
+		}},
+		"account": {after: func(w *world) RemovalCreateInput {
+			w.by = holder(w.t, w.s, 9, "eve", w.repo, "read")
+			serverAdminAccount(w.t, w.s, w.by)
+			late(w, secret, map[string]string{"late": "x"})
+			return literal
+		}},
+		// The block of another person ended with the takeover, and ends again.
+		"taken over block": {
+			before: func(w *world) { w.block = block(w, nil, bob(w)) },
+			after: func(w *world) RemovalCreateInput {
+				late(w, "private words", map[string]string{"late": "x"})
+				return RemovalCreateInput{From: &w.block, Literals: private.Literals}
+			},
+		},
+		"block taken over twice": {
+			before: func(w *world) { w.block = block(w, nil, bob(w)) },
+			after: func(w *world) RemovalCreateInput {
+				second := block(w, &w.block, ana)
+				return RemovalCreateInput{From: &second}
+			},
+		},
+		"taken over block that is late": {after: func(w *world) RemovalCreateInput {
+			id := block(w, nil, bob(w))
+			return RemovalCreateInput{From: &id}
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			eachBackup(t, func(t *testing.T, s *Store, dsn string) {
+				w := &world{t: t, s: s, repo: appRepo(t, s)}
+				serverAdminAccount(t, s, ana)
+				w.main = commit(t, s, w.repo, "one", map[string]string{"stays": "stays"})
+				move(t, s, w.repo, main_, w.main)
+				if x.before != nil {
+					x.before(w)
+				}
+				backup, err := s.Backup(ctx, dsn, filepath.Join(t.TempDir(), "backups"))
+				must(t, err)
+
+				in := x.after(w)
+				if in.Repo == "" && in.From == nil {
+					in.Repo = "ana/app"
+				}
+				if w.by == nil {
+					w.by = ana
+				}
+				made, err := s.RemovalCreate(ctx, w.by, in)
+				must(t, err)
+				for _, b := range made.Blocked {
+					atSwitch(t, s, b.RemovalID, func() { must(t, s.RemovalWriteFile(ctx, b.RemovalID)) })
+					ended(t, s, w.repo, b.RemovalID)
+				}
+
+				again := restoredStore(t, s, dsn, backup)
+				ran(t, again, w.repo)
+				if n := one[int](t, again, `SELECT count(*) FROM removals WHERE state IN ('blocked','running')`); n != 0 {
+					t.Error(n, "removals are still open")
+				}
+				if n := one[int](t, again, `SELECT count(*) FROM repos WHERE mode='removing'`); n != 0 {
+					t.Error(n, "repositories stay closed")
+				}
+				noTrace(t, again, secret)
+				noFaults(t, again)
+			})
+		})
+	}
+}
+
+// A file whose pool had no repository when it was written names none: a backup
+// from before that pool has nothing to do with it, and the server starts.
+func TestRestoreOfUnknownPool(t *testing.T) {
+	eachStore(t, func(t *testing.T, s *Store) {
+		b, err := json.Marshal(&RemovalRecord{RemovalID: format.RowID{1}, Pool: format.RowID{2}})
+		must(t, err)
+		must(t, s.writeObject(ctx, "removals/"+(&format.RowID{1}).String()+".json", b))
+		must(t, s.RemovalRestore(ctx))
+	})
 }

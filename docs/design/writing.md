@@ -161,7 +161,7 @@ The id depends on parent, paths, contents, modes, message, account and time. So:
 - **Across a fork.** There is no `source_repo` here: `parent_id`, `replaces` and `from.rev` are read in this repository, so a fork builds on its own ids. A change crosses a fork with `changeset_combine` or `land` ([merging.md](merging.md)).
 - **`replaces`** makes the new changeset the next version of the same change. If that change has landed, the answer is `conflict`, reason `landed`, with `landed_id`: start from the branch. If two callers replace one draft at the same time, both succeed and get two version numbers.
 
-A repository in mode `following` accepts drafts. One in mode `archived` answers `denied`. While a removal runs, creates go on, and a commit may get a new git id afterwards. Only in its phase `hold` a create on a parent that waits for its new git id answers `unavailable`. The phase is short, except after a push took a new git id ([removal.md](removal.md)).
+A repository in mode `following` accepts drafts. One in mode `archived` answers `denied`. While a removal runs, creates go on, and a commit may get a new git id afterwards. In its phase `hold` some creates answer `unavailable`: on a parent that waits for its new git id, with one of its literals, with a new version of a path that it erases, or with the header `x-duplicate`. An upload of a content with one of its literals does too. The phase is short, except after a push took a new git id ([removal.md](removal.md)).
 
 ### Errors
 
@@ -180,7 +180,7 @@ The error object is that of every operation ([reading.md](reading.md)). These ar
 | `invalid` | One or more paths | `paths` |
 | `too_large` | A limit below | `limit`, `max`, `value`, `path?` |
 | `rate_limited` | A limit of the account | `limit`, `max` |
-| `unavailable` | Database, disk, object store or `git` failed, the parent is in the phase `hold` of a removal, or a file is blocked by one. Repeat the call later. | |
+| `unavailable` | Database, disk, object store or `git` failed, a removal in the phase `hold` cannot take the data yet, or a file is blocked by a removal. Repeat the call later. | |
 
 `details.paths` holds up to 50 entries `{path, reason, edit?, lines?, other?, text?}` and `more` with the number of the rest. `edit` is the number of the edit, from 1. The reasons:
 

@@ -485,7 +485,7 @@ With `-merge`, the path is a conflict `no_merge` as soon as both sides changed i
 | A push moves the branch between plan and move | The compare-and-swap fails, and the land plans again, at most three times. |
 | The home changes during a land | The epoch check in `moveRefs` refuses. The caller gets `unavailable` and tries again. |
 | `git merge-file` is missing or fails | `unavailable`, never a guess. Lands without a merged file go on. |
-| A content of the merge is a leaked secret | During the block: `unavailable`. Afterwards the masked content merges like any other. In the phase `hold` of a removal, a land on a changeset that still waits for its new git id is `unavailable` too. The phase is short, except after a push took a new git id (`removal.md`). |
+| A content of the merge is a leaked secret | During the block: `unavailable`. Afterwards the masked content merges like any other. In the phase `hold` of a removal, a land is `unavailable` too if it is on a changeset that still waits for its new git id, has a literal of the removal, or brings a new version of a path that it erases. The phase is short, except after a push took a new git id (`removal.md`). |
 | A test passes on the source, and the tip has moved | The change lands, unless a file must be merged now or the rule wants the exact result. |
 | A test passes on a candidate, and the tip has moved | A new candidate, `checks_missing` again. |
 

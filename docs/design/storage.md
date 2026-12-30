@@ -488,7 +488,7 @@ To drop an old backup, delete its directory. A backup must end within 14 days, o
 2. Copy missing files to `contents/` and `removals/`. Never delete one there.
 3. SQLite: copy to a temporary name, `fsync`, rename. PostgreSQL: `pg_restore --single-transaction --exit-on-error` into an empty database.
 4. Do what `tal db restored` does (`servers.md`), and set `lease_until = 0` in `jobs`.
-5. Run `tal verify`. Start the server only if it passes. A missing file that a file of `removals/` names, of a removal that will run again, is not counted: the start takes it out of the rows (`removal.md`).
+5. Run `tal verify`. Start the server only if it passes. A missing file that a file of `removals/` names is not counted, unless the restored database has that removal as `done` or `cancelled`. The other removals run again or go on by themselves (`removal.md`).
 
 ## How large, how fast
 

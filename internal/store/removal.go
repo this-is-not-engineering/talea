@@ -85,6 +85,7 @@ type request struct {
 	Paths    [][]byte       `json:"paths,omitempty"`  // every version of these is erased
 	Restored []restorePrint `json:"restored_paths,omitempty"`
 	Erase    []format.ID    `json:"erase,omitempty"` // contents, changesets and tags that are replaced whole
+	Took     []format.RowID `json:"took,omitempty"`  // the blocks that this one took over
 }
 
 func parseRequest(b []byte) (*request, error) {
@@ -444,6 +445,7 @@ func (s *Store) RemovalCreate(ctx context.Context, c *access.Caller, in RemovalC
 				whole.Literals = append(whole.Literals, old.Literals...)
 				whole.Paths = append(whole.Paths, old.Paths...)
 				whole.Erase = append(whole.Erase, old.Erase...)
+				whole.Took = append(append(whole.Took, row.id), old.Took...)
 				keep, err := removalTargets(ctx, tx, row.id)
 				if err != nil {
 					return err

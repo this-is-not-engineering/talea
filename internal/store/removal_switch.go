@@ -18,7 +18,10 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/this-is-not-engineering/talea/internal/db"
@@ -209,6 +212,8 @@ type RemovalRecord struct {
 	Paths        []restorePrint    `json:"restore_paths"`
 	// Contents without a row whose files the removal deletes, targets aside.
 	Dropped [][]byte `json:"dropped,omitempty"`
+	// The blocks that the removal took over with from.
+	Took []format.RowID `json:"took,omitempty"`
 }
 
 type fileTarget struct {
@@ -287,6 +292,11 @@ func lineEdits(ns needles, old, new []byte) []edit {
 // does not move the lines of the header.
 func tailEdits(ns needles, old, new []byte, tag bool) []edit {
 	dup := headerLine(new, "x-duplicate")
+	// Only a number is from a removal: a header of the writer's own may hold a
+	// text that a later one takes out.
+	if _, err := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(string(dup), "x-duplicate "))); err != nil {
+		dup = nil
+	}
 	old, new = plainTail(old, tag), plainTail(new, tag)
 	oh, om, ok := bytes.Cut(old, []byte("\n\n"))
 	nh, nm, also := bytes.Cut(new, []byte("\n\n"))
@@ -327,7 +337,7 @@ func (s *Store) RemovalWriteFile(ctx context.Context, id format.RowID) error {
 		return err
 	}
 	f := RemovalRecord{RemovalID: j.id, CaseID: j.caseID, Pool: j.pool, Repo: j.repo, WholeRepo: j.whole,
-		CreatedBy: j.createdBy, CreatedAt: j.createdAt, StartedAt: j.startedAt.Int64, Edits: map[string][]edit{}}
+		CreatedBy: j.createdBy, CreatedAt: j.createdAt, StartedAt: j.startedAt.Int64, Edits: map[string][]edit{}, Took: j.req.Took}
 	repos, err := removalRepos(ctx, s.db.Read, id)
 	if err != nil {
 		return err
@@ -503,15 +513,30 @@ const (
 	heldSearch = 2 * time.Second
 )
 
-// searchEach is searchFile for each content, searchers of them at once.
+// searchEach is searchFile for each content, searchers of them at once. After
+// the end of ctx or a failure it starts no new read, and the rest get that
+// error: a bucket that does not answer takes a minute for each.
 func (s *Store) searchEach(ctx context.Context, ns needles, list []*Content) ([]int, []error) {
 	at, errs := make([]int, len(list)), make([]error, len(list))
 	free := make(chan struct{}, searchers)
 	var wg sync.WaitGroup
+	var failed atomic.Pointer[error]
 	for i, c := range list {
 		free <- struct{}{}
+		err := ctx.Err()
+		if first := failed.Load(); first != nil {
+			err = *first
+		}
+		if err != nil {
+			errs[i] = err
+			<-free
+			continue
+		}
 		wg.Go(func() {
 			at[i], errs[i] = s.searchFile(ctx, c, ns)
+			if err := errs[i]; err != nil && !errors.Is(err, fs.ErrNotExist) {
+				failed.CompareAndSwap(nil, &err)
+			}
 			<-free
 		})
 	}
