@@ -339,17 +339,22 @@ func (c *Copies) newCopy(ctx context.Context, view *store.RemovalView, pool, rep
 			return err
 		}
 	}
-	borrow := func(dir, objects string) error {
-		abs, err := filepath.Abs(objects)
-		if err == nil {
-			err = os.WriteFile(filepath.Join(dir, "objects", "info", "alternates"), []byte(abs+"\n"), 0o600)
+	borrow := func(dir string, objects ...string) error {
+		var list strings.Builder
+		for _, o := range objects {
+			abs, err := filepath.Abs(o)
+			if err != nil {
+				return busy("%w", err)
+			}
+			list.WriteString(abs + "\n")
 		}
-		if err != nil {
+		if err := os.WriteFile(filepath.Join(dir, "objects", "info", "alternates"), []byte(list.String()), 0o600); err != nil {
 			return busy("%w", err)
 		}
 		return nil
 	}
-	if err := borrow(work, filepath.Join(oldDir, "objects")); err != nil {
+	old := filepath.Join(oldDir, "objects")
+	if err := borrow(work, old); err != nil {
 		return err
 	}
 	d := &deriver{c: c, ctx: ctx, repo: repo, pool: pool, view: view, how: haveAll,
@@ -414,7 +419,10 @@ func (c *Copies) newCopy(ctx context.Context, view *store.RemovalView, pool, rep
 		fmt.Fprintf(&set, "create %s %s\n", name, git)
 	}
 	if base != nil {
-		if err := borrow(dir, filepath.Join(c.baseDir(base.ID), "r.git", "objects")); err != nil {
+		objects := filepath.Join(c.baseDir(base.ID), "r.git", "objects")
+		// pack-objects walks in work. A repository that does not reach a tip of
+		// the new base has no such object there.
+		if err := errors.Join(borrow(dir, objects), borrow(work, old, objects)); err != nil {
 			return err
 		}
 		for _, tip := range base.Tips {

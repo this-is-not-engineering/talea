@@ -580,6 +580,13 @@ func (b *Bulk) tag(ctx context.Context, tx *sql.Tx, key []byte, t Tag, ids map[f
 	if err := refuseText(ctx, tx, b.pool, b.repo, t.Tail, nil); err != nil {
 		return 0, err
 	}
+	on := []format.ID{format.ID(changeset)}
+	if targetTag != nil {
+		on = append(on, format.ID(targetTag))
+	}
+	if err := heldForRewrite(ctx, tx, b.pool, on, t.Tail, nil, searched{}); err != nil {
+		return 0, err
+	}
 	proof, err := (&format.Tag{Kind: t.Kind, Target: format.ID(target), Tail: t.Tail}).Seal(key)
 	if err != nil {
 		return 0, err
