@@ -158,7 +158,7 @@ The cache never answers alone. Every read first asks the database whether this r
 
 **Bucket settings** for the operator: private; versions on, and old versions deleted after 14 days (see Disaster recovery); unfinished multipart uploads deleted after 1 day.
 
-**A service without versions** answers 501 to a list of versions. Then the plain list says what is there, and a removal deletes the objects themselves. Such a bucket does not keep a deleted file for 14 days, so a backup may name a file that the collector has deleted since, and that content cannot be restored. A copy of the bucket elsewhere stands in for the versions.
+**A service without versions** answers 501 to a list of versions. Then the plain list says what is there, and a removal deletes the objects themselves. The collector waits 14 days before it deletes a file, so a backup of the last 14 days finds its files. With an older backup some can be missing; versions add 14 more days. A copy of the bucket elsewhere stands in for the versions, but no removal reaches that copy. If a service keeps versions and answers 501 to their list, turn versions off: a removal would leave the old ones.
 
 ## Homes
 

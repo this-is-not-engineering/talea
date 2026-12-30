@@ -606,6 +606,12 @@ func (s *Store) RemovalPurge(ctx context.Context, id format.RowID) error {
 	if err := s.exchangeTexts(ctx, j); err != nil {
 		return err
 	}
+	// The own plan names the author of a changeset, also one that went whole.
+	if p := j.p.Plan; p != nil && p.First != nil {
+		if _, ok := targets["tail"][p.First.ChangesetID]; ok {
+			p.First.Author = ""
+		}
+	}
 	// A new message may hold a text that a later removal takes out, and the block
 	// list stays: after the switch nothing reads it. The request holds the texts
 	// themselves, so it goes before forget. All that needs it is done: a run
@@ -621,7 +627,12 @@ func (s *Store) RemovalPurge(ctx context.Context, id format.RowID) error {
 				return err
 			}
 		}
-		return nil
+		b, err := json.Marshal(j.p)
+		if err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `UPDATE removals SET position=$1 WHERE removal_id=$2`, b, id[:])
+		return err
 	}); err != nil {
 		return err
 	}

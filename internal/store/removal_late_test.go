@@ -310,6 +310,31 @@ func TestRemovalTakesEarlierPlan(t *testing.T) {
 	})
 }
 
+// No literal names the author of a changeset that goes whole, so the plan of the
+// removal itself must not keep them.
+func TestRemovalTakesAuthorFromOwnPlan(t *testing.T) {
+	quick(t)
+	eachBackup(t, func(t *testing.T, s *Store, dsn string) {
+		repo := appRepo(t, s)
+		serverAdminAccount(t, s, ana)
+		const name = "eve@example.invalid"
+		in := input(t, s, repo, "one", map[string]string{"a": "a\n"})
+		in.Tail = []byte("author eve <" + name + "> 1 +0000\ncommitter ana <ana@example.com> 1 +0000\n\none\n")
+		id := store(t, s, in).ID
+		move(t, s, repo, main_, id)
+		backup, err := s.Backup(ctx, dsn, filepath.Join(t.TempDir(), "backups"))
+		must(t, err)
+		made, err := s.RemovalCreate(ctx, ana, RemovalCreateInput{Repo: "ana/app", Changesets: []format.ID{id}})
+		must(t, err)
+		atSwitch(t, s, made.RemovalID, func() { must(t, s.RemovalWriteFile(ctx, made.RemovalID)) })
+		ended(t, s, repo, made.RemovalID)
+		noTrace(t, s, name)
+		to := restoredStore(t, s, dsn, backup)
+		ran(t, to, repo)
+		noTrace(t, to, name)
+	})
+}
+
 // deleteFork deletes ana/copy, which has a pool of its own, up to the files of that
 // pool that wait for a job unlink.
 func deleteFork(t *testing.T, s *Store, repo format.RowID) {
