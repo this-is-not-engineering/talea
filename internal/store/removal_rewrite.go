@@ -88,12 +88,15 @@ func (s *Store) recordedEdits(ctx context.Context, id format.RowID) (map[string]
 	return f.Edits, nil
 }
 
-// restoredTail is the new tail that the edits of a record give, or nil.
-func restoredTail(recorded map[string][]edit, id format.ID, old []byte, tag bool) []byte {
-	if edits, has := recorded[id.String()]; has {
-		return edited(plainTail(old, tag), edits)
+// restoredTail is the new tail that the edits of a record give, or nil. misfit
+// says that the record has edits which do not fit: then the tail goes whole,
+// because one that was named has no literal that takes its text out.
+func restoredTail(recorded map[string][]edit, id format.ID, old []byte, tag bool) (b []byte, misfit bool) {
+	edits, has := recorded[id.String()]
+	if has {
+		b = edited(plainTail(old, tag), edits)
 	}
-	return nil
+	return b, has && b == nil
 }
 
 // replacements chooses the new value of each target that has none, and stores
@@ -132,9 +135,9 @@ func (s *Store) replacements(ctx context.Context, j *job) (targetSet, error) {
 			if err != nil {
 				return nil, err
 			}
-			if b := restoredTail(recorded, t.id, old, t.kind == "tag"); b != nil {
+			if b, misfit := restoredTail(recorded, t.id, old, t.kind == "tag"); b != nil {
 				value = b
-			} else if whole {
+			} else if whole || misfit {
 				value = erasedTail(old, nil, newToken())
 			} else {
 				value = maskedTail(old, j.ns, false, newToken())
@@ -147,9 +150,9 @@ func (s *Store) replacements(ctx context.Context, j *job) (targetSet, error) {
 			if err != nil {
 				return nil, err
 			}
-			if b := restoredTail(recorded, t.id, old, t.kind == "tag"); b != nil {
+			if b, misfit := restoredTail(recorded, t.id, old, t.kind == "tag"); b != nil {
 				value = b
-			} else if whole {
+			} else if whole || misfit {
 				value = erasedTail(old, j.ns.replace(headerLine(old, "tag")), newToken())
 			} else {
 				value = maskedTail(old, j.ns, true, newToken())
