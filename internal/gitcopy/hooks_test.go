@@ -8,8 +8,10 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"google.golang.org/grpc"
@@ -18,6 +20,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/this-is-not-engineering/talea/internal/access"
+	"github.com/this-is-not-engineering/talea/internal/fault"
 	"github.com/this-is-not-engineering/talea/internal/internalpb"
 	"github.com/this-is-not-engineering/talea/internal/store"
 	"github.com/this-is-not-engineering/talea/internal/taltest"
@@ -43,14 +46,15 @@ func TestHookCallsTakeLargePushes(t *testing.T) {
 		}
 
 		run := start("accepted")
-		commands := pkt("version=1\x00\n") + "0000"
+		var commands strings.Builder
+		commands.WriteString(pkt("version=1\x00\n") + "0000")
 		for i := range maxCommands {
 			cmd := pushCommand{Ref: name(i), Old: zero, New: one}
 			run.kept = append(run.kept, pushedKept{pushCommand: cmd, fault: "no \xff"})
-			commands += pkt(cmd.Old + " " + cmd.New + " " + cmd.Ref + "\n")
+			commands.WriteString(pkt(cmd.Old + " " + cmd.New + " " + cmd.Ref + "\n"))
 		}
 		var out, msg strings.Builder
-		if status := RunHook("proc-receive", strings.NewReader(commands+"0000"), &out, &msg); status != 0 {
+		if status := RunHook("proc-receive", strings.NewReader(commands.String()+"0000"), &out, &msg); status != 0 {
 			t.Fatal("proc-receive:", status, msg.String())
 		}
 		// The ref comes back byte for byte.
@@ -113,7 +117,7 @@ func TestPushWithManyCommandBytes(t *testing.T) {
 		for i := range maxCommands + 1 {
 			line := fmt.Sprintf("%s %s refs/heads/%d-%s", zero, id, i, strings.Repeat("n", 1100))
 			if i == 0 {
-				line += "\x00report-status"
+				line += "\x00report-status side-band-64k"
 			}
 			body.WriteString(pkt(line + "\n"))
 		}
@@ -134,8 +138,33 @@ func TestPushWithManyCommandBytes(t *testing.T) {
 		defer res.Body.Close()
 		out, err := io.ReadAll(res.Body)
 		e.must(err)
-		if res.StatusCode != http.StatusOK || !bytes.Contains(out, []byte("pre-receive hook declined")) {
+		if res.StatusCode != http.StatusOK || !bytes.Contains(out, []byte("a push takes at most")) {
 			t.Error(res.Status, string(out[:min(len(out), 2000)]))
 		}
+	})
+}
+
+// A panic in the code of a push fails that push, not the server.
+func TestPanicInAHookCall(t *testing.T) {
+	eachServed(t, func(t *testing.T, e *served) {
+		e.must(e.c.Hooks())
+		e.repo("ana/shop")
+		work := t.TempDir()
+		taltest.Git(t, work, "init", "--quiet")
+		taltest.Git(t, work, "commit", "--quiet", "--allow-empty", "-m", "start")
+		var done atomic.Bool
+		fault.Hook = func(point string) {
+			if point == "push.accepted" && !done.Swap(true) {
+				panic("a fault of the test")
+			}
+		}
+		t.Cleanup(func() { fault.Hook = nil })
+		push := exec.Command("git", "push", "--quiet", e.url("ana/shop"), "HEAD:refs/heads/main")
+		push.Dir = work
+		push.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + t.TempDir(), "LC_ALL=C", "GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0"}
+		if out, err := push.CombinedOutput(); err == nil || !done.Load() {
+			t.Error("the push did not fail:", done.Load(), string(out))
+		}
+		taltest.Git(t, work, "push", "--quiet", e.url("ana/shop"), "HEAD:refs/heads/main")
 	})
 }

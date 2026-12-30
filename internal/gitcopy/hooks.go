@@ -12,6 +12,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"time"
 
@@ -171,6 +172,13 @@ func hookCall[Out any](c *Copies, id string, f func(*pushRun) (Out, error)) (out
 	if run == nil {
 		return out, status.Error(codes.NotFound, "no such run")
 	}
+	// gRPC catches no panic: without this one push would end the server.
+	defer func() {
+		if p := recover(); p != nil {
+			c.Log.Error("push", "repo", run.repo.Name, "cause", fmt.Sprintf("panic: %v\n%s", p, debug.Stack()))
+			err = status.Error(codes.Internal, "the run failed")
+		}
+	}()
 	if out, err = f(run); err != nil {
 		c.Log.Error("push", "repo", run.repo.Name, "cause", err.Error())
 		return out, status.Error(codes.Internal, "the run failed")

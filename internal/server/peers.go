@@ -16,13 +16,18 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/big"
+	"runtime/debug"
 	"sync"
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/backoff"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/keepalive"
+	"google.golang.org/grpc/status"
 
 	"github.com/this-is-not-engineering/talea/internal/db"
 )
@@ -156,12 +161,18 @@ func (p *peers) dial(addr string, want [32]byte) (*grpc.ClientConn, error) {
 	if found && old.hash == want {
 		return old.ClientConn, nil
 	}
+	again := backoff.DefaultConfig
+	again.MaxDelay = 2 * time.Second
 	conn, err := grpc.NewClient("passthrough:///"+addr,
 		grpc.WithTransportCredentials(credentials.NewTLS(p.clientTLS(want))),
 		// A stopped peer is noticed without waiting for the deadline of a call.
 		grpc.WithKeepaliveParams(keepalive.ClientParameters{Time: 10 * time.Second, Timeout: 5 * time.Second}),
 		// The addresses of servers are internal: no proxy of the environment.
 		grpc.WithNoProxy(),
+		// A peer that says nothing is a connection fault well within the deadline of
+		// a call, and one that is back is found soon.
+		grpc.WithConnectParams(grpc.ConnectParams{Backoff: again, MinConnectTimeout: 5 * time.Second}),
+		grpc.WithUnaryInterceptor(cutOff),
 		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(maxMessage), grpc.MaxCallSendMsgSize(maxMessage)))
 	if err != nil {
 		return nil, err
@@ -173,10 +184,31 @@ func (p *peers) dial(addr string, want [32]byte) (*grpc.ClientConn, error) {
 	return conn, nil
 }
 
+// cutOff answers UNAVAILABLE for a call that ended as cancelled while its caller
+// still waits: the connection was closed under it, which is a fault of the
+// connection.
+func cutOff(ctx context.Context, method string, req, reply any, conn *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+	err := invoke(ctx, method, req, reply, conn, opts...)
+	if status.Code(err) == codes.Canceled && ctx.Err() == nil {
+		return status.Error(codes.Unavailable, status.Convert(err).Message())
+	}
+	return err
+}
+
 // grpcServer is the server of the internal port; the caller registers on it.
-func (p *peers) grpcServer() *grpc.Server {
+func (p *peers) grpcServer(log *slog.Logger) *grpc.Server {
 	return grpc.NewServer(
 		grpc.Creds(credentials.NewTLS(p.serverTLS())),
+		// gRPC catches no panic: without this one call would end the server.
+		grpc.ChainUnaryInterceptor(func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handle grpc.UnaryHandler) (res any, err error) {
+			defer func() {
+				if p := recover(); p != nil {
+					log.Error("call of a server", "method", info.FullMethod, "cause", fmt.Sprintf("panic: %v\n%s", p, debug.Stack()))
+					res, err = nil, status.Error(codes.Internal, "the call failed")
+				}
+			}()
+			return handle(ctx, req)
+		}),
 		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{MinTime: 5 * time.Second, PermitWithoutStream: true}),
 		grpc.MaxConcurrentStreams(1000),
 		grpc.MaxRecvMsgSize(maxMessage),

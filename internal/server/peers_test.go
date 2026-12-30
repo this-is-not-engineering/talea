@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"os"
 	"os/exec"
@@ -57,13 +58,29 @@ func row(t *testing.T, d *db.DB, p *peers, left time.Duration) []byte {
 // UNIMPLEMENTED.
 func listen(t *testing.T, p *peers) string {
 	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
+	addr, _ := serve(t, p, "127.0.0.1:0", internalpb.UnimplementedWriteServiceServer{})
+	return addr
+}
+
+func serve(t *testing.T, p *peers, at string, service internalpb.WriteServiceServer) (string, *grpc.Server) {
+	t.Helper()
+	l, err := net.Listen("tcp", at)
 	must(t, err)
-	s := p.grpcServer()
-	internalpb.RegisterWriteServiceServer(s, internalpb.UnimplementedWriteServiceServer{})
+	s := p.grpcServer(slog.New(slog.DiscardHandler))
+	internalpb.RegisterWriteServiceServer(s, service)
 	go s.Serve(l)
 	t.Cleanup(s.Stop)
-	return l.Addr().String()
+	return l.Addr().String(), s
+}
+
+// landing is a WriteService whose Land is f.
+type landing struct {
+	internalpb.UnimplementedWriteServiceServer
+	f func(context.Context) error
+}
+
+func (l landing) Land(ctx context.Context, _ *internalpb.LandRequest) (*internalpb.LandResponse, error) {
+	return &internalpb.LandResponse{}, l.f(ctx)
 }
 
 func call(conn *grpc.ClientConn, message int) codes.Code {
@@ -259,8 +276,116 @@ func TestStoppedPeer(t *testing.T) {
 		t.Fatal("before the stop:", code)
 	}
 	must(t, cmd.Process.Signal(syscall.SIGSTOP))
+	// The signal takes effect a little later.
+	var ws syscall.WaitStatus
+	_, err = syscall.Wait4(cmd.Process.Pid, &ws, syscall.WUNTRACED, nil)
+	must(t, err)
+	if !ws.Stopped() {
+		t.Fatal("the child did not stop:", ws)
+	}
 	start := time.Now()
 	if code := call(conn, 0); code != codes.Unavailable || time.Since(start) > 20*time.Second {
 		t.Error("a stopped peer:", code, "after", time.Since(start).Round(time.Second))
+	}
+}
+
+// openOne is a server on SQLite that can call itself.
+func openOne(t *testing.T) *peers {
+	t.Helper()
+	d, p := openPeers(t, filepath.Join(t.TempDir(), "tal.db"))
+	row(t, d, p, time.Hour)
+	return p
+}
+
+func TestPanicInAPeerCall(t *testing.T) {
+	p := openOne(t)
+	addr, _ := serve(t, p, "127.0.0.1:0", landing{f: func(context.Context) error { panic("a fault of the test") }})
+	conn, err := p.dial(addr, p.hash())
+	must(t, err)
+	for range 2 {
+		if code := call(conn, 0); code != codes.Internal {
+			t.Error("a call that panics:", code)
+		}
+	}
+}
+
+// A peer that takes TCP and says nothing is a connection fault, well before the
+// 15 s that the shortest call has.
+func TestSilentPeer(t *testing.T) {
+	p, err := newPeers(nil)
+	must(t, err)
+	l, err := net.Listen("tcp", "127.0.0.1:0") // the system takes the connection, nobody answers
+	must(t, err)
+	defer l.Close()
+	conn, err := p.dial(l.Addr().String(), [32]byte{})
+	must(t, err)
+	defer conn.Close()
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	_, err = internalpb.NewWriteServiceClient(conn).Land(ctx, &internalpb.LandRequest{})
+	if code := status.Code(err); code != codes.Unavailable {
+		t.Error("a silent peer:", code)
+	}
+}
+
+// A call that loses its connection to a newer one was cut off, not cancelled.
+func TestCallCutByANewProcess(t *testing.T) {
+	p := openOne(t)
+	started := make(chan struct{})
+	addr, _ := serve(t, p, "127.0.0.1:0", landing{f: func(ctx context.Context) error {
+		close(started)
+		<-ctx.Done()
+		return ctx.Err()
+	}})
+	conn, err := p.dial(addr, p.hash())
+	must(t, err)
+	got := make(chan codes.Code)
+	go func() { got <- call(conn, 0) }()
+	<-started
+	_, err = p.dial(addr, [32]byte{1})
+	must(t, err)
+	if code := <-got; code != codes.Unavailable {
+		t.Error("the running call:", code)
+	}
+}
+
+// The server must take the pings of a long call, or the call dies after 41 s.
+func TestLongPeerCall(t *testing.T) {
+	taltest.Need(t, os.Getenv("TAL_TEST_FULL") == "1", "TAL_TEST_FULL=1, which asks for a call of a minute,")
+	p := openOne(t)
+	addr, _ := serve(t, p, "127.0.0.1:0", landing{f: func(context.Context) error {
+		time.Sleep(time.Minute)
+		return nil
+	}})
+	conn, err := p.dial(addr, p.hash())
+	must(t, err)
+	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	_, err = internalpb.NewWriteServiceClient(conn).Land(ctx, &internalpb.LandRequest{})
+	must(t, err)
+}
+
+// A peer that was away is found soon after it is back.
+func TestPeerReturns(t *testing.T) {
+	taltest.Need(t, os.Getenv("TAL_TEST_FULL") == "1", "TAL_TEST_FULL=1, which asks for a peer that is away half a minute,")
+	p := openOne(t)
+	addr, s := serve(t, p, "127.0.0.1:0", internalpb.UnimplementedWriteServiceServer{})
+	conn, err := p.dial(addr, p.hash())
+	must(t, err)
+	if code := call(conn, 0); code != codes.Unimplemented {
+		t.Fatal("before:", code)
+	}
+	s.Stop()
+	if code := call(conn, 0); code != codes.Unavailable {
+		t.Fatal("while away:", code)
+	}
+	time.Sleep(30 * time.Second)
+	serve(t, p, addr, internalpb.UnimplementedWriteServiceServer{})
+	start := time.Now()
+	for call(conn, 0) != codes.Unimplemented {
+		if time.Since(start) > 5*time.Second {
+			t.Fatal("still refused after", time.Since(start).Round(time.Second))
+		}
+		time.Sleep(100 * time.Millisecond)
 	}
 }
