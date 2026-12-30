@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	talea "github.com/this-is-not-engineering/talea/client"
 	"github.com/this-is-not-engineering/talea/internal/store"
 )
 
@@ -47,7 +48,7 @@ func runner(ctx context.Context, args []string) error {
 			// A signal ends no job: it is finished and reported.
 			err = c.runJob(context.WithoutCancel(ctx), out.Job, time.Duration(minutes)*time.Minute, args[2:])
 		}
-		var e *apiError
+		var e *talea.Error
 		switch {
 		case errors.As(err, &e) && e.Code == "denied":
 			return err // 401 or 403: the supervisor shows an expired token
@@ -71,7 +72,7 @@ func (c *client) runJob(ctx context.Context, job *store.CheckJob, limit time.Dur
 	in := store.CheckSetInput{Repo: job.Repo, ChangesetID: job.ChangesetID.String(), Name: job.Name, State: "pass",
 		Attempt: job.Attempt, RequestedAt: job.RequestedAt}
 	log, err := c.test(ctx, job, start.Add(limit), command)
-	var e *apiError
+	var e *talea.Error
 	if errors.As(err, &e) && e.Code == "denied" {
 		return err
 	}
@@ -90,7 +91,7 @@ func (c *client) runJob(ctx context.Context, job *store.CheckJob, limit time.Dur
 	for pause := time.Second; ; pause = min(2*pause, time.Minute) {
 		var out store.CheckSetOutput
 		_, err := c.call(lease, "check_set", in, &out)
-		var answer *apiError
+		var answer *talea.Error
 		switch {
 		case err == nil:
 			fmt.Fprintf(os.Stderr, "tal runner: %s %s %s: %s\n", in.Repo, in.ChangesetID, in.Name, out.State)
@@ -159,12 +160,12 @@ func (c *client) fetchTree(ctx context.Context, path string) (*os.File, error) {
 		return nil, err
 	}
 	err = again(ctx, func() error {
-		res, err := c.request(ctx, http.MethodGet, path, nil, nil)
+		res, err := c.Do(ctx, http.MethodGet, path, nil, nil)
 		if err != nil {
 			return err
 		}
 		if res.StatusCode != http.StatusOK {
-			_, err = answered(res)
+			_, err = talea.Answer(res)
 			return err
 		}
 		defer res.Body.Close()

@@ -125,7 +125,8 @@ func TestRunnerLimit(t *testing.T) {
 	t.Cleanup(func() { killAfter = 10 * time.Second })
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	t.Cleanup(s.Close)
-	c := &client{base: s.URL, token: "x", http: s.Client()}
+	c, err := clientFor(s.URL, "x")
+	must(t, err)
 	for name, script := range map[string]string{
 		"term": `trap 'echo term; exit 0' TERM; sleep 60 & wait`,
 		"kill": `trap '' TERM; echo term; sleep 60`,

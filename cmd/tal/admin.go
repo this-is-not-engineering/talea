@@ -32,7 +32,7 @@ func repoCreate(ctx context.Context, args []string) error {
 	if _, err := c.call(ctx, "repo_create", in, &out); err != nil {
 		return err
 	}
-	url := c.base + "/" + out.Repo + ".git"
+	url := c.Server() + "/" + out.Repo + ".git"
 	_, err = fmt.Printf(`%s %s %s
 
 To begin, clone the empty repository:
