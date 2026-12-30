@@ -55,25 +55,38 @@ func (s *Store) RemovalRestore(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	for _, f := range files {
-		r, err := readRemoval(ctx, s.db.Read, f.RemovalID)
-		switch {
-		case errors.Is(err, access.ErrNotFound):
-		case err != nil:
+	for i, f := range files {
+		again, err := s.runsAgain(ctx, f.RemovalID)
+		if err != nil {
 			return err
-		case r.state == "blocked" || r.state == "running" && (r.phase == "scan" || r.phase == "ready" || r.phase == "rewrite"):
-		default:
-			continue // it goes on by itself, or has ended
+		}
+		if !again {
+			continue
 		}
 		slog.WarnContext(ctx, "the database is from before a removal: it runs again", "removal_id", f.RemovalID.String())
-		if err := s.restore(ctx, &f); err != nil {
+		if err := s.restore(ctx, files[i:]); err != nil {
 			return fmt.Errorf("run the removal %s again: %w", f.RemovalID, err)
 		}
 	}
 	return nil
 }
 
-func (s *Store) restore(ctx context.Context, f *RemovalRecord) error {
+// runsAgain tells whether the database is from before the removal: else it goes
+// on by itself, or has ended.
+func (s *Store) runsAgain(ctx context.Context, id format.RowID) (bool, error) {
+	r, err := readRemoval(ctx, s.db.Read, id)
+	if errors.Is(err, access.ErrNotFound) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return r.state == "blocked" || r.state == "running" && (r.phase == "scan" || r.phase == "ready" || r.phase == "rewrite"), nil
+}
+
+// restore runs the removal of the first record again. The others ran after it.
+func (s *Store) restore(ctx context.Context, records []RemovalRecord) error {
+	f := &records[0]
 	pool := f.Pool
 	var one int
 	err := s.db.Read.QueryRowContext(ctx, `SELECT 1 FROM pools WHERE pool_id=$1`, pool[:]).Scan(&one)
@@ -95,7 +108,7 @@ func (s *Store) restore(ctx context.Context, f *RemovalRecord) error {
 	if err != nil {
 		return err
 	}
-	req := &request{}
+	req := &request{Edits: f.Edits}
 	for _, p := range f.Restore {
 		p.Key = key[:]
 		req.Prints = append(req.Prints, p)
@@ -104,7 +117,7 @@ func (s *Store) restore(ctx context.Context, f *RemovalRecord) error {
 		p.Key = key[:]
 		req.Restored = append(req.Restored, p)
 	}
-	targets, contents, err := s.restoreTargets(ctx, pool, f)
+	targets, contents, err := s.restoreTargets(ctx, pool, records)
 	if err != nil {
 		return err
 	}
@@ -189,39 +202,52 @@ func (s *Store) restore(ctx context.Context, f *RemovalRecord) error {
 	})
 }
 
-// newAgain stores the new content of a target whose old bytes are gone. The
-// record keeps its id, and the file that the removal stored is still there: the
-// purge only takes what holds the text. Without it the whole content is erased.
-func (s *Store) newAgain(ctx context.Context, pool, was format.RowID, replacement []byte) (*Content, error) {
+// madeOf gives what the removals of the records made of a content, one after the
+// other.
+func madeOf(records []RemovalRecord, id format.ID) (out []format.ID) {
+	for _, f := range records {
+		for _, t := range f.Targets {
+			if t.Kind == "content" && len(t.Replacement) == len(id) && bytes.Equal(t.ID, id[:]) {
+				id = format.ID(t.Replacement)
+				out = append(out, id)
+			}
+		}
+	}
+	return out
+}
+
+// newAgain stores the new content of a target whose old bytes are gone. made is
+// what the removals made of it: the record keeps its id, and the purge only
+// takes the files that hold a text. So the first of them that is still there
+// stands in. Without one the whole content is erased.
+func (s *Store) newAgain(ctx context.Context, pool, was format.RowID, made []format.ID) (*Content, error) {
 	store := func(b []byte) (*Content, error) {
 		c, err := s.writeFile(ctx, pool, bytes.NewReader(b), int64(len(b)), nil)
 		return c, disk(err)
 	}
-	if len(replacement) != len(format.ID{}) {
-		return store([]byte(wholeToken(newToken())))
-	}
-	id := format.ID(replacement)
-	// A split that the backup does not know stored it under the other pool.
-	for _, in := range []format.RowID{was, pool} {
-		var names []string
-		prefix := "contents/" + in.String() + "/"
-		if err := s.objects().List(ctx, prefix+id.String()[:2]+"/"+id.String()+".", func(object string, _ int64, _ time.Time) error {
-			names = append(names, strings.TrimPrefix(object, prefix))
-			return nil
-		}); err != nil {
-			return nil, err
-		}
-		for _, name := range names {
-			b, err := s.readContent(ctx, &Content{pool: in, name: name})
-			if errors.Is(err, format.ErrDamaged) {
-				continue
-			}
-			if err != nil {
+	for _, id := range made {
+		// A split that the backup does not know stored it under the other pool.
+		for _, in := range []format.RowID{was, pool} {
+			var names []string
+			prefix := "contents/" + in.String() + "/"
+			if err := s.objects().List(ctx, prefix+id.String()[:2]+"/"+id.String()+".", func(object string, _ int64, _ time.Time) error {
+				names = append(names, strings.TrimPrefix(object, prefix))
+				return nil
+			}); err != nil {
 				return nil, err
 			}
-			c, err := store(b)
-			if err != nil || c.ID == id {
-				return c, err
+			for _, name := range names {
+				b, err := s.readContent(ctx, &Content{pool: in, name: name})
+				if errors.Is(err, format.ErrDamaged) {
+					continue
+				}
+				if err != nil {
+					return nil, err
+				}
+				c, err := store(b)
+				if err != nil || c.ID == id {
+					return c, err
+				}
 			}
 		}
 	}
@@ -270,27 +296,35 @@ func (s *Store) lostContent(ctx context.Context, pool format.RowID, id format.ID
 	return false, only != 0, disk(err)
 }
 
-// restoreTargets makes the new values of the file again from what the backup
-// has, so that the commits get the same git ids.
-func (s *Store) restoreTargets(ctx context.Context, pool format.RowID, f *RemovalRecord) (out []removalTarget, contents []*Content, err error) {
-	edited := func(old []byte, edits []edit) []byte {
-		at := 0
-		for _, e := range edits {
-			if e.At < at || e.Len < 0 || e.At+e.Len > len(old) {
-				return nil // other bytes than the file was made from
-			}
-			at = e.At + e.Len
-		}
-		return apply(old, edits)
+// restoreTargets makes the new values of the first record again from what the
+// backup has, so that the commits get the same git ids. The new tails wait for
+// the run: the edits fit only what the removals before this one have left.
+func (s *Store) restoreTargets(ctx context.Context, pool format.RowID, records []RemovalRecord) (out []removalTarget, contents []*Content, err error) {
+	f := &records[0]
+	all := slices.Clone(f.Targets)
+	seen := map[string]bool{}
+	for _, t := range all {
+		seen[string(t.ID)] = true
 	}
-	all := f.Targets
-	for _, id := range f.Dropped {
-		all = append(all, fileTarget{Kind: "dropped", ID: id})
+	// What a later removal wiped is gone for this one too, which takes it along.
+	for i, g := range records {
+		ids := g.Dropped
+		if i > 0 {
+			for _, t := range g.Targets {
+				if t.Kind == "content" || t.Kind == "lfs" {
+					ids = append(slices.Clip(ids), t.ID)
+				}
+			}
+		}
+		for _, id := range ids {
+			if !seen[string(id)] {
+				seen[string(id)] = true
+				all = append(all, fileTarget{Kind: "dropped", ID: id})
+			}
+		}
 	}
 	for _, t := range all {
 		x := removalTarget{kind: t.Kind, id: format.ID(t.ID)}
-		edits, has := f.Edits[x.id.String()]
-		var old []byte
 		switch t.Kind {
 		case "name":
 			x.replacement = t.Replacement
@@ -307,32 +341,22 @@ func (s *Store) restoreTargets(ctx context.Context, pool format.RowID, f *Remova
 			switch {
 			case pointer:
 				x.kind = "lfs"
-			case lost: // the removal wiped it
-				c, err := s.newAgain(ctx, pool, f.Pool, t.Replacement)
+			case lost: // a removal wiped it
+				c, err := s.newAgain(ctx, pool, f.Pool, madeOf(records, x.id))
 				if err != nil {
 					return nil, nil, err
 				}
 				contents, x.replacement = append(contents, c), c.ID[:]
 			default:
-				if old, err = s.contentBytes(ctx, pool, x.id); err != nil && !errors.Is(err, sql.ErrNoRows) {
+				edits, has := f.Edits[x.id.String()]
+				old, err := s.contentBytes(ctx, pool, x.id)
+				if errors.Is(err, sql.ErrNoRows) {
+					break // made after the backup, or gone
+				}
+				if err != nil {
 					return nil, nil, err
 				}
-			}
-		case "tail":
-			old, err = s.readText(ctx, "changeset", `SELECT tail FROM changesets WHERE pool_id=$1 AND changeset_id=$2`, pool, x.id)
-		case "tag":
-			old, err = s.readText(ctx, "tag", `SELECT tail FROM tags WHERE pool_id=$1 AND tag_id=$2`, pool, x.id)
-		}
-		if errors.Is(err, sql.ErrNoRows) || errors.Is(err, access.ErrNotFound) || errors.Is(err, fs.ErrNotExist) {
-			err, old = nil, nil // made after the backup, or gone
-		}
-		if err != nil {
-			return nil, nil, err
-		}
-		if old != nil && has {
-			if b := edited(old, edits); b != nil {
-				x.replacement = b
-				if t.Kind == "content" {
+				if b := edited(old, edits); has && b != nil {
 					c, err := s.writeFile(ctx, pool, bytes.NewReader(b), int64(len(b)), nil)
 					if err != nil {
 						return nil, nil, disk(err)

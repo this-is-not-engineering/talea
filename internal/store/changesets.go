@@ -96,8 +96,14 @@ func (s *Store) StoreChangeset(ctx context.Context, in NewChangeset) (*Stored, e
 	if err != nil {
 		// What was removed must not wait on disk for the sweep.
 		var removed *RemovedError
-		if errors.As(err, &removed) {
-			for _, c := range in.Contents {
+		if errors.As(err, &removed) || errors.Is(err, errRemovalBegan) {
+			all := slices.Clone(in.Contents)
+			for _, o := range in.Objects {
+				if o.Content != nil {
+					all = append(all, o.Content)
+				}
+			}
+			for _, c := range all {
 				if used, err := named(ctx, s.db.Read, c); err == nil && !used {
 					s.discard(true, c)
 				}

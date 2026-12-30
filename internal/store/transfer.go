@@ -161,7 +161,7 @@ func (s *Store) CopyContents(ctx context.Context, to *Bucket, baseRoot string) (
 // put there and that has been deleted since, by a removal above all: no row
 // names it, and a content the source does not have either. there lists the
 // target from before the rows are read. Only below the pools and repositories of
-// this database: a place that is shared by mistake keeps the files of others.
+// this database, those of removals too, whose pool may be collected: a place that is shared by mistake keeps the files of others.
 func (s *Store) dropCopied(ctx context.Context, target *Store, there map[string]bool) error {
 	source := map[string]bool{}
 	if err := s.objects().List(ctx, "contents/", func(name string, _ int64, _ time.Time) error {
@@ -194,7 +194,8 @@ func (s *Store) dropCopied(ctx context.Context, target *Store, there map[string]
 			ours[format.RowID(id).String()] = true
 		}
 		return err
-	}, `SELECT pool_id FROM pools UNION SELECT repo_id FROM repos UNION SELECT repo_id FROM removal_repos`); err != nil {
+	}, `SELECT pool_id FROM pools UNION SELECT pool_id FROM removals
+		UNION SELECT repo_id FROM repos UNION SELECT repo_id FROM removal_repos`); err != nil {
 		return err
 	}
 	for name := range there {

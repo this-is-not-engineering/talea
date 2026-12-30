@@ -5,6 +5,7 @@ package store
 import (
 	"bytes"
 	"database/sql"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -133,8 +134,14 @@ func TestBucketRestoreAfterRemoval(t *testing.T) {
 }
 
 // A second run of tal contents copy takes out what a removal between the runs
-// deleted.
+// deleted, also when the pool is gone by then.
 func TestCopyContentsAfterRemoval(t *testing.T) {
+	for _, pool := range []string{"kept", "collected"} {
+		t.Run(pool, func(t *testing.T) { copyAfterRemoval(t, pool == "collected") })
+	}
+}
+
+func copyAfterRemoval(t *testing.T, collected bool) {
 	quick(t)
 	eachStore(t, func(t *testing.T, s *Store) {
 		repo := appRepo(t, s)
@@ -145,6 +152,22 @@ func TestCopyContentsAfterRemoval(t *testing.T) {
 		_, err := s.CopyContents(ctx, b, t.TempDir())
 		must(t, err)
 		remove(t, s, repo, bucketSecret)
+		if collected {
+			_, err := s.RepoDelete(ctx, ana, RepoGetInput{Repo: "ana/app"})
+			must(t, err)
+			exec(t, s, `UPDATE jobs SET run_after=0 WHERE kind='purge_repo'`)
+			j, err := s.TakeJob(ctx, "purge_repo")
+			must(t, err)
+			gone, _, err := s.PurgeRepo(ctx, j)
+			must(t, err)
+			if !gone {
+				t.Fatal("the repository stays")
+			}
+			runJobs(t, s, "collect")
+			if n := one[int](t, s, `SELECT count(*) FROM pools`); n != 0 {
+				t.Fatal("the pool stays")
+			}
+		}
 		other := "main/contents/" + strings.Repeat("ab", 16) + "/cd/other"
 		fake.Set(other, []byte("of another installation"), 0)
 		_, err = s.CopyContents(ctx, b, t.TempDir())
@@ -320,6 +343,68 @@ func TestBucketVerifyCutAnswer(t *testing.T) {
 		fake.Fail(taltest.S3Fault{Method: "GET", Key: "contents/", Times: 1, Cut: true})
 		if _, faults := verify(t, s); len(faults) != 0 {
 			t.Fatal(faults)
+		}
+	})
+}
+
+// A removal runs while the bytes of an upload are on their way to the bucket:
+// they were searched before there was anything to look for.
+func TestBucketUploadDuringRemoval(t *testing.T) {
+	quick(t)
+	eachBucket(t, func(t *testing.T, s *Store, fake *taltest.S3) {
+		repo := appRepo(t, s)
+		head := commit(t, s, repo, "one", map[string]string{"a": bucketSecret})
+		move(t, s, repo, "refs/heads/main", head)
+		late := "late " + bucketSecret
+		id, _ := format.HashContent([]byte(late))
+		upload := func() error {
+			up, err := s.Upload(ctx, repo, ana.Principal, strings.NewReader(late), int64(len(late)))
+			if err == nil {
+				up.Cleanup()
+			}
+			return err
+		}
+		fake.Fail(taltest.S3Fault{Method: "PUT", Key: id.String(), Times: 1, Delay: 5 * time.Second})
+		got := make(chan error, 1)
+		go func() { got <- upload() }()
+		for fake.Requests("PUT", id.String()) == 0 {
+			time.Sleep(10 * time.Millisecond)
+		}
+		remove(t, s, repo, bucketSecret)
+		if len(got) != 0 {
+			t.Fatal("the upload ended before the removal")
+		}
+		if err := <-got; !errors.Is(err, db.ErrUnavailable) {
+			t.Error("the upload:", err)
+		}
+		if fake.Contains(bucketSecret) {
+			t.Error("the text is in a version of the bucket")
+		}
+		var removed *RemovedError
+		if err := upload(); !errors.As(err, &removed) {
+			t.Error("sent again:", err)
+		}
+		noFaults(t, s)
+		if _, faults := verify(t, s); len(faults) != 0 {
+			t.Error(faults)
+		}
+	})
+}
+
+// The same for a changeset whose bytes were stored before the removal came.
+func TestBucketChangesetDuringRemoval(t *testing.T) {
+	quick(t)
+	eachBucket(t, func(t *testing.T, s *Store, fake *taltest.S3) {
+		repo := appRepo(t, s)
+		head := commit(t, s, repo, "one", map[string]string{"a": bucketSecret})
+		move(t, s, repo, "refs/heads/main", head)
+		in := input(t, s, repo, "late", map[string]string{"b": "late " + bucketSecret}, head)
+		remove(t, s, repo, bucketSecret)
+		if _, err := s.StoreChangeset(ctx, in); !errors.Is(err, db.ErrUnavailable) {
+			t.Error("the changeset:", err)
+		}
+		if fake.Contains(bucketSecret) {
+			t.Error("the text is in a version of the bucket")
 		}
 	})
 }

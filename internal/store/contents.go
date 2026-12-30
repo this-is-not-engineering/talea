@@ -2,6 +2,7 @@ package store
 
 import (
 	"bytes"
+	"cmp"
 	"compress/gzip"
 	"context"
 	"crypto/rand"
@@ -43,6 +44,8 @@ type Content struct {
 	stored  int64  // bytes of the file
 	pointer *format.Pointer
 	gone    bool // the file is deleted: no row may name it
+	// Nil for what the server made itself.
+	searched *searchedFor
 }
 
 // object is the name of the file in the object store.
@@ -394,6 +397,9 @@ func (s *Store) insertContent(ctx context.Context, tx *sql.Tx, pool format.RowID
 	if c.gone {
 		return false, fmt.Errorf("%w: the file of the content is gone", db.ErrUnavailable)
 	}
+	if late, err := unsearched(ctx, tx, c); err != nil || late {
+		return false, cmp.Or(err, errRemovalBegan)
+	}
 	if s.bucket == nil {
 		if _, err := os.Stat(s.contentPath(c)); err != nil {
 			return false, disk(err)
@@ -467,7 +473,7 @@ func (s *Store) Upload(ctx context.Context, repo, principal format.RowID, r io.R
 		})
 	})
 	if err != nil {
-		if errors.Is(err, access.ErrDenied) {
+		if errors.Is(err, access.ErrDenied) || errors.Is(err, errRemovalBegan) {
 			s.discard(true, c)
 		}
 		return nil, err

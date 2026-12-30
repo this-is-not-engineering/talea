@@ -221,8 +221,33 @@ func (x *searched) check(ctx context.Context, tx *sql.Tx, pool, repo format.RowI
 	return x.refused
 }
 
+// errRemovalBegan is for a content that was searched before a removal came and
+// gets its row after that: the bytes are not at hand to search again.
+var errRemovalBegan = fmt.Errorf("%w: a removal began while the content was stored; send it again", db.ErrUnavailable)
+
+// searchedFor is what a content was searched for before it was stored.
+type searchedFor struct {
+	repo   format.RowID
+	prints []format.RowID // the removals that had a fingerprint
+}
+
+// unsearched tells whether a removal got a fingerprint since c was searched.
+func unsearched(ctx context.Context, q querier, c *Content) (bool, error) {
+	if c.searched == nil {
+		return false, nil
+	}
+	present, err := printRemovals(ctx, q, c.pool, c.searched.repo)
+	return slices.ContainsFunc(present, func(id format.RowID) bool { return !slices.Contains(c.searched.prints, id) }), err
+}
+
 // refuseBytes is check 3 for a content that is being stored.
 func (s *Store) refuseBytes(ctx context.Context, repo format.RowID, c *Content, f *os.File) error {
+	// The list first: a removal that comes between the two is in it or refused.
+	present, err := printRemovals(ctx, s.db.Read, c.pool, repo)
+	if err != nil {
+		return err
+	}
+	c.searched = &searchedFor{repo, present}
 	ns, from, err := keptPrints(ctx, s.db.Read, c.pool, repo)
 	if err != nil || len(ns) == 0 {
 		return err
