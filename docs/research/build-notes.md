@@ -93,6 +93,7 @@ Found while the code was written, from 2026-12-29 on. Each line is a place where
 | `removal.md`, "`purge`" | A push that runs during the purge can fail with a git message such as "unable to migrate objects" and not with "try again". Nothing moves, and a new push works. | Open, low |
 | `removal.md`, "Step 3: the block" | Nothing expires in a pool while a removal is blocked or running. One that nobody starts or cancels keeps drafts, uploads and LFS objects for ever, and the drafts count against `open_drafts`. | As built. Open |
 | `removal.md` with `import.md` | An uploaded bundle that waits for import is lost at a removal. | It must be sent again |
+| `removal.md` with `servers.md` | A removal needs the base of the pool. A base file that is damaged in the bucket stops the removal until the operator puts it back from an older version. Reads stay blocked meanwhile. | Open |
 | `quality.md`, databases | The design names PostgreSQL 16. The tests ran on PostgreSQL 19.0 too: all packages, without the race detector, at commit 4f4abea. | No change |
 
 ## Settled in the code
