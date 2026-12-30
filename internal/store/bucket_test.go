@@ -2,6 +2,7 @@ package store
 
 import (
 	"bytes"
+	"crypto/rand"
 	"errors"
 	"io"
 	"io/fs"
@@ -125,13 +126,15 @@ func TestBucketStream(t *testing.T) {
 	t.Cleanup(func() { cachedUpTo, heldBack = was, held })
 	eachBucket(t, func(t *testing.T, s *Store, fake *taltest.S3) {
 		repo, pool := newRepo(t, s, "r")
-		data := strings.Repeat("0123456789", 100)
+		raw := make([]byte, 1000) // does not compress, so it is stored as it is
+		rand.Read(raw)
+		data := string(raw)
 		up, err := s.Upload(ctx, repo, ana.Principal, strings.NewReader(data), int64(len(data)))
 		must(t, err)
 		key := fake.Keys("main/contents/")[0]
 		stored := fake.Data(key)
 		if strings.HasSuffix(key, ".gz") {
-			t.Skip("compressed") // the test needs raw bytes
+			t.Fatal("compressed") // the test needs raw bytes
 		}
 		if got, err := fromBucket(t, s, repo, pool, up.ID); err != nil || got != data {
 			t.Fatalf("streamed: %d bytes, %v", len(got), err)

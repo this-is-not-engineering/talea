@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"net/http"
@@ -13,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/minio/minio-go/v7"
 
 	"github.com/this-is-not-engineering/talea/internal/db"
 	"github.com/this-is-not-engineering/talea/internal/taltest"
@@ -242,6 +245,119 @@ func TestParseContents(t *testing.T) {
 		`{"endpoint":"https://s3.example.com","bucket":"b","secret":"x"}`} {
 		if _, err := ParseContents([]byte(bad)); err == nil {
 			t.Errorf("%s was taken", bad)
+		}
+	}
+}
+
+// Delete with all leaves no version of the name and no delete marker, and
+// nothing of a name that begins with it. Without all the versions stay.
+func TestBucketDeleteAll(t *testing.T) {
+	quick(t)
+	ctx := t.Context()
+	fake := taltest.NewS3(t)
+	b := openTestBucket(t, fake)
+	const name, key = "contents/a", "main/contents/a"
+	fake.Set(key, []byte("first"), 0)
+	fake.Set(key, []byte("second"), 0)
+	fake.Set(key+"b", []byte("sibling"), 0)
+	if err := b.Delete(ctx, name, false); err != nil {
+		t.Fatal(err)
+	}
+	if fake.Data(key) != nil || !fake.Contains("first") || !fake.Contains("second") {
+		t.Fatal("a delete without all")
+	}
+	var old string // one version of the name
+	for o := range b.c.ListObjects(ctx, b.name, minio.ListObjectsOptions{Prefix: key, WithVersions: true}) {
+		if o.Key == key && !o.IsDeleteMarker {
+			old = o.VersionID
+		}
+	}
+	for range 2 {
+		if err := b.Delete(ctx, name, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := fake.Versions("main/"); !slices.Equal(got, []string{key + "b"}) {
+		t.Fatalf("after a delete with all: %v", got)
+	}
+	// A removal that reads a version which is gone meets a missing file.
+	if _, err := b.version(ctx, name, old); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("a version that is gone: %v", err)
+	}
+}
+
+// One answer of a list has at most 1000 entries: a list and a list of versions
+// of more go in pages.
+func TestBucketPages(t *testing.T) {
+	quick(t)
+	ctx := t.Context()
+	fake := taltest.NewS3(t)
+	b := openTestBucket(t, fake)
+	const n = 1001
+	for i := range n {
+		fake.Set(fmt.Sprintf("main/contents/%04d", i), []byte("x"), 0)
+	}
+	// Three versions of one name, on both sides of the end of a page.
+	for range 2 {
+		fake.Set("main/contents/0999", []byte("y"), 0)
+	}
+	listed := 0
+	if err := b.List(ctx, "contents/", func(string, int64, time.Time) error { listed++; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	pages := fake.Requests(http.MethodGet, "contents/")
+	if listed != n || pages != 2 {
+		t.Fatalf("%d names in %d pages", listed, pages)
+	}
+	if err := b.wipe(ctx, "contents/"); err != nil {
+		t.Fatal(err)
+	}
+	if left := fake.Versions("main/"); left != nil {
+		t.Fatalf("%d names have versions after the wipe", len(left))
+	}
+	if got := fake.Requests(http.MethodGet, "contents/") - pages; got != 2 {
+		t.Fatalf("%d pages of versions", got)
+	}
+}
+
+// A file above the real limit of one request, 5 GiB. The bucket then holds more
+// than 5 GiB, so it runs only when all tests are asked for.
+func TestBucketAboveTheLimit(t *testing.T) {
+	taltest.Need(t, os.Getenv("TAL_TEST_FULL") == "1", "TAL_TEST_FULL=1, which asks for the upload of 5 GiB,")
+	quick(t)
+	ctx := t.Context()
+	fake := taltest.NewS3(t)
+	b := openTestBucket(t, fake)
+	f, err := os.Create(filepath.Join(t.TempDir(), "pack"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	size := singlePut + 1
+	// A sparse file with a mark at the start, across two parts and at the end.
+	marks := []int64{0, partSize - 2, size - 4}
+	if err := f.Truncate(size); err != nil {
+		t.Fatal(err)
+	}
+	for _, off := range marks {
+		if _, err := f.WriteAt([]byte("mark"), off); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const name = "git/r/0/pack"
+	if err := b.Put(ctx, name, f, size, [32]byte{}); err != nil { // parts have checksums of their own
+		t.Fatal(err)
+	}
+	info, err := b.c.StatObject(ctx, b.name, b.prefix+name, minio.StatObjectOptions{})
+	if err != nil || info.Size != size {
+		t.Fatalf("%d of %d bytes: %v", info.Size, size, err)
+	}
+	if n, want := fake.Requests(http.MethodPut, name), int((size+partSize-1)/partSize); n != want {
+		t.Fatalf("%d parts, want %d", n, want)
+	}
+	for _, off := range marks {
+		if got, err := getBytes(ctx, b, name, off, 4); err != nil || got != "mark" {
+			t.Fatalf("at %d: %q %v", off, got, err)
 		}
 	}
 }
