@@ -206,3 +206,43 @@ func TestSnapshotKillEndToEnd(t *testing.T) {
 		verify(t, f.in.config)
 	})
 }
+
+// The way back from a bucket to the data directory, with a removal between the
+// two runs of the copy.
+func TestContentsCopyToDiskEndToEnd(t *testing.T) {
+	databases(t, func(t *testing.T, f *forge) {
+		fake := taltest.NewS3(t)
+		secret := secretText()
+		f.commit(f.work, "secret", "one.env", "A="+secret+"\n", "stays.txt", "stays\n")
+		f.commit(f.work, "clean", "one.env", "A=\n")
+		f.push(f.work, "origin", "HEAD:main")
+		bucketed(t, f, fake)
+		f.start()
+		before, _ := history(t, f.cloned("ana/shop"))
+
+		to := filepath.Join(t.TempDir(), "contents.json")
+		must(t, os.WriteFile(to, []byte(`"disk"`), 0o600))
+		ok(t, nil, "contents", "copy", "--config", f.in.config, "--to", to)
+		id := f.block(secret)
+		f.startRemoval(id)
+		f.removal(id, "done", "")
+		f.stop()
+		ok(t, nil, "contents", "copy", "--config", f.in.config, "--to", to)
+
+		b, err := os.ReadFile(f.in.config)
+		must(t, err)
+		must(t, os.WriteFile(f.in.config, []byte(strings.Replace(string(b), `"contents":`+fake.Contents("main")+`,`, "", 1)), 0o600))
+		// Nothing comes from the bucket any more, also not the git copies.
+		fake.Fail(taltest.S3Fault{Status: 503, Times: -1})
+		must(t, os.RemoveAll(filepath.Join(f.in.dataDir, "git")))
+		must(t, os.RemoveAll(filepath.Join(f.in.dataDir, "cache")))
+		verify(t, f.in.config)
+		f.start()
+		f.kept(secret, map[string][]string{"ana/shop": before})
+		if found := holds(t, f, secret); len(found) > 0 {
+			t.Errorf("the text is still in: %s", strings.Join(found, ", "))
+		}
+		f.stop()
+		verify(t, f.in.config)
+	})
+}
