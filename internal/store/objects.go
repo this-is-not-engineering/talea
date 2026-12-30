@@ -449,7 +449,7 @@ func (b *Bucket) wipeDeleted(ctx context.Context, prefix string,
 }
 
 // versions deletes the versions that choose picks of those below prefix. A
-// service that does not implement versions (501, as R2 and Garage) has only the
+// service that does not implement versions (501) has only the
 // objects themselves.
 func (b *Bucket) versions(ctx context.Context, prefix string, choose func([]minio.ObjectInfo) []minio.ObjectInfo) error {
 	var found []minio.ObjectInfo
