@@ -18,6 +18,7 @@ import (
 
 	"github.com/this-is-not-engineering/talea/internal/access"
 	"github.com/this-is-not-engineering/talea/internal/db"
+	"github.com/this-is-not-engineering/talea/internal/gitcopy"
 	"github.com/this-is-not-engineering/talea/internal/store"
 	"github.com/this-is-not-engineering/talea/internal/taltest"
 )
@@ -25,6 +26,8 @@ import (
 var ctx = context.Background()
 
 func TestMain(m *testing.M) {
+	// These tests run on any disk, child servers too. TestFullDisk sets its own.
+	homeShare, gitcopy.LeastFreeImport = 0, 0
 	if config := os.Getenv("TAL_TEST_SERVE"); config != "" {
 		serveChild(config)
 	}
