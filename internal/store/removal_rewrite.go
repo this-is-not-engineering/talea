@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"slices"
 	"strconv"
 
@@ -92,6 +93,25 @@ func (s *Store) recordedEdits(ctx context.Context, id format.RowID) (map[string]
 	return f.Edits, nil
 }
 
+// madeBefore gives the targets that a removal of the same request has run in
+// this pool, by their id. After a restore of a backup from before a split, both
+// rows of a request run in one pool, and the edits of the second do not fit what
+// the first has left. Only what the record of the first one edits counts: a text
+// that only its search found there may not be all that the second takes.
+func (s *Store) madeBefore(ctx context.Context, j *job) (map[string][]edit, error) {
+	ids, err := rowIDs(ctx, s.db.Read, `SELECT removal_id FROM removals
+		WHERE case_id=$1 AND pool_id=$2 AND removal_id<>$3 AND state='done'`, j.caseID[:], j.pool[:], j.id[:])
+	out := map[string][]edit{}
+	for _, id := range ids {
+		edits, err := s.recordedEdits(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		maps.Copy(out, edits)
+	}
+	return out, err
+}
+
 // restoredTail is the new tail that the edits of a record give, or nil. misfit
 // says that the record has edits which do not fit: then the tail goes whole,
 // because one that was named has no literal that takes its text out.
@@ -118,6 +138,10 @@ func (s *Store) replacements(ctx context.Context, j *job) (targetSet, error) {
 	if err != nil {
 		return nil, err
 	}
+	before, err := s.madeBefore(ctx, j)
+	if err != nil {
+		return nil, err
+	}
 	set := func(tx *sql.Tx, t removalTarget, value []byte) error {
 		targets[t.kind][t.id] = value
 		_, err := tx.ExecContext(ctx, `UPDATE removal_targets SET replacement=$1
@@ -126,6 +150,9 @@ func (s *Store) replacements(ctx context.Context, j *job) (targetSet, error) {
 	}
 	for _, t := range all {
 		if t.replacement != nil || t.kind == "lfs" {
+			continue
+		}
+		if _, made := before[t.id.String()]; made && (t.kind == "tail" || t.kind == "tag") {
 			continue
 		}
 		whole := slices.Contains(j.req.Erase, t.id)
@@ -354,7 +381,9 @@ func (s *Store) newRewriter(ctx context.Context, j *job, targets targetSet, g *g
 	if r.done, err = rewrites(ctx, s.db.Read, j.id); err != nil {
 		return nil, err
 	}
-	if err := s.db.Read.QueryRowContext(ctx, `SELECT salt_key FROM pools WHERE pool_id=$1`, j.pool[:]).Scan(&r.key); err != nil {
+	// A half-made pool that went since has nothing, so also no key is used.
+	err = s.db.Read.QueryRowContext(ctx, `SELECT salt_key FROM pools WHERE pool_id=$1`, j.pool[:]).Scan(&r.key)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
 	for _, n := range r.g.order {

@@ -402,6 +402,10 @@ func (s *Store) RemovalWriteFile(ctx context.Context, id format.RowID) error {
 		return err
 	}
 	key, err := restoreKey(ctx, s.db.Read, j.pool)
+	// The half-made pool of a split, which went since: nothing to run again.
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
@@ -460,12 +464,13 @@ func (s *Store) dropped(ctx context.Context, j *job) (out [][]byte, err error) {
 	if err != nil {
 		return nil, err
 	}
+	other, err := s.otherPools(ctx, j.pool)
+	if err != nil {
+		return nil, err
+	}
 	for _, f := range found {
-		if f.pool != j.pool.String() {
-			continue
-		}
 		c, ok := fileContent("contents/" + f.pool + "/" + f.name)
-		if !ok {
+		if !ok || other[f.pool] {
 			continue
 		}
 		held := f.unlinked && j.everyDropped()
@@ -480,7 +485,12 @@ func (s *Store) dropped(ctx context.Context, j *job) (out [][]byte, err error) {
 		add(c, held)
 	}
 	if s.bucket != nil {
-		err = s.bucket.wipeDeleted(ctx, "contents/"+j.pool.String()+"/", look)
+		err = s.bucket.wipeDeleted(ctx, "contents/", func(object string, open func() (io.ReadCloser, error)) (bool, error) {
+			if c, ok := fileContent(object); ok && !other[c.pool.String()] {
+				return look(object, open)
+			}
+			return false, nil
+		})
 	}
 	return out, err
 }
