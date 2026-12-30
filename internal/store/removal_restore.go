@@ -72,6 +72,24 @@ func (s *Store) RemovalRestore(ctx context.Context) error {
 	return nil
 }
 
+// RemovalsToRunAgain gives the removals that RemovalRestore would run again.
+func (s *Store) RemovalsToRunAgain(ctx context.Context) (out []format.RowID, err error) {
+	files, err := s.removalFiles(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, f := range files {
+		again, err := s.runsAgain(ctx, f.RemovalID)
+		if err != nil {
+			return nil, err
+		}
+		if again {
+			out = append(out, f.RemovalID)
+		}
+	}
+	return out, nil
+}
+
 // runsAgain tells whether the database is from before the removal: else it goes
 // on by itself, or has ended.
 func (s *Store) runsAgain(ctx context.Context, id format.RowID) (bool, error) {

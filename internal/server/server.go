@@ -90,28 +90,12 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger, listening func(net.
 	if err := s.checkClock(ctx); err != nil {
 		return err
 	}
-	if err := d.Migrate(ctx); err != nil {
-		return err
-	}
-	if err := noteKey(ctx, d, key); err != nil {
-		return err
-	}
-	if err := s.register(ctx, name); err != nil {
-		return err
-	}
 	access.Host, access.AnonymousRead = cfg.Host(), cfg.AnonymousRead
-
-	st, err := cfg.Store(d)
-	if err != nil {
+	if err := s.enter(ctx, name, key); err != nil {
 		return err
 	}
-	s.store = st
+	st := s.store
 	if err := st.StartJobs(ctx); err != nil {
-		return err
-	}
-	// Before a request is answered: a database from before a removal brings
-	// the removed text back (removal.md, "Snapshots, backups and restore").
-	if err := st.RemovalRestore(ctx); err != nil {
 		return err
 	}
 	limiter := access.NewLimiter()
@@ -311,38 +295,6 @@ func freeShare(dir string) (share float64, bytes int64, err error) {
 		return 0, 0, err
 	}
 	return float64(st.Bavail) / float64(st.Blocks), int64(st.Bavail) * int64(st.Bsize), nil
-}
-
-// register inserts the row of this process and takes the homes that belong to
-// this data directory. Its lock proves that the old process with this name is
-// dead.
-func (s *instance) register(ctx context.Context, name string) error {
-	_, free, err := freeShare(s.cfg.DataDir)
-	if err != nil {
-		return err
-	}
-	sent := time.Now()
-	err = s.db.Retry(ctx, func() error {
-		return s.db.Tx(ctx, func(tx *sql.Tx) error {
-			now, err := s.clock(ctx, tx)
-			if err != nil {
-				return err
-			}
-			if _, err := tx.ExecContext(ctx, `DELETE FROM servers WHERE lease_until < $1`, now-(24*time.Hour).Microseconds()); err != nil {
-				return err
-			}
-			// Without internal ports there is no address and no certificate.
-			if _, err := tx.ExecContext(ctx, `INSERT INTO servers (server_id, name, addr, cert_sha256, release, disk_free, started_at, lease_until)
-				VALUES ($1,$2,'',$3,$4,$5,$6,$7)`, s.id[:], name, make([]byte, 32), db.Release, free, now, now+leaseLife.Microseconds()); err != nil {
-				return err
-			}
-			_, err = tx.ExecContext(ctx, `UPDATE homes SET server_id = $1, epoch = epoch + 1
-				WHERE server_id IS NULL OR server_id IN (SELECT server_id FROM servers WHERE name = $2 AND server_id <> $1)`, s.id[:], name)
-			return err
-		})
-	})
-	s.renewed.Store(&sent)
-	return err
 }
 
 var errNoRow = errors.New("the row of this server is gone: somebody ran tal db restored, or removed the server")

@@ -109,36 +109,53 @@ func (d *DB) applied(ctx context.Context, q querier) (map[int64]bool, error) {
 // The number of the advisory lock of the migrations: "talea".
 const migrationLock int64 = 0x74616c6561
 
-func (d *DB) migrate(ctx context.Context, dir fs.FS) (err error) {
+func (d *DB) migrate(ctx context.Context, dir fs.FS) error {
 	all, err := d.migrations(dir)
 	if err != nil {
 		return err
 	}
+	return d.Locked(ctx, migrationLock, func() error { return d.apply(ctx, all) })
+}
+
+// Locked runs f while this process holds the advisory lock key, which one
+// process of a database can have at a time. On SQLite f runs alone: the caller
+// holds the lock file of data_dir.
+func (d *DB) Locked(ctx context.Context, key int64, f func() error) (err error) {
+	if !d.postgres {
+		return f()
+	}
+	// A session lock, on a connection without a transaction: one would end after
+	// 10 s without a statement.
 	conn, err := d.Write.Conn(ctx)
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
-
-	if d.postgres {
-		// Ask again and again. A server that waits inside pg_advisory_lock holds a
-		// snapshot, and CREATE INDEX CONCURRENTLY of the other one waits for it.
-		for locked := false; !locked; {
-			if err := conn.QueryRowContext(ctx, `SELECT pg_try_advisory_lock($1)`, migrationLock).Scan(&locked); err != nil {
-				return fmt.Errorf("db: lock for the migrations: %w", err)
-			}
-			if !locked {
-				if err := pause(ctx); err != nil {
-					return err
-				}
+	// Ask again and again. A server that waits inside pg_advisory_lock holds a
+	// snapshot, and CREATE INDEX CONCURRENTLY of the other one waits for it.
+	for locked := false; !locked; {
+		if err := conn.QueryRowContext(ctx, `SELECT pg_try_advisory_lock($1)`, key).Scan(&locked); err != nil {
+			return fmt.Errorf("db: advisory lock: %w", err)
+		}
+		if !locked {
+			if err := pause(ctx); err != nil {
+				return err
 			}
 		}
-		defer func() {
-			_, e := conn.ExecContext(context.WithoutCancel(ctx), `SELECT pg_advisory_unlock($1)`, migrationLock)
-			err = errors.Join(err, e)
-		}()
 	}
+	defer func() {
+		_, e := conn.ExecContext(context.WithoutCancel(ctx), `SELECT pg_advisory_unlock($1)`, key)
+		err = errors.Join(err, e)
+	}()
+	return f()
+}
 
+func (d *DB) apply(ctx context.Context, all []migration) error {
+	conn, err := d.Write.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
 	done, err := d.applied(ctx, conn)
 	if err != nil {
 		return err
