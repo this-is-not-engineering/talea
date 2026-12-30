@@ -49,8 +49,8 @@ func (e *LimitError) Error() string {
 func (e *LimitError) Is(target error) bool { return target == access.ErrRateLimited }
 
 // targeted gives the removal that has the object in its block list for this
-// repository, open or, with done, also finished. A text
-// has its new form after the switch and is not blocked then.
+// repository, open or, with done, also finished. A text has its new form after
+// the switch and is not blocked then.
 func targeted(ctx context.Context, q querier, pool, repo format.RowID, id []byte, kind, other string, done bool) (format.RowID, bool, error) {
 	last := "running"
 	if done {

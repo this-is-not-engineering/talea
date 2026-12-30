@@ -89,6 +89,8 @@ Found while the code was written, from 2026-12-29 on. Each line is a place where
 | `large-files.md`, "Import" | The first run downloads the objects under the maintenance lock of the repository, so maintenance waits that long. | As built. Fix before heavy use |
 | `removal.md`, "`purge`" | A repository that the scan opened loses its git copy at the purge and answers "try again" until the copy is built from the rows. Measured with 5,000 small commits: 7 s on SQLite, 12 s on PostgreSQL. | As built. Open |
 | `removal.md`, "`purge`" | A push that runs during the purge can fail with a git message such as "unable to migrate objects" and not with "try again". Nothing moves, and a new push works. | Open, low |
+| `removal.md`, "Step 7: the rewrite" | A pushed commit that is byte for byte the new form of a commit in a running removal gets the git id that the switch needs. The switch then fails on the unique index, the removal never ends, and the repository stays closed. This needs a person who rewrote the same history with the same mask and pushes it before the switch. Seen in a review. | Open, fix before first use |
+| `removal.md`, "Step 3: the block" | Nothing expires in a pool while a removal is blocked or running. One that nobody starts or cancels keeps drafts, uploads and LFS objects for ever, and the drafts count against `open_drafts`. | As built. Open |
 | `removal.md` with `import.md` | An uploaded bundle that waits for import is lost at a removal. | It must be sent again |
 | `quality.md`, databases | The design names PostgreSQL 16. The tests ran on PostgreSQL 19.0 too: all packages, without the race detector, at commit 4f4abea. | No change |
 
