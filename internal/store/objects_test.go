@@ -286,6 +286,35 @@ func TestBucketDeleteAll(t *testing.T) {
 	}
 }
 
+// R2 and Garage have no versions and answer 501 to a list of them.
+func TestBucketWithoutVersions(t *testing.T) {
+	quick(t)
+	ctx := t.Context()
+	fake := taltest.NewS3(t)
+	b := openTestBucket(t, fake)
+	fake.Fail(taltest.S3Fault{Method: http.MethodGet, Versions: true, Status: http.StatusNotImplemented, Times: -1})
+	for _, name := range []string{"contents/a", "contents/ab", "git/r/1/x", "git/r/2/y"} {
+		fake.Set("main/"+name, []byte("x"), 0)
+	}
+	if err := b.Delete(ctx, "contents/a", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.wipeBut(ctx, "git/r/", func() (func(string) bool, error) {
+		return func(name string) bool { return name == "git/r/2/y" }, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.wipeDeleted(ctx, "contents/", func(string, func() (io.ReadCloser, error)) (bool, error) { return true, nil }); err != nil {
+		t.Fatal(err)
+	}
+	if got := fake.Keys("main/"); !slices.Equal(got, []string{"main/contents/ab", "main/git/r/2/y"}) {
+		t.Fatal("after the deletes:", got)
+	}
+	if n := fake.Requests(http.MethodGet, "main/git/r/"); n != 2 {
+		t.Fatalf("%d lists: the answer 501 was asked again", n)
+	}
+}
+
 // One answer of a list has at most 1000 entries: a list and a list of versions
 // of more go in pages.
 func TestBucketPages(t *testing.T) {
