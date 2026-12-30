@@ -85,8 +85,6 @@ type request struct {
 	Paths    [][]byte       `json:"paths,omitempty"`  // every version of these is erased
 	Restored []restorePrint `json:"restored_paths,omitempty"`
 	Erase    []format.ID    `json:"erase,omitempty"` // contents, changesets and tags that are replaced whole
-	// Of a restore: the new tails of its record, by target id.
-	Edits map[string][]edit `json:"edits,omitempty"`
 }
 
 func parseRequest(b []byte) (*request, error) {
