@@ -303,13 +303,15 @@ func fail(op, name string, err error) error {
 }
 
 // retry runs f again after an answer 409, 429 or 5xx and after a lost
-// connection, a few times within a minute.
+// connection, a few times within a minute. A file that is not there is none of
+// these, also when the error no longer has the answer.
 func retry(ctx context.Context, f func() error) error {
 	start, pause := time.Now(), bucketPause
 	for try := 1; ; try++ {
 		err := f()
 		r := minio.ToErrorResponse(err)
-		again := r.StatusCode == 0 || r.StatusCode >= 500 || r.StatusCode == 409 || r.StatusCode == 429
+		again := !errors.Is(err, fs.ErrNotExist) &&
+			(r.StatusCode == 0 || r.StatusCode >= 500 || r.StatusCode == 409 || r.StatusCode == 429)
 		if err == nil || !again || try >= bucketTries || time.Since(start) > bucketWithin || ctx.Err() != nil {
 			return err
 		}

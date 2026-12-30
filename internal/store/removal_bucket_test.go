@@ -408,3 +408,18 @@ func TestBucketChangesetDuringRemoval(t *testing.T) {
 		}
 	})
 }
+
+// A file that is not there is not asked for again and again: a removal after a
+// restore meets such files, and waited for each.
+func TestBucketMissingAskedOnce(t *testing.T) {
+	eachBucket(t, func(t *testing.T, s *Store, fake *taltest.S3) {
+		repo, pool := newRepo(t, s, "r")
+		commit(t, s, repo, "one", map[string]string{"a": "0123456789"})
+		id, _ := format.HashContent([]byte("0123456789"))
+		must(t, s.bucket.Delete(ctx, strings.TrimPrefix(keyOf(t, fake, id), "main/"), true))
+		_, err := fromBucket(t, s, repo, pool, id)
+		if n := fake.Requests("GET", id.String()); err == nil || n > 2 {
+			t.Errorf("%d requests: %v", n, err)
+		}
+	})
+}
