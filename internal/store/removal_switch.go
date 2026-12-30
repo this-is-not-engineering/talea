@@ -64,18 +64,19 @@ func (s *Store) RemovalRound(ctx context.Context, id format.RowID) (*RemovalView
 	if err != nil {
 		return nil, err
 	}
+	v := &RemovalView{s: s, pool: j.pool, byGit: map[format.GitID]format.ID{}}
+	// Read before the round, as in it: the view has only what a round searched.
+	if v.tags, err = poolTags(ctx, s.db.Read, j.pool); err != nil {
+		return nil, err
+	}
+	if v.g, err = s.graph(ctx, j.pool); err != nil {
+		return nil, err
+	}
 	if _, err := s.round(ctx, j); err != nil {
 		return nil, err
 	}
 	targets, _, err := s.targetSet(ctx, s.db.Read, id)
 	if err != nil {
-		return nil, err
-	}
-	v := &RemovalView{s: s, pool: j.pool, byGit: map[format.GitID]format.ID{}}
-	if v.g, err = s.graph(ctx, j.pool); err != nil {
-		return nil, err
-	}
-	if v.tags, err = poolTags(ctx, s.db.Read, j.pool); err != nil {
 		return nil, err
 	}
 	if v.changed, v.tagged, err = s.affected(ctx, j.pool, v.g, v.tags, targets); err != nil {

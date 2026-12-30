@@ -487,3 +487,99 @@ func TestRemovalLateKnownText(t *testing.T) {
 		}
 	})
 }
+
+// A changeset that comes during the round of a view, after its search, is not in
+// the view: the copy must not take it.
+func TestRemovalViewLeavesUnsearched(t *testing.T) {
+	eachStore(t, func(t *testing.T, s *Store) {
+		repo, id, _ := removalOf(t, s, map[string]string{"s": "S=" + shortSecret}, theText)
+		other := commit(t, s, repo, "not affected", map[string]string{"o": "o"})
+		must(t, s.RemovalScan(ctx, id, nil))
+		startNow(t, s, id)
+		must(t, s.RemovalRewrite(ctx, id))
+		var late format.ID
+		done := false
+		fault.Hook = func(point string) {
+			if point == "removal.searched" && !done {
+				done = true
+				late = commit(t, s, repo, "late", map[string]string{"n-" + shortSecret: "y"}, other)
+				move(t, s, repo, "refs/heads/late", late)
+			}
+		}
+		defer func() { fault.Hook = nil }()
+		view, err := s.RemovalRound(ctx, id)
+		must(t, err)
+		if !done {
+			t.Fatal("the point was not reached")
+		}
+		git := format.GitID(one[[]byte](t, s, `SELECT git_id FROM changesets WHERE changeset_id=$1`, late[:]))
+		if _, ok := view.Map(git); ok {
+			t.Error("the view takes a changeset that no round searched")
+		}
+	})
+}
+
+// After the switch the texts of changesets and tags have their new form, so the
+// repair of a copy reads them.
+func TestRemovalReadsTextsAfterSwitch(t *testing.T) {
+	eachStore(t, func(t *testing.T, s *Store) {
+		repo, id, _ := removalOf(t, s, map[string]string{"s": "S=" + shortSecret}, theText)
+		other := commit(t, s, repo, "not affected", map[string]string{"o": "o"})
+		pool := poolID(t, s, repo)
+		target := format.GitID(one[[]byte](t, s, `SELECT git_id FROM changesets WHERE changeset_id=$1`, other[:]))
+		text := []byte("tag v1\ntagger ana <ana@example.com> 1700000000 +0000\n\n" + shortSecret + "\n")
+		git := format.GitHash("tag", format.TagBytes(target, format.TargetChangeset, text))
+		var late, tag format.ID
+		atSwitch(t, s, id, func() {
+			late = commit(t, s, repo, shortSecret, map[string]string{"l": "l"}, other)
+			b, err := s.NewBulk(ctx, repo, nil)
+			must(t, err)
+			ids, _, err := b.Tags(ctx, []Tag{{Git: git, Target: target, Kind: format.TargetChangeset, Tail: text}})
+			must(t, err)
+			tag = ids[git]
+		})
+		message, err := s.ReadTail(ctx, repo, pool, late)
+		must(t, err)
+		named, err := s.ReadTag(ctx, repo, pool, tag)
+		must(t, err)
+		if strings.Contains(string(message)+string(named), shortSecret) {
+			t.Errorf("%q %q", message, named)
+		}
+	})
+}
+
+// A draft of a pool with a removal stays: the removal has it in its plan. It
+// expires after the removal.
+func TestRemovalKeepsDrafts(t *testing.T) {
+	eachStore(t, func(t *testing.T, s *Store) {
+		repo, id, _ := removalOf(t, s, map[string]string{"s": "S=" + shortSecret}, theText)
+		draft := commit(t, s, repo, "draft", map[string]string{"d": "d " + shortSecret})
+		must(t, s.RemovalScan(ctx, id, nil))
+		drafts := func() int {
+			t.Helper()
+			return one[int](t, s, `SELECT count(*) FROM drafts WHERE changeset_id=$1`, draft[:])
+		}
+		expire := func() {
+			t.Helper()
+			exec(t, s, `UPDATE drafts SET expires_at=0 WHERE changeset_id=$1`, draft[:])
+			_, err := s.Expire(ctx)
+			must(t, err)
+		}
+		expire()
+		if drafts() != 1 {
+			t.Fatal("the draft of a blocked removal is gone")
+		}
+		startNow(t, s, id)
+		must(t, s.RemovalRewrite(ctx, id))
+		expire()
+		if drafts() != 1 {
+			t.Fatal("the draft of a running removal is gone")
+		}
+		must(t, s.RemovalSwitch(ctx, id, nil))
+		exec(t, s, `UPDATE removals SET state='done', phase='', request=NULL WHERE removal_id=$1`, id[:])
+		expire()
+		if drafts() != 0 {
+			t.Error("the draft did not expire after the removal")
+		}
+	})
+}

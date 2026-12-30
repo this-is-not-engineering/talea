@@ -239,10 +239,12 @@ type expiredRow struct {
 	principal  []byte // set for an upload
 }
 
-// A repository whose pool is being split is left alone (storage.md).
+// A repository whose pool is being split is left alone (storage.md), and a pool
+// with a removal, which has its drafts in the plan.
 // The deletes ask again: the job can appear between the list and the delete.
 func notSplit(table string) string {
-	return ` AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.kind='split_pool' AND j.repo_id=` + table + `.repo_id)`
+	return ` AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.kind='split_pool' AND j.repo_id=` + table + `.repo_id)
+		AND NOT EXISTS (SELECT 1 FROM removals r WHERE r.pool_id=` + table + `.pool_id AND r.state IN ('blocked','running'))`
 }
 
 // Expire deletes the drafts and uploads that have ended, at most 100 of each,

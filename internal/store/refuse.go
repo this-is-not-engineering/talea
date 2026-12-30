@@ -49,7 +49,8 @@ func (e *LimitError) Error() string {
 func (e *LimitError) Is(target error) bool { return target == access.ErrRateLimited }
 
 // targeted gives the removal that has the object in its block list for this
-// repository, open or, with done, also finished.
+// repository, open or, with done, also finished. A text
+// has its new form after the switch and is not blocked then.
 func targeted(ctx context.Context, q querier, pool, repo format.RowID, id []byte, kind, other string, done bool) (format.RowID, bool, error) {
 	last := "running"
 	if done {
@@ -58,7 +59,8 @@ func targeted(ctx context.Context, q querier, pool, repo format.RowID, id []byte
 	var removal []byte
 	err := q.QueryRowContext(ctx, `SELECT t.removal_id FROM removal_targets t JOIN removals m ON m.removal_id=t.removal_id
 		WHERE t.pool_id=$1 AND t.kind IN ($2,$3) AND t.target_id=$4 AND m.state IN ('blocked','running',$5)
-		AND (m.repo_id IS NULL OR m.repo_id=$6) LIMIT 1`, pool[:], kind, other, id, last, repo[:]).Scan(&removal)
+		AND (m.repo_id IS NULL OR m.repo_id=$6)
+		AND (t.kind NOT IN ('tail','tag') OR m.phase NOT IN ('open','purge')) LIMIT 1`, pool[:], kind, other, id, last, repo[:]).Scan(&removal)
 	if errors.Is(err, sql.ErrNoRows) {
 		return format.RowID{}, false, nil
 	}
