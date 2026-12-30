@@ -5,10 +5,14 @@ package store
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/this-is-not-engineering/talea/internal/fault"
 
 	"github.com/this-is-not-engineering/talea/internal/format"
 )
@@ -96,65 +100,193 @@ func TestRemovalBesideSplit(t *testing.T) {
 }
 
 // Two rows of one request, of a pool and of the one split from it, run in one
-// pool after a restore of a backup from before the split. What both have is
-// masked as before, and what only one of them named still goes whole.
+// pool after a restore of a backup from before the split, or from the middle of
+// it. What both have is masked as before, and what only one of them named still
+// goes whole, also the file whose mask the other one made.
 func TestRestoreBeforeSplit(t *testing.T) {
 	quick(t)
 	const secret, private = bucketSecret, "private words"
-	for _, place := range []string{"disk", "bucket"} {
-		t.Run(place, func(t *testing.T) {
-			eachBackup(t, func(t *testing.T, s *Store, dsn string) {
-				if place == "bucket" {
-					inBucket(t, s)
-				}
-				repo, copied, shared := forkedApp(t, s, "log in with "+secret)
-				tag := taggedAs(t, s, repo, shared, "tag v1\ntagger ana <ana@example.com> 1700000000 +0000\n\nuse "+secret+"\n")
-				own := commit(t, s, copied, private+" and "+secret, map[string]string{"b": "2"}, shared)
-				moveAll(t, s, callOf(copied, to("refs/heads/own", format.ID{}, own)))
-				old := poolID(t, s, repo)
-				backup, err := s.Backup(ctx, dsn, filepath.Join(t.TempDir(), "backups"))
-				must(t, err)
+	for _, when := range []string{"before", "during"} {
+		for _, place := range []string{"disk", "bucket"} {
+			t.Run(when+" the split, "+place, func(t *testing.T) {
+				eachBackup(t, func(t *testing.T, s *Store, dsn string) {
+					if place == "bucket" {
+						inBucket(t, s)
+					}
+					repo, copied, shared := forkedApp(t, s, "log in with "+secret)
+					tag := taggedAs(t, s, repo, shared, "tag v1\ntagger ana <ana@example.com> 1700000000 +0000\n\nuse "+secret+"\n")
+					// Each repository has a commit that only it can name.
+					own := func(repo format.RowID) format.ID {
+						id := commit(t, s, repo, private+" and "+secret, map[string]string{"b": private + " in " + secret}, shared)
+						moveAll(t, s, callOf(repo, to("refs/heads/own", format.ID{}, id)))
+						return id
+					}
+					ofCopy, ofApp := own(copied), format.ID{}
+					name, named := "ana/copy", ofCopy
+					if when == "during" {
+						ofApp = commit(t, s, repo, private+" of app", map[string]string{"m": private + " at " + secret}, shared)
+						moveAll(t, s, callOf(repo, to("refs/heads/mine", format.ID{}, ofApp)))
+						name, named = "ana/app", ofApp
+					}
+					old := poolID(t, s, repo)
+					var p *splitter
+					if when == "during" {
+						p = began(t, s, forks{app: repo, copy: copied})
+					}
+					backup, err := s.Backup(ctx, dsn, filepath.Join(t.TempDir(), "backups"))
+					must(t, err)
 
-				_, err = visibility(t, s, "ana/app", "private", copied.String())
-				must(t, err)
-				runJobs(t, s, "split_pool")
-				split := poolID(t, s, repo)
-				if split == old {
-					t.Fatal("no split")
-				}
-				made, err := s.RemovalCreate(ctx, ana, RemovalCreateInput{Repo: "ana/copy",
-					Literals: []RemovalLiteral{{Find: secret}}, Changesets: []format.ID{own}})
-				must(t, err)
-				if len(made.Blocked) != 2 {
-					t.Fatalf("%+v", made)
-				}
-				// The pool without the named commit runs first, so that its run masks
-				// that commit in the restored pool.
-				first, second := made.Blocked[0].RemovalID, made.Blocked[1].RemovalID
-				if first == made.RemovalID {
-					first, second = second, first
-				}
-				finishRemoval(t, s, first)
-				finishRemoval(t, s, second)
+					if p != nil {
+						switched(t, s, p)
+					} else {
+						_, err = visibility(t, s, "ana/app", "private", copied.String())
+						must(t, err)
+						runJobs(t, s, "split_pool")
+					}
+					if poolID(t, s, repo) == old {
+						t.Fatal("no split")
+					}
+					file := "b"
+					if when == "during" {
+						file = "m"
+					}
+					made, err := s.RemovalCreate(ctx, ana, RemovalCreateInput{Repo: name,
+						Literals: []RemovalLiteral{{Find: secret}}, Changesets: []format.ID{named},
+						Files: []RemovalFile{{Path: file, Rev: named.String()}}})
+					must(t, err)
+					if len(made.Blocked) != 2 {
+						t.Fatalf("%+v", made)
+					}
+					// The pool without the named commit runs first, so that its run masks
+					// that commit in the restored pool.
+					first, second := made.Blocked[0].RemovalID, made.Blocked[1].RemovalID
+					if first == made.RemovalID {
+						first, second = second, first
+					}
+					finishRemoval(t, s, first)
+					finishRemoval(t, s, second)
 
-				again := restoredStore(t, s, dsn, backup)
-				ran(t, again, repo)
-				for _, q := range []struct {
-					stmt string
-					id   format.ID
-				}{
-					{`SELECT tail FROM changesets WHERE pool_id=$1 AND changeset_id=$2`, shared},
-					{`SELECT git_id FROM changesets WHERE pool_id=$1 AND changeset_id=$2`, shared},
-					{`SELECT tail FROM tags WHERE pool_id=$1 AND tag_id=$2`, tag},
-					{`SELECT git_id FROM tags WHERE pool_id=$1 AND tag_id=$2`, tag},
-				} {
-					got, want := one[[]byte](t, again, q.stmt, old[:], q.id[:]), one[[]byte](t, s, q.stmt, old[:], q.id[:])
-					if !bytes.Equal(got, want) {
-						t.Errorf("%s: %q, the removals made %q", q.stmt, got, want)
+					again := restoredStore(t, s, dsn, backup)
+					ran(t, again, repo)
+					for _, q := range []struct {
+						stmt string
+						id   format.ID
+					}{
+						{`SELECT tail FROM changesets WHERE pool_id=$1 AND changeset_id=$2`, shared},
+						{`SELECT git_id FROM changesets WHERE pool_id=$1 AND changeset_id=$2`, shared},
+						{`SELECT tail FROM tags WHERE pool_id=$1 AND tag_id=$2`, tag},
+						{`SELECT git_id FROM tags WHERE pool_id=$1 AND tag_id=$2`, tag},
+					} {
+						got, want := one[[]byte](t, again, q.stmt, old[:], q.id[:]), one[[]byte](t, s, q.stmt, old[:], q.id[:])
+						if !bytes.Equal(got, want) {
+							t.Errorf("%s: %q, the removals made %q", q.stmt, got, want)
+						}
+					}
+					// The other repository keeps its commit, only masked.
+					texts := []string{secret, private + " and", private + " in"}
+					if when == "during" {
+						texts = []string{secret, private + " of", private + " at"}
+					}
+					noTrace(t, again, texts...)
+					noFaults(t, again)
+				})
+			})
+		}
+	}
+}
+
+// The half-made pool of a split can go at any step of its own removal, which
+// still ends.
+func TestRemovalOfHalfMadePoolThatGoes(t *testing.T) {
+	quick(t)
+	for _, at := range []struct {
+		point string
+		nth   int
+	}{{"removal.searched", 1}, {"removal.rewrite", 1}, {"removal.searched", 2}, {"removal.searched", 3},
+		{"removal.switch_round", 1}, {"removal.switch_searched", 1}} {
+		t.Run(fmt.Sprintf("%s %d", at.point, at.nth), func(t *testing.T) {
+			eachStore(t, func(t *testing.T, s *Store) {
+				f := newForks(t, s)
+				serverAdminAccount(t, s, ana)
+				key := commit(t, s, f.app, "log in with hunter2", map[string]string{"key": "hunter2"}, f.tagged)
+				moveAll(t, s, callOf(f.app, to("refs/heads/key", format.ID{}, key)))
+				p := began(t, s, f)
+				made, err := s.RemovalCreate(ctx, ana, RemovalCreateInput{Repo: "ana/app",
+					Literals: []RemovalLiteral{{Find: "hunter2"}}})
+				must(t, err)
+				id := format.RowID(one[[]byte](t, s, `SELECT removal_id FROM removals WHERE pool_id=$1`, p.to[:]))
+				split := func() {
+					exec(t, s, `UPDATE jobs SET lease_until=0, run_after=0 WHERE job_key=$1`, p.j.Key)
+					runJobs(t, s, "split_pool")
+				}
+				passed := 0
+				fault.Hook = func(point string) {
+					if point == at.point {
+						if passed++; passed == at.nth {
+							split()
+						}
 					}
 				}
-				noTrace(t, again, secret, private)
-				noFaults(t, again)
+				defer func() { fault.Hook = nil }()
+				must(t, s.RemovalScan(ctx, id, nil))
+				startNow(t, s, id)
+				// As the job does: it stops at an error and begins again.
+				for try := 0; try < 3; try++ {
+					for _, step := range []func(context.Context, format.RowID) error{s.RemovalRewrite, s.RemovalWriteFile,
+						s.RemovalHold, func(ctx context.Context, id format.RowID) error { return s.RemovalSwitch(ctx, id, nil) }} {
+						if err = step(ctx, id); err != nil {
+							break
+						}
+					}
+					if err == nil {
+						break
+					}
+				}
+				must(t, err)
+				if passed < at.nth {
+					t.Fatal("the pool did not go")
+				}
+				fault.Hook = nil
+				ended(t, s, format.RowID{}, id)
+				for _, b := range made.Blocked {
+					if b.RemovalID != id {
+						finishRemoval(t, s, b.RemovalID)
+					}
+				}
+				split()
+				noTrace(t, s, "hunter2")
+			})
+		})
+	}
+}
+
+// After a split the old pool has dropped its copy of a file that only the
+// repository split off has. A removal of that file takes it there too.
+func TestRemovalTakesFileThatLeftThePool(t *testing.T) {
+	quick(t)
+	for _, place := range []string{"disk", "bucket", "bucket, unlinked"} {
+		t.Run(place, func(t *testing.T) {
+			eachStore(t, func(t *testing.T, s *Store) {
+				if place != "disk" {
+					inBucket(t, s)
+				}
+				repo, copied, shared := forkedApp(t, s, "one")
+				mine := commit(t, s, repo, "of app", map[string]string{"secret": bucketSecret}, shared)
+				moveAll(t, s, callOf(repo, to("refs/heads/mine", format.ID{}, mine)))
+				_, err := visibility(t, s, "ana/app", "private", copied.String())
+				must(t, err)
+				runJobs(t, s, "split_pool")
+				runJobs(t, s, "collect")
+				if place == "bucket, unlinked" {
+					unlinkAll(t, s)
+				}
+				made, err := s.RemovalCreate(ctx, ana, RemovalCreateInput{Repo: "ana/app",
+					Files: []RemovalFile{{Path: "secret", Rev: mine.String()}}})
+				must(t, err)
+				for _, b := range made.Blocked {
+					finishRemoval(t, s, b.RemovalID)
+				}
+				noTrace(t, s, bucketSecret)
 			})
 		})
 	}

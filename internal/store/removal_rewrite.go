@@ -112,6 +112,59 @@ func (s *Store) madeBefore(ctx context.Context, j *job) (map[string][]edit, erro
 	return out, err
 }
 
+// eraseMade takes along what a removal of the same request made of a content
+// that this one erases whole: the mask of the other may keep text that goes.
+// Both run in one pool after a restore of a backup from before a split.
+func (s *Store) eraseMade(ctx context.Context, j *job) error {
+	targets, err := removalTargets(ctx, s.db.Read, j.id)
+	if err != nil {
+		return err
+	}
+	for _, t := range targets {
+		if t.kind != "content" || len(t.replacement) != len(format.ID{}) {
+			continue
+		}
+		made, err := idList(ctx, s.db.Read, `SELECT x.replacement FROM removal_targets x
+			JOIN removals m ON m.removal_id=x.removal_id
+			WHERE m.case_id=$1 AND m.pool_id=$2 AND m.removal_id<>$3 AND m.state='done'
+			AND x.pool_id=$2 AND x.kind='content' AND x.target_id=$4 AND x.replacement IS NOT NULL`,
+			j.caseID[:], j.pool[:], j.id[:], t.id[:])
+		if err != nil {
+			return err
+		}
+		if len(made) == 0 {
+			continue
+		}
+		to, err := s.contentBytes(ctx, j.pool, format.ID(t.replacement))
+		if err != nil {
+			return err
+		}
+		if !wholeContent.Match(to) {
+			continue
+		}
+		for _, id := range made {
+			old, err := s.contentBytes(ctx, j.pool, id)
+			if errors.Is(err, sql.ErrNoRows) || err == nil && wholeContent.Match(old) {
+				continue // gone, or it keeps nothing
+			}
+			if err != nil {
+				return err
+			}
+			if err := s.update(ctx, func(tx *sql.Tx) error {
+				if err := insertTarget(ctx, tx, j.id, j.pool, "content", id); err != nil {
+					return err
+				}
+				_, err := tx.ExecContext(ctx, `UPDATE removal_targets SET replacement=$1 WHERE removal_id=$2
+					AND pool_id=$3 AND kind='content' AND target_id=$4`, t.replacement, j.id[:], j.pool[:], id[:])
+				return err
+			}); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // restoredTail is the new tail that the edits of a record give, or nil. misfit
 // says that the record has edits which do not fit: then the tail goes whole,
 // because one that was named has no literal that takes its text out.
@@ -378,12 +431,19 @@ func (s *Store) newRewriter(ctx context.Context, j *job, targets targetSet, g *g
 	if r.changed, r.tagged, err = s.affected(ctx, j.pool, r.g, r.tags, targets); err != nil {
 		return nil, err
 	}
-	if r.done, err = rewrites(ctx, s.db.Read, j.id); err != nil {
+	// A half-made pool that went since has nothing, so also no key is used. Rows
+	// that were prepared for it would stop the switch.
+	err = s.db.Read.QueryRowContext(ctx, `SELECT salt_key FROM pools WHERE pool_id=$1`, j.pool[:]).Scan(&r.key)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = s.update(ctx, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, `DELETE FROM removal_rewrites WHERE removal_id=$1`, j.id[:])
+			return err
+		})
+	}
+	if err != nil {
 		return nil, err
 	}
-	// A half-made pool that went since has nothing, so also no key is used.
-	err = s.db.Read.QueryRowContext(ctx, `SELECT salt_key FROM pools WHERE pool_id=$1`, j.pool[:]).Scan(&r.key)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+	if r.done, err = rewrites(ctx, s.db.Read, j.id); err != nil {
 		return nil, err
 	}
 	for _, n := range r.g.order {

@@ -249,10 +249,11 @@ func fileContent(object string) (c Content, ok bool) {
 }
 
 // holdsRemoved tells whether a file without a row holds what the removal takes
-// out: it is a target, or has a literal. A half-written or damaged one cannot be
-// read and counts as one that has.
+// out: it is a target or erased whole, or has a literal. A half-written or
+// damaged one cannot be read and counts as one that has.
 func (s *Store) holdsRemoved(j *job, targets targetSet, c *Content, open func() (io.ReadCloser, error)) (bool, error) {
-	if targets.removes(c.ID) {
+	// Erase also names a file that this pool, after a split, has no row for.
+	if targets.removes(c.ID) || slices.Contains(j.req.Erase, c.ID) {
 		return true, nil
 	}
 	if len(j.ns) == 0 {

@@ -277,7 +277,9 @@ func (p *splitter) removal(ctx context.Context, tx *sql.Tx) (bool, error) {
 	if err != nil || !open && all == p.w.Removals {
 		return false, err
 	}
+	// A removal of the new pool may run: its targets name what goes here.
 	for _, del := range []string{
+		`DELETE FROM removal_targets WHERE pool_id=$1`,
 		`DELETE FROM changeset_parents WHERE pool_id=$1`,
 		`DELETE FROM changesets WHERE pool_id=$1`,
 		`DELETE FROM trees WHERE pool_id=$1`,

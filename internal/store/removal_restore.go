@@ -87,18 +87,19 @@ func (s *Store) runsAgain(ctx context.Context, id format.RowID) (bool, error) {
 // restore runs the removal of the first record again. The others ran after it.
 func (s *Store) restore(ctx context.Context, records []RemovalRecord) error {
 	f := &records[0]
-	pool := f.Pool
-	var one int
-	err := s.db.Read.QueryRowContext(ctx, `SELECT 1 FROM pools WHERE pool_id=$1`, pool[:]).Scan(&one)
-	if errors.Is(err, sql.ErrNoRows) {
-		// The backup is older than a split: the repositories are in another pool.
-		err = access.ErrNotFound
-		for _, repo := range f.Repositories {
-			if pool, err = poolOf(ctx, s.db.Read, repo); !errors.Is(err, access.ErrNotFound) {
-				break
-			}
+	// Its repositories say where. The backup can be older than a split, or from
+	// the middle of one, with a row for the pool that the split has only begun.
+	pool, err := format.RowID{}, error(access.ErrNotFound)
+	for _, repo := range f.Repositories {
+		if pool, err = poolOf(ctx, s.db.Read, repo); !errors.Is(err, access.ErrNotFound) {
+			break
 		}
-		if errors.Is(err, access.ErrNotFound) {
+	}
+	if errors.Is(err, access.ErrNotFound) {
+		pool = f.Pool
+		var one int
+		err = s.db.Read.QueryRowContext(ctx, `SELECT 1 FROM pools WHERE pool_id=$1`, pool[:]).Scan(&one)
+		if errors.Is(err, sql.ErrNoRows) {
 			return nil // nothing of it is in the backup
 		}
 	}

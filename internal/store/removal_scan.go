@@ -555,6 +555,9 @@ func (s *Store) RemovalScan(ctx context.Context, id format.RowID,
 		if earlier > 0 {
 			return ErrEarlier
 		}
+		if err := s.eraseMade(ctx, j); err != nil {
+			return err
+		}
 	}
 	// The rounds search from the start of the first scan: one that runs again
 	// goes on below what it searched last, and would miss what was made since.

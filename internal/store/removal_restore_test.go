@@ -48,6 +48,9 @@ func ended(t *testing.T, s *Store, _, id format.RowID) {
 func ran(t *testing.T, s *Store, repo format.RowID) {
 	t.Helper()
 	must(t, s.RemovalRestore(ctx))
+	// A split that was under way drops its pool for them.
+	exec(t, s, `UPDATE jobs SET lease_until=0, run_after=0 WHERE kind='split_pool'`)
+	runJobs(t, s, "split_pool")
 	ids, err := rowIDs(ctx, s.db.Read, `SELECT removal_id FROM removals WHERE state='running' ORDER BY started_at, removal_id`)
 	must(t, err)
 	for i, id := range ids {
