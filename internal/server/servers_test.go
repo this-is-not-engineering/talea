@@ -47,6 +47,7 @@ func serveChild(config string) {
 		fault.Hook = func(name string) {
 			if name == point && os.Remove(os.Getenv("TAL_TEST_FLAG")) == nil {
 				syscall.Kill(os.Getpid(), syscall.SIGSTOP)
+				time.Sleep(time.Second) // the stop may come to another thread first
 			}
 		}
 	}
