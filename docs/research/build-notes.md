@@ -69,7 +69,9 @@ Found while the code was written, from 2026-12-29 on. Each line is a place where
 | `access.md`, "`token_exchange`" | A provider that fails is asked again by each request. Only the limits per address bound this. An answer 200 with JSON that holds no keys is remembered for a minute. | Open, low |
 | `access.md`, "Sign-in" | `identity_set` accepts a disabled person. | Open, low |
 | `removal.md`, "Building one directory" | A damaged base of a pool is not replaced: the new base is built from the old one, so the removal stays in `copies` with `last_error`. A base that is not on the disk keeps its row. Read in the code, not run. | Open |
-| `removal.md`, "`hold`" | The phase refuses no new tag and no new version of an erased path. A caller who writes them without a pause keeps the switch away, and the job tries again. Read in the code, not run. | Open, low |
+| `removal.md`, "`hold`" | The phase refuses no new version of an erased path. A caller who writes them without a pause keeps the switch away, and the job tries again. Read in the code, not run. | Open, low |
+| `removal.md`, "`switch`", step 2 | A commit or tag with no affected parent or target can be taken once with its plain new form. Someone with many of them costs one rewrite each, with git closed and `hold` set. Read in the code, not run. | As the design says now. Open, low |
+| `removal.md`, "`switch`", with `git-side.md` | With a loop of such pushes on PostgreSQL, a review saw pushes fail because the query of `Reachable` ran for 60 s. A join there grew with the square of the pool and is repaired. Whether that was the cause is not proven. | Open, low |
 | `removal.md`, "Snapshots, backups and restore", with bulk imports | The text of a tag that an import brings is searched inside the write transaction, not before it. | Open, low |
 | `removal.md`, "Operations" | `removal_list` checks the rights of each removal one by one. | Marked `shortcut:` in the code |
 | `removal.md`, "Snapshots, backups and restore" | A restore closes only the repositories that its file names. | As the design says now. A review found no leak |
@@ -81,6 +83,7 @@ Found while the code was written, from 2026-12-29 on. Each line is a place where
 | `events.md`, "Phase B: one run" | LFS objects are uploaded one at a time. A ref that is held back still uses up its `overwrite`. For each such ref the history is read again. | As the design says now. Open, low |
 | `events.md`, "Phase B: one run" | After a removal the mirror cannot name a deleted branch whose name held the text. It stays on the forge until a person deletes it there. | As the design says now. Open, low |
 | `events.md`, "Living beside another forge" | Nothing ran against a real forge or LFS server, and `tal follow start` and `switch` did not run to their end against a forge. | Open, before first use |
+| `quality.md`, `client` | `Event.Data`, `Import.Report` and `Progress`, and `Follow.Problem` and `Skipped` are raw JSON. Most methods have no description but the name of their operation. | As built. Decide before `v1` |
 | `quality.md`, the workflow | With `-race`, `internal/store` took 630 s and `cmd/tal` 1,486 s on a shared machine, above Go's default limit of 10 minutes for a package. | The step has no `-timeout`; `CONTRIBUTING.md` says `-timeout 30m` |
 | `large-files.md`, "The pointer rule" | `land` and `changeset_combine` inside one repository do not check pointers. | As the design says. Open, low |
 | `large-files.md`, "How an agent writes a large file" | No rule for `from` that copies an ordinary file onto an LFS path. | It is copied as it is, so history gets the file and no pointer |
@@ -104,6 +107,9 @@ Found while the code was written, from 2026-12-29 on. Each line is a place where
 | `large-files.md`, "Attributes" | A failure of git counts as `invalid`, also when the disk is full. | As the design says |
 | `access.md`, signatures | `x/crypto/ssh` is said to be there already, but it is not in `go.mod`. | The standard library |
 | `quality.md`, `client` | The design does not say what the package has besides the operations. | Uploads, `raw` (a `rev` is needed), `archive`, the upload of a bundle and `Do` for other routes. No method repeats a call. Events are the calls of `events` with `wait_s`. |
+| `quality.md`, `client` | Go gives `null` for a forgotten field. For `scope` of `token_create` that is a token without limits, and for `to` of `ref_set` it deletes the branch. | The package refuses a nil `Scope` without `FullScope` and a nil `To` without `Delete` |
+| `quality.md`, `client` | `encoding/json` sends U+FFFD for a byte that is no UTF-8, before the server can refuse it (`writing.md`). | The package sends nothing then. `tal` checks its JSON files too |
+| `writing.md`, "Uploads" | A client that stops at `Content-Length` cuts a longer content and reports success. | The package fails the call. Content must end after its size; a `Read` that blocks holds the call |
 | `servers.md`, "Put to a bucket" | A 412 for a `contents/` name was said to be impossible. It happens when the answer of the first try is lost. | Success, as for `git/` |
 | `servers.md`, "Making one" | The files of a pack other than `.pack` can change under their name, so a hash of an earlier row may be old. | Only the hash of a `.pack` is reused |
 | `servers.md`, "Snapshots" | The packs of a fork lack what its base holds. With no base they would pass for complete. | The snapshot is skipped, and the rows stand in |

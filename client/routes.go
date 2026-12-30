@@ -6,11 +6,13 @@ package client
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 )
 
 // RepoPath is /v1/repos/<owner>/<name> of a repository owner/name, where its
@@ -23,8 +25,11 @@ func RepoPath(repo string) (string, error) {
 	return "/v1/repos/" + url.PathEscape(owner) + "/" + url.PathEscape(name), nil
 }
 
-// Upload keeps size bytes of content for 24 hours, for the ContentID of a change
-// of ChangesetCreate. A repeat does no harm. It does not close content.
+// Upload keeps content for 24 hours, for the ContentID of a change of
+// ChangesetCreate. content has exactly size bytes and then ends, else the call
+// fails; a part of a stream is an io.LimitReader. A repeat does no harm. It does
+// not close content, and reads it no more after it has returned. So it returns
+// only when a Read that runs has returned.
 func (c *Client) Upload(ctx context.Context, repo string, size int64, content io.Reader) (UploadOutput, error) {
 	var out UploadOutput
 	err := c.put(ctx, repo, "/blobs", size, content, &out)
@@ -32,11 +37,63 @@ func (c *Client) Upload(ctx context.Context, repo string, size int64, content io
 }
 
 // ImportBundle starts an import of a git bundle of size bytes. ImportGet shows
-// how it goes. It does not close bundle.
+// how it goes. It reads bundle as Upload reads its content.
 func (c *Client) ImportBundle(ctx context.Context, repo string, size int64, bundle io.Reader) (Import, error) {
 	var out Import
 	err := c.put(ctx, repo, "/import", size, bundle, &out)
 	return out, err
+}
+
+var errLonger = errors.New("the content is longer than its size")
+
+// ended is nil if r has no more bytes.
+func ended(r io.Reader) error {
+	switch n, err := io.ReadFull(r, make([]byte, 1)); {
+	case n > 0:
+		return errLonger
+	case err != io.EOF:
+		return err
+	}
+	return nil
+}
+
+// exact gives the transport left bytes of r, and not the last of them if r has
+// more: the server then never has a part as if it were all.
+type exact struct {
+	mu   sync.Mutex
+	r    io.Reader
+	left int64
+	err  error // ends all further reads
+}
+
+func (e *exact) Read(p []byte) (int, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.err != nil {
+		return 0, e.err
+	}
+	if e.left <= 0 {
+		return 0, io.EOF
+	}
+	n, err := e.r.Read(p[:min(int64(len(p)), e.left)])
+	if e.left -= int64(n); e.left == 0 && (err == nil || err == io.EOF) {
+		if e.err = ended(e.r); e.err != nil {
+			return 0, e.err
+		}
+	}
+	return n, err
+}
+
+// stop waits for a Read that runs, ends all further ones and gives why the
+// content was refused, if it was.
+func (e *exact) stop() error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	why := e.err
+	if why == nil {
+		e.err = errors.New("the call has ended")
+	}
+	return why
 }
 
 func (c *Client) put(ctx context.Context, repo, route string, size int64, content io.Reader, out any) error {
@@ -44,8 +101,15 @@ func (c *Client) put(ctx context.Context, repo, route string, size int64, conten
 	if err != nil {
 		return err
 	}
-	body := io.NopCloser(content) // the transport would close it
+	if size < 0 {
+		return fmt.Errorf("the content cannot have %d bytes", size)
+	}
+	sent := &exact{r: content, left: size}
+	body := io.NopCloser(sent) // the transport would close content
 	if size == 0 {
+		if err := ended(content); err != nil {
+			return err
+		}
 		body = http.NoBody // with another reader of length 0 the body is chunked
 	}
 	res, err := c.Do(ctx, http.MethodPut, path+route, body, func(r *http.Request) {
@@ -53,6 +117,14 @@ func (c *Client) put(ctx context.Context, repo, route string, size int64, conten
 		// A refused upload sends no bytes.
 		r.Header.Set("Expect", "100-continue")
 	})
+	// The transport can still run when the answer is there. The content is the
+	// caller's again only after this.
+	if long := sent.stop(); errors.Is(long, errLonger) {
+		if res != nil {
+			res.Body.Close()
+		}
+		return long
+	}
 	if err != nil {
 		return err
 	}
@@ -142,5 +214,6 @@ func contentID(etag, route string) string {
 	if route != "/raw/" {
 		return ""
 	}
-	return strings.Trim(etag, `"`)
+	// A proxy that compresses makes it weak.
+	return strings.Trim(strings.TrimPrefix(etag, "W/"), `"`)
 }

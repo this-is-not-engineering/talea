@@ -117,7 +117,7 @@ Writing each test for both is worth its small cost. In the probe one query used 
 | `testdata/db/<release>.sqlite.gz` and `.sql.gz` | one pair for each release, under 200 KB, made by the release script | Upgrade |
 | Public repositories, fixed at a commit id in `tools/repos.txt` | `$TAL_TEST_REPOS` | Differential tests, import, load |
 
-Without `TAL_TEST_REPOS` the tests on public repositories skip, so that `go test ./...` works on a laptop without a network. With `TAL_TEST_FULL=1`, `taltest.Need` turns every skip into a failure. The nightly run sets it.
+Without `TAL_TEST_REPOS` the tests on public repositories skip, so that `go test ./...` works on a laptop without a network. With `TAL_TEST_FULL=1`, `taltest.Need` turns every skip into a failure. The nightly run sets it. Tests 2 and 16 of `removal.md` run on their own repository, or on the one that `TAL_TEST_REPO` names, with a text of its first commits in `TAL_TEST_LITERAL`.
 
 ### Golden vectors
 

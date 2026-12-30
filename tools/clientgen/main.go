@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"encoding"
 	"encoding/json"
 	"fmt"
@@ -39,12 +40,29 @@ var renames = map[string]string{
 	"api.emails": "EmailSetOutput", "api.sshKeys": "SSHKeyListOutput", "api.sshKey": "SSHKey",
 	"api.trustRow": "Trust", "api.trustPage": "TrustListOutput", "api.uploaded": "UploadOutput",
 	"merge.CombineOutput": "ChangesetCombineOutput",
+	// The call that goes on after a conflict.
+	"merge.Combine": "ChangesetCombineInput", "merge.Hunk": "ConflictHunk",
 }
 
 // written are the types that write themselves in JSON: what stands for them.
 var written = map[string]string{
 	"format.ID": "string", "format.GitID": "string", "format.RowID": "string",
 	"jsontext.Value": "json.RawMessage",
+}
+
+// retyped are the answers that the server holds as stored JSON.
+var retyped = map[string]string{
+	"TokenInfo.Scope": "[]ScopeItem", "SSHKey.Scope": "[]ScopeItem", "Trust.Scope": "[]ScopeItem",
+	"Trust.Claims": "map[string]string",
+}
+
+// said are comments of fields that the server has none for.
+var said = map[string]string{"RepoSetInput.ForkedFrom": "only null is valid: it ends the link of a fork"}
+
+// added are fields that only this package has (client.go, check).
+var added = map[string]string{
+	"TokenCreateInput": "// FullScope asks for a token without limits, with a nil Scope.\nFullScope bool `json:\"-\"`\n",
+	"RefSetInput":      "// Delete asks to delete the ref, with a nil To.\nDelete bool `json:\"-\"`\n",
 }
 
 var initials = map[string]string{"id": "ID", "lfs": "LFS", "ssh": "SSH"}
@@ -94,13 +112,23 @@ func (g *generator) declare(name string, t reflect.Type) {
 				fmt.Fprintf(&b, "%s\n", g.expr(f.Type))
 			}
 		case f.IsExported():
-			if say := f.Tag.Get("jsonschema"); say != "" {
+			field := name + "." + f.Name
+			if say := cmp.Or(said[field], f.Tag.Get("jsonschema")); say != "" {
 				fmt.Fprintf(&b, "// %s\n", say)
 			}
-			fmt.Fprintf(&b, "%s %s `json:%q`\n", f.Name, g.expr(f.Type), tag)
+			typ := retyped[field]
+			if typ == "" {
+				typ = g.expr(f.Type)
+			}
+			// A field Repo that holds repo_id says so.
+			goName := f.Name
+			if id, _, _ := strings.Cut(tag, ","); strings.HasSuffix(id, "_id") && !strings.HasSuffix(goName, "ID") {
+				goName += "ID"
+			}
+			fmt.Fprintf(&b, "%s %s `json:%q`\n", goName, typ, tag)
 		}
 	}
-	b.WriteString("}\n")
+	b.WriteString(added[name] + "}\n")
 	g.types[name] = b.String()
 }
 
@@ -162,9 +190,10 @@ func (g *generator) expr(t reflect.Type) string {
 }
 
 func generate() ([]byte, error) {
-	ops, upload, codes := api.Table()
+	ops, upload, conflict, codes := api.Table()
 	g := &generator{types: map[string]string{}, from: map[string]reflect.Type{}}
 	g.declare(name(upload), upload)
+	g.declare(name(conflict), conflict)
 	var methods bytes.Buffer
 	for _, o := range ops {
 		m := method(o.Name)

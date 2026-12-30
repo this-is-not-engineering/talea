@@ -292,7 +292,7 @@ func TestRemovalSize(t *testing.T) {
 		if now > was+was/5 {
 			t.Errorf("the new copy has %d bytes, the old one %d", now, was)
 		}
-		if found := holding(t, e.c.DataDir, literal); len(found) > 0 && os.Getenv("TAL_TEST_REPO") == "" {
+		if found := holding(t, e.c.DataDir, literal); len(found) > 0 {
 			t.Error("the text is still in", found)
 		}
 		_, err := NoRetired(bg, e.s, e.c.DataDir, func(f store.Fault) { t.Error(f) })

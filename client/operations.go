@@ -745,6 +745,28 @@ type Commit struct {
 	CommittedAt int64    `json:"committed_at"`
 }
 
+type Conflict struct {
+	How       string         `json:"how"`
+	At        string         `json:"at"`
+	AtSubject string         `json:"at_subject"`
+	Onto      string         `json:"onto"`
+	Done      []Pair         `json:"done"`
+	Conflicts []PathConflict `json:"conflicts"`
+	Cursor    string         `json:"cursor,omitempty"`
+	Next      Next           `json:"next"`
+}
+
+type ConflictHunk struct {
+	N      int    `json:"n"`
+	Line   int    `json:"line"`
+	Before string `json:"before"`
+	Base   string `json:"base"`
+	Branch string `json:"branch"`
+	Change string `json:"change"`
+	After  string `json:"after"`
+	Cut    bool   `json:"cut,omitempty"`
+}
+
 type CopyFrom struct {
 	Rev  string `json:"rev"`
 	Path string `json:"path"`
@@ -985,16 +1007,16 @@ type FileReq struct {
 }
 
 type Follow struct {
-	Direction string          `json:"direction"`
-	URL       string          `json:"url"`
-	State     string          `json:"state"`
-	Problem   json.RawMessage `json:"problem"`
-	Skipped   json.RawMessage `json:"skipped"`
-	Failures  int64           `json:"failures"`
-	LastTryAt int64           `json:"last_try_at"`
-	LastOKAt  *int64          `json:"last_ok_at"`
-	CreatedAt int64           `json:"created_at"`
-	Principal string          `json:"principal_id"`
+	Direction   string          `json:"direction"`
+	URL         string          `json:"url"`
+	State       string          `json:"state"`
+	Problem     json.RawMessage `json:"problem"`
+	Skipped     json.RawMessage `json:"skipped"`
+	Failures    int64           `json:"failures"`
+	LastTryAt   int64           `json:"last_try_at"`
+	LastOKAt    *int64          `json:"last_ok_at"`
+	CreatedAt   int64           `json:"created_at"`
+	PrincipalID string          `json:"principal_id"`
 }
 
 type FollowGetInput struct {
@@ -1255,6 +1277,12 @@ type NewToken struct {
 	ExpiresAt int64  `json:"expires_at"`
 }
 
+type Next struct {
+	Operation string                `json:"operation"`
+	Arguments ChangesetCombineInput `json:"arguments"`
+	Text      string                `json:"text"`
+}
+
 type Origin struct {
 	By         string `json:"by"`
 	ActingFor  string `json:"acting_for,omitempty"`
@@ -1271,6 +1299,16 @@ type Overwrite struct {
 type Pair struct {
 	From string `json:"from"`
 	To   string `json:"to"`
+}
+
+type PathConflict struct {
+	Path      string         `json:"path"`
+	Kind      string         `json:"kind"`
+	Hunks     []ConflictHunk `json:"hunks,omitempty"`
+	DeletedOn string         `json:"deleted_on,omitempty"`
+	MovedTo   string         `json:"moved_to,omitempty"`
+	OtherPath string         `json:"other_path,omitempty"`
+	Lossy     bool           `json:"lossy,omitempty"`
 }
 
 type PlanChange struct {
@@ -1375,6 +1413,8 @@ type RefSetInput struct {
 	// make an annotated tag
 	Tag        *NewTag `json:"tag,omitempty"`
 	RequestKey string  `json:"request_key,omitempty"`
+	// Delete asks to delete the ref, with a nil To.
+	Delete bool `json:"-"`
 }
 
 type RefSetOutput struct {
@@ -1395,7 +1435,7 @@ type RefValue struct {
 type Removal struct {
 	RemovalID  string  `json:"removal_id"`
 	CaseID     string  `json:"case_id"`
-	Repo       *string `json:"repo_id,omitempty"`
+	RepoID     *string `json:"repo_id,omitempty"`
 	State      string  `json:"state"`
 	Phase      string  `json:"phase,omitempty"`
 	WholeRepo  bool    `json:"whole_repo,omitempty"`
@@ -1542,12 +1582,13 @@ type RepoRestoreInput struct {
 }
 
 type RepoSetInput struct {
-	Repo          string          `json:"repo"`
-	Visibility    *string         `json:"visibility,omitempty"`
-	ConfirmForks  []string        `json:"confirm_forks,omitempty"`
-	DefaultBranch *string         `json:"default_branch,omitempty"`
-	Archived      *bool           `json:"archived,omitempty"`
-	ForkedFrom    json.RawMessage `json:"forked_from,omitempty"`
+	Repo          string   `json:"repo"`
+	Visibility    *string  `json:"visibility,omitempty"`
+	ConfirmForks  []string `json:"confirm_forks,omitempty"`
+	DefaultBranch *string  `json:"default_branch,omitempty"`
+	Archived      *bool    `json:"archived,omitempty"`
+	// only null is valid: it ends the link of a fork
+	ForkedFrom json.RawMessage `json:"forked_from,omitempty"`
 }
 
 type Repository struct {
@@ -1609,16 +1650,16 @@ type RuleSetOutput struct {
 }
 
 type SSHKey struct {
-	ID          string          `json:"key_id"`
-	Account     string          `json:"account"`
-	Fingerprint string          `json:"fingerprint"`
-	TokenID     string          `json:"token_id"`
-	Scope       json.RawMessage `json:"scope"`
-	Label       string          `json:"label"`
-	CreatedAt   int64           `json:"created_at"`
-	ExpiresAt   int64           `json:"expires_at"`
-	RevokedAt   *int64          `json:"revoked_at,omitempty"`
-	LastUsedAt  *int64          `json:"last_used_at,omitempty"`
+	ID          string      `json:"key_id"`
+	Account     string      `json:"account"`
+	Fingerprint string      `json:"fingerprint"`
+	TokenID     string      `json:"token_id"`
+	Scope       []ScopeItem `json:"scope"`
+	Label       string      `json:"label"`
+	CreatedAt   int64       `json:"created_at"`
+	ExpiresAt   int64       `json:"expires_at"`
+	RevokedAt   *int64      `json:"revoked_at,omitempty"`
+	LastUsedAt  *int64      `json:"last_used_at,omitempty"`
 }
 
 type SSHKeyAddInput struct {
@@ -1708,6 +1749,8 @@ type TokenCreateInput struct {
 	Scope   []ScopeItem `json:"scope"`
 	Label   string      `json:"label"`
 	Seconds int64       `json:"seconds"`
+	// FullScope asks for a token without limits, with a nil Scope.
+	FullScope bool `json:"-"`
 }
 
 type TokenExchangeInput struct {
@@ -1719,16 +1762,16 @@ type TokenExchangeInput struct {
 }
 
 type TokenInfo struct {
-	ID         string          `json:"id"`
-	Account    string          `json:"account"`
-	Parent     *string         `json:"parent,omitempty"`
-	Scope      json.RawMessage `json:"scope"`
-	Label      string          `json:"label"`
-	CreatedBy  string          `json:"created_by"`
-	CreatedAt  int64           `json:"created_at"`
-	ExpiresAt  int64           `json:"expires_at"`
-	RevokedAt  *int64          `json:"revoked_at,omitempty"`
-	LastUsedAt *int64          `json:"last_used_at,omitempty"`
+	ID         string      `json:"id"`
+	Account    string      `json:"account"`
+	Parent     *string     `json:"parent,omitempty"`
+	Scope      []ScopeItem `json:"scope"`
+	Label      string      `json:"label"`
+	CreatedBy  string      `json:"created_by"`
+	CreatedAt  int64       `json:"created_at"`
+	ExpiresAt  int64       `json:"expires_at"`
+	RevokedAt  *int64      `json:"revoked_at,omitempty"`
+	LastUsedAt *int64      `json:"last_used_at,omitempty"`
 }
 
 type TokenListInput struct {
@@ -1751,13 +1794,13 @@ type TokenRevokeOutput struct {
 }
 
 type Trust struct {
-	ID        string          `json:"trust_id"`
-	Service   string          `json:"service"`
-	Issuer    string          `json:"issuer"`
-	Claims    json.RawMessage `json:"claims"`
-	Scope     json.RawMessage `json:"scope"`
-	CreatedBy string          `json:"created_by"`
-	CreatedAt int64           `json:"created_at"`
+	ID        string            `json:"trust_id"`
+	Service   string            `json:"service"`
+	Issuer    string            `json:"issuer"`
+	Claims    map[string]string `json:"claims"`
+	Scope     []ScopeItem       `json:"scope"`
+	CreatedBy string            `json:"created_by"`
+	CreatedAt int64             `json:"created_at"`
 }
 
 type TrustListInput struct {

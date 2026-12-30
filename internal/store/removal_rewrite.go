@@ -748,8 +748,10 @@ func (s *Store) hold(ctx context.Context, j *job) error {
 }
 
 // heldForRewrite refuses, in the phase hold, a new changeset that the switch
-// would have to wait for: one on a parent that is being rewritten, or one that
-// holds a literal which nothing else keeps out.
+// would have to wait for: one on a parent that is being rewritten, one that
+// holds a literal which nothing else keeps out, or one with the header
+// x-duplicate, which is how somebody would take the next new git id. Also for
+// a new annotated tag, whose parents are what it points to.
 func heldForRewrite(ctx context.Context, tx *sql.Tx, pool format.RowID, parents []format.ID, tail []byte,
 	changes []format.Change, x searched) error {
 	var id, stored []byte
@@ -771,7 +773,7 @@ func heldForRewrite(ctx context.Context, tx *sql.Tx, pool format.RowID, parents 
 		}
 		held = holdsText(req.needles(), tail, changes)
 	}
-	if held {
+	if held || !bytes.Equal(format.DropHeader(tail, "x-duplicate"), tail) {
 		return again
 	}
 	for _, p := range parents {
@@ -783,7 +785,8 @@ func heldForRewrite(ctx context.Context, tx *sql.Tx, pool format.RowID, parents 
 				UNION SELECT p.parent_id FROM up
 					JOIN changesets c ON c.pool_id=$1 AND c.changeset_id=up.id AND c.created_at>=$3
 					JOIN changeset_parents p ON p.pool_id=c.pool_id AND p.changeset_id=c.changeset_id)
-			SELECT 1 FROM up JOIN removal_rewrites x ON x.removal_id=$4 AND x.object_id=up.id LIMIT 1`,
+			SELECT 1 FROM (SELECT id FROM up UNION ALL SELECT $2) u
+			JOIN removal_rewrites x ON x.removal_id=$4 AND x.object_id=u.id LIMIT 1`,
 			pool[:], p[:], started-scanSlack, id).Scan(&one)
 		if err == nil {
 			return again

@@ -270,7 +270,7 @@ One function serves `changeset_create`, `land`, `changeset_combine`, import and 
 
 In one transaction:
 
-4. Call `LockPool`. Read `pools.salt_key` and the removals of the pool. If the key, a parent's git id or the list of removals is not the one used in step 3, run again. If a removal is in the phase `hold` and a parent waits for its new value, answer `unavailable` (`removal.md`).
+4. Call `LockPool`. Read `pools.salt_key` and the removals of the pool. If the key, a parent's git id or the list of removals is not the one used in step 3, run again. If a removal is in the phase `hold` and a parent waits for its new value, answer `unavailable` (`removal.md`, which names the other cases of that phase).
 5. Insert `contents`, in order of id, then `trees`, bases first. Both do nothing if the row exists. A new content that is an LFS pointer also gets a row in `lfs_pointers` (`large-files.md`).
 6. Choose the chain with the query under "Chains". Read the parent's row here again: a move may have changed its chain.
 7. Insert `changesets`, or do nothing if the id exists. **Only if it was inserted**, insert `changeset_parents`, `changeset_files` and `changeset_trees`.

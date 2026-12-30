@@ -489,7 +489,8 @@ func (s *Store) reclose(ctx context.Context, tx *sql.Tx, j *job) ([]format.RowID
 // dropTaken drops all prepared rows if an object that came after one of them has
 // its new git id, as a push of the same rewrite does: two rows cannot share it.
 // The next round sees the object and chooses another id (distinct). All rows,
-// because descendants and messages name the id.
+// because descendants and messages name the id. What was built from them is
+// built again, and in the phase hold nobody takes the next id (heldForRewrite).
 func dropTaken(ctx context.Context, tx *sql.Tx, j *job) (bool, error) {
 	res, err := tx.ExecContext(ctx, `DELETE FROM removal_rewrites WHERE removal_id=$1 AND EXISTS (
 		SELECT 1 FROM removal_rewrites x WHERE x.removal_id=$1 AND (
@@ -500,8 +501,20 @@ func dropTaken(ctx context.Context, tx *sql.Tx, j *job) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	n, err := res.RowsAffected()
-	return n > 0, err
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		return false, err
+	}
+	p := j.p
+	p.Base = nil
+	position, err := json.Marshal(p)
+	if err != nil {
+		return false, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE removal_repos SET state='closed' WHERE removal_id=$1 AND state='built'`, j.id[:]); err != nil {
+		return false, err
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE removals SET phase='hold', position=$1 WHERE removal_id=$2`, position, j.id[:])
+	return true, err
 }
 
 // RemovalSwitch exchanges the old values for the new ones in one transaction.
@@ -547,10 +560,11 @@ func (s *Store) RemovalSwitch(ctx context.Context, id format.RowID, base *NewBas
 			if phase != "copies" && phase != "hold" {
 				return nil
 			}
-			var err error
-			if again, err = dropTaken(ctx, tx, j); err != nil || again {
+			// The job builds the copies again and comes back.
+			if taken, err := dropTaken(ctx, tx, j); err != nil || taken {
 				return err
 			}
+			var err error
 			if again, err = s.unswitched(ctx, tx, j, since); err != nil || again {
 				return err
 			}
