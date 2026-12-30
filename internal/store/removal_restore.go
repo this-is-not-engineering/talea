@@ -143,9 +143,10 @@ func (s *Store) held(ctx context.Context, pool format.RowID) (map[string]bool, e
 // withCase gives the record with the edits of every record of its request and
 // with targets of the others, its own first. After a restore of a backup from
 // before the collector of a split ran, its pool can hold what only another one
-// names. A record that runs in the same pool gives all its targets. One of
-// another pool gives no content that a repository of this pool has: the removal
-// may have kept it here, as a file that stands at another path.
+// names. A record that runs in the same pool gives all its targets, as does one
+// without files without rev. Another one gives no content that a repository of
+// this pool has, unless this record erased it whole: the removal may have kept
+// it here, as a file that stands at another path.
 func (s *Store) withCase(ctx context.Context, pool format.RowID, records []RemovalRecord, f RemovalRecord) (RemovalRecord, error) {
 	f.Targets = slices.Clone(f.Targets)
 	seen := map[string]bool{}
@@ -171,7 +172,7 @@ func (s *Store) withCase(ctx context.Context, pool format.RowID, records []Remov
 		}
 		for _, t := range g.Targets {
 			key := t.Kind + string(t.ID)
-			if !seen[key] && (same || !held[key]) {
+			if !seen[key] && (same || len(g.Paths) == 0 || !held[key] || slices.Contains(f.Erase, format.ID(t.ID))) {
 				seen[key] = true
 				f.Targets = append(f.Targets, t)
 			}
@@ -449,6 +450,16 @@ func (s *Store) restoreTargets(ctx context.Context, pool format.RowID, records, 
 			}
 		}
 	}
+	// What became of a content: by the rows of the request that ran before this
+	// one, whose targets withCase may leave out, and by the removals from this
+	// one on.
+	var line []RemovalRecord
+	for _, g := range records[:len(records)-len(later)] {
+		if g.CaseID == f.CaseID {
+			line = append(line, g)
+		}
+	}
+	line = append(line, later...)
 	for _, t := range all {
 		x := removalTarget{kind: t.Kind, id: format.ID(t.ID)}
 		switch t.Kind {
@@ -473,7 +484,7 @@ func (s *Store) restoreTargets(ctx context.Context, pool format.RowID, records, 
 			case pointer:
 				x.kind = "lfs"
 			case lost: // a removal wiped it
-				c, err := s.newAgain(ctx, pool, records, madeOf(later, x.id))
+				c, err := s.newAgain(ctx, pool, records, madeOf(line, x.id))
 				if err != nil {
 					return nil, nil, err
 				}

@@ -597,3 +597,107 @@ func TestRestoreKeepsWhatAnotherPoolKept(t *testing.T) {
 		noFaults(t, again)
 	})
 }
+
+// The same, where only one pool still had the file when the removal ran: the
+// pool of the backup holds it, and only the record of the other one names it.
+func TestRestoreTakesFileOfOtherPool(t *testing.T) {
+	quick(t)
+	const file = "hunter2 and the diagnosis of eve"
+	literal := []RemovalLiteral{{Find: "hunter2"}}
+	for name, x := range map[string]struct {
+		place       string
+		literals    []RemovalLiteral
+		named, path bool // the file is named with its rev; another path is named without one
+		binary      bool // then the whole file gets a token, the same one again
+	}{
+		"named file":                   {place: "disk", named: true},
+		"named file and a path":        {place: "disk", named: true, path: true},
+		"literal in a bucket":          {place: "bucket", literals: literal},
+		"literal and a path, a bucket": {place: "bucket", literals: literal, path: true},
+		"literal in a binary file":     {place: "disk", literals: literal, binary: true},
+	} {
+		for _, keeps := range []string{"app", "copy"} {
+			for _, order := range []string{"app first", "copy first"} {
+				t.Run(name+", "+keeps+" keeps it, "+order, func(t *testing.T) {
+					eachBackup(t, func(t *testing.T, s *Store, dsn string) {
+						if x.place == "bucket" {
+							inBucket(t, s)
+						}
+						app := appRepo(t, s)
+						serverAdminAccount(t, s, ana)
+						_, err := visibility(t, s, "ana/app", "public")
+						must(t, err)
+						one := commit(t, s, app, "one", map[string]string{"a": "1"})
+						data := file
+						if x.binary {
+							data = "\x00" + file
+						}
+						old := commit(t, s, app, "two", map[string]string{"a": "1", "f": data}, one)
+						moveAll(t, s, callOf(app, to(main_, format.ID{}, one), to("refs/heads/old", format.ID{}, old)))
+						var backup string
+						back := func() {
+							var err error
+							backup, err = s.Backup(ctx, dsn, filepath.Join(t.TempDir(), "backups"))
+							must(t, err)
+						}
+						// Where app keeps it, the backup has the fork too.
+						if keeps == "copy" {
+							back()
+						}
+						made, err := s.RepoFork(ctx, ana, format.RowID{}, RepoForkInput{Repo: "ana/app", To: "ana/copy"})
+						must(t, err)
+						repos := map[string]format.RowID{"app": app, "copy": made.ID}
+						drops := map[string]string{"app": "copy", "copy": "app"}[keeps]
+						// The repository that keeps the file is the one that gets a new pool.
+						_, err = visibility(t, s, "ana/"+keeps, "private", repos[drops].String())
+						must(t, err)
+						runJobs(t, s, "split_pool")
+						runJobs(t, s, "collect")
+						if keeps == "app" {
+							back()
+						}
+						moveAll(t, s, callOf(repos[drops], to("refs/heads/old", old, format.ID{})))
+						exec(t, s, `UPDATE drafts SET expires_at=1`)
+						runExpire(t, s)
+						runJobs(t, s, "collect")
+
+						in := RemovalCreateInput{Repo: "ana/" + keeps, Literals: x.literals}
+						if x.named {
+							in.Files = []RemovalFile{{Path: "f", Rev: old.String()}}
+						}
+						if x.path {
+							in.Files = append(in.Files, RemovalFile{Path: "nowhere"})
+						}
+						removal, err := s.RemovalCreate(ctx, ana, in)
+						must(t, err)
+						if len(removal.Blocked) != 2 {
+							t.Fatalf("%+v", removal)
+						}
+						ids := []format.RowID{removal.Blocked[0].RemovalID, removal.Blocked[1].RemovalID}
+						if (ids[0] == removal.RemovalID) != (order == keeps+" first") {
+							ids[0], ids[1] = ids[1], ids[0]
+						}
+						for _, id := range ids {
+							finishRemoval(t, s, id)
+						}
+						want := fileAt(t, s, poolID(t, s, repos[keeps]), old, "f")
+
+						again := restoredStore(t, s, dsn, backup)
+						ran(t, again, app)
+						has := []format.RowID{app}
+						if keeps == "app" {
+							has = append(has, repos["copy"])
+						}
+						for _, repo := range has {
+							if got := fileAt(t, again, poolID(t, again, repo), old, "f"); got != want {
+								t.Errorf("the file %q, the removal made %q", got, want)
+							}
+						}
+						noTrace(t, again, "hunter2 ")
+						noFaults(t, again)
+					})
+				})
+			}
+		}
+	}
+}
