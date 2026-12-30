@@ -414,11 +414,13 @@ func (s *Store) verifyRestored(ctx context.Context, report func(Fault)) (Summary
 	}
 	named := map[string]bool{} // content ids, in hex
 	for _, f := range records {
-		again, err := s.runsAgain(ctx, f.RemovalID)
-		if err != nil {
+		// Also one that goes on by itself: a backup made during it names files that
+		// its purge deleted afterwards.
+		r, err := readRemoval(ctx, s.db.Read, f.RemovalID)
+		if err != nil && !errors.Is(err, access.ErrNotFound) {
 			return Summary{}, err
 		}
-		if !again {
+		if err == nil && (r.state == "done" || r.state == "cancelled") {
 			continue
 		}
 		for _, t := range f.Targets {
