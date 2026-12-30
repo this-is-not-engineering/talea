@@ -320,7 +320,7 @@ func (x *mover) open(write bool) error {
 // call.
 func (x *mover) checkCall() error {
 	if x.epoch != x.m.Epoch {
-		return fmt.Errorf("%w: this server is not the home of the repository", db.ErrUnavailable)
+		return ErrNotHome
 	}
 	mode, via := x.repo.Mode, x.m.Via
 	switch {

@@ -69,10 +69,19 @@ func (s *Store) HomeOf(ctx context.Context, repo format.RowID) (Home, error) {
 
 // ClaimHome makes server, whose name is name, the home of a repository that has
 // no home with a good lease. A server of this name does not count: its old
-// process is dead. ok is false if somebody else is the home, or server is.
+// process is dead. The lease of server itself must be good: the database clock
+// may have jumped, or its machine was suspended. ok is false if nothing changed.
 func (s *Store) ClaimHome(ctx context.Context, repo, server format.RowID, name string) (epoch int64, ok bool, err error) {
 	err = s.update(ctx, func(tx *sql.Tx) error {
 		ok = false
+		// A claim that waits for the row would still check the servers as they
+		// were before the wait, and miss one that has just started.
+		if s.db.Postgres() {
+			if _, err := tx.ExecContext(ctx, `SELECT 1 FROM homes WHERE repo_id = $1 FOR NO KEY UPDATE`, repo[:]); err != nil {
+				return err
+			}
+		}
+		// After the wait.
 		t, err := s.clock(ctx, tx)
 		if err != nil {
 			return err
@@ -82,6 +91,7 @@ func (s *Store) ClaimHome(ctx context.Context, repo, server format.RowID, name s
 			  AND (server_id IS NULL OR NOT EXISTS (
 			        SELECT 1 FROM servers s
 			        WHERE s.server_id = homes.server_id AND s.name <> $3 AND s.lease_until > $4))
+			  AND EXISTS (SELECT 1 FROM servers me WHERE me.server_id = $1 AND me.lease_until > $4)
 			RETURNING epoch`, server[:], repo[:], name, t).Scan(&epoch)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil

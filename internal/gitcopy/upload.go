@@ -244,6 +244,9 @@ func (c *Copies) touch(ctx context.Context, token format.RowID) {
 // ready is step 6 of the door: the copy has every move so far, and HEAD names
 // the default branch. It waits at most 2 seconds.
 func (c *Copies) ready(ctx context.Context, repo *store.Repo) (string, error) {
+	if c.Leased != nil && !c.Leased() {
+		return "", busy("the lease of this server has ended")
+	}
 	ctx, cancel := context.WithTimeout(ctx, copyWait)
 	defer cancel()
 	id, branch := repo.Access.ID, repo.DefaultBranch
@@ -322,6 +325,9 @@ func (c *Copies) infoRefs(w http.ResponseWriter, r *http.Request) {
 		refuse(busyRefusal(nil))
 		return
 	}
+	r, w, ended := c.request(w, r, repo.Access.ID, service == "git-receive-pack")
+	defer ended()
+	ctx = r.Context()
 	dir, err := c.ready(ctx, repo)
 	if err != nil {
 		db.GitRefused.Add(1, "behind")
@@ -395,6 +401,9 @@ func (c *Copies) uploadPack(w http.ResponseWriter, r *http.Request) {
 		refuse(&refusal{text: "this is not a fetch request"})
 		return
 	}
+	r, w, ended := c.request(w, r, repo.Access.ID, false)
+	defer ended()
+	ctx = r.Context()
 	dir, err := c.ready(ctx, repo)
 	if err != nil {
 		db.GitRefused.Add(1, "behind")
@@ -476,7 +485,7 @@ func (c *Copies) hold(ctx context.Context, caller *access.Caller, r *http.Reques
 func readRequest(w http.ResponseWriter, r *http.Request, large func() *refusal) ([]byte, *refusal) {
 	rc := http.NewResponseController(w)
 	// The limit on the compressed bytes too: empty gzip members give no output.
-	var in io.Reader = &patient{http.MaxBytesReader(w, r.Body, maxRequest), rc}
+	var in io.Reader = &patient{r: http.MaxBytesReader(w, r.Body, maxRequest), rc: rc}
 	bad := func(err error) *refusal {
 		var large *http.MaxBytesError
 		if errors.As(err, &large) {
@@ -518,10 +527,17 @@ func readRequest(w http.ResponseWriter, r *http.Request, large func() *refusal) 
 type patient struct {
 	r  io.Reader
 	rc *http.ResponseController
+	// cut, if set, ends the wait for the client: a removal or a lost home. It
+	// is looked at after the new limit, which would else replace the one of the
+	// cut.
+	cut context.Context
 }
 
 func (p *patient) Read(b []byte) (int, error) {
 	p.rc.SetReadDeadline(time.Now().Add(quiet)) // no connection, no deadline
+	if p.cut != nil && store.Blocked(p.cut) {
+		p.rc.SetReadDeadline(time.Now())
+	}
 	return p.r.Read(b)
 }
 

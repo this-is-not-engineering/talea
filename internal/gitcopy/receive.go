@@ -259,7 +259,7 @@ func (c *Copies) receivePack(w http.ResponseWriter, r *http.Request) {
 	rc := http.NewResponseController(w)
 	rc.EnableFullDuplex() // git answers while it reads; HTTP/2 does so anyway
 	rc.SetReadDeadline(time.Now().Add(quiet))
-	body := &patient{r.Body, rc}
+	body := &patient{r: r.Body, rc: rc}
 	caller, repo, no := c.door(r)
 	if no == nil {
 		no = c.mayPush(ctx, caller, repo)
@@ -311,6 +311,16 @@ func (c *Copies) receivePack(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer release()
+	// The push ends if the home is lost, or the lease is not renewed in time:
+	// also while it waits for the client.
+	ctx, ended := c.running(ctx, repo.Access.ID, true)
+	defer ended()
+	defer context.AfterFunc(ctx, func() {
+		if store.Blocked(ctx) {
+			rc.SetReadDeadline(time.Now())
+			rc.SetWriteDeadline(time.Now())
+		}
+	})()
 	dir, err := c.ready(ctx, repo)
 	if err != nil {
 		refuse(busyRefusal(err))
@@ -342,8 +352,8 @@ func (c *Copies) receivePack(w http.ResponseWriter, r *http.Request) {
 	// A removal that begins now ends the push.
 	serving, finished := c.Store.Serving(ctx, repo.Access.ID)
 	defer finished()
-	// The read that waits for the client ends as well.
-	// shortcut: a read that begins in this very moment waits for the client.
+	// The read that waits for the client ends as well, also one that begins now.
+	body.cut = serving
 	stop := context.AfterFunc(serving, func() {
 		if store.Blocked(serving) {
 			rc.SetReadDeadline(time.Now())

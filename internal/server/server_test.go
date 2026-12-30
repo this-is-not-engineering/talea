@@ -26,6 +26,10 @@ import (
 var ctx = context.Background()
 
 func TestMain(m *testing.M) {
+	// Run links this binary as the hooks of git: run one, not the tests.
+	if gitcopy.IsHook(os.Args[0]) {
+		os.Exit(gitcopy.RunHook(os.Args[0], os.Stdin, os.Stdout, os.Stderr))
+	}
 	// These tests run on any disk, child servers too. TestFullDisk sets its own.
 	homeShare, gitcopy.LeastFreeImport = 0, 0
 	if config := os.Getenv("TAL_TEST_SERVE"); config != "" {
