@@ -13,9 +13,11 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/this-is-not-engineering/talea/internal/db"
@@ -423,32 +425,94 @@ func (s *Store) writeAtomic(path string, b []byte) error {
 	return syncDir(filepath.Dir(path))
 }
 
-// searchSince searches the contents that came after the round. The pool is not
-// held: a download may take long, and in the transaction of the switch it kept
-// writers waiting and ran into the idle limit of the database.
-func (s *Store) searchSince(ctx context.Context, j *job, since int64) (bool, error) {
-	var after []byte
-	for len(j.ns) > 0 {
-		batch, err := s.contentsSince(ctx, j.pool, since, after, scanStep)
-		if err != nil {
+const (
+	// searchers is how many contents are read at once: from a bucket one read
+	// takes long enough that writers bring more than one reader can search.
+	searchers = 8
+	// heldSearch is how long the search under the lock may take. It is under the
+	// 5 s that a writer waits and the idle limit of the database.
+	heldSearch = 2 * time.Second
+)
+
+// searchAll says whether one of the contents holds a needle.
+func (s *Store) searchAll(ctx context.Context, ns needles, list []*Content) (bool, error) {
+	for part := range slices.Chunk(list, searchers) {
+		at, errs := make([]int, len(part)), make([]error, len(part))
+		var wg sync.WaitGroup
+		for i, c := range part {
+			wg.Go(func() { at[i], errs[i] = s.searchFile(ctx, c, ns) })
+		}
+		wg.Wait()
+		if err := errors.Join(errs...); err != nil {
 			return false, err
 		}
-		for _, c := range batch {
-			after = c.ID[:]
-			if j.seen[c.ID] {
-				continue
-			}
-			at, err := s.searchFile(ctx, &c.Content, j.ns)
-			if err != nil || at >= 0 {
-				return at >= 0, err
-			}
-			j.seen[c.ID] = true
-		}
-		if len(batch) < scanStep {
-			break
+		if slices.ContainsFunc(at, func(at int) bool { return at >= 0 }) {
+			return true, nil
 		}
 	}
 	return false, nil
+}
+
+// searchSince searches the contents that came after the round, again until few
+// are new: what comes after that is searched under the lock. Here the pool is
+// not held: a download may take long, and in the transaction of the switch it
+// kept writers waiting and ran into the idle limit of the database.
+func (s *Store) searchSince(ctx context.Context, j *job, since int64) (bool, error) {
+	// shortcut: after so many passes the writers are faster, and the search
+	// under the lock runs out of time: more searchers then.
+	for pass, n := 0, searchers; len(j.ns) > 0 && n >= searchers && pass < 10; pass++ {
+		n = 0
+		var after []byte
+		for {
+			batch, err := s.contentsSince(ctx, j.pool, since, after, scanStep)
+			if err != nil {
+				return false, err
+			}
+			var list []*Content
+			for _, c := range batch {
+				after = c.ID[:]
+				if !j.seen[c.ID] {
+					list = append(list, &c.Content)
+				}
+			}
+			if found, err := s.searchAll(ctx, j.ns, list); err != nil || found {
+				return found, err
+			}
+			for _, c := range list {
+				j.seen[c.ID] = true
+			}
+			n += len(list)
+			if len(batch) < scanStep {
+				break
+			}
+		}
+	}
+	return false, nil
+}
+
+// searchHeld searches the few contents that came between searchSince and the
+// lock. It says true if one holds a needle or if time ran out: a new round
+// takes them then.
+func (s *Store) searchHeld(ctx context.Context, ns needles, list []*Content) (bool, error) {
+	held, cancel := context.WithTimeout(ctx, heldSearch)
+	defer cancel()
+	var found bool
+	var err error
+	done := make(chan struct{})
+	// Waited for only so long: a download into the cache goes on without the
+	// caller, and the next round finds the file there.
+	go func() {
+		found, err = s.searchAll(held, ns, list)
+		close(done)
+	}()
+	select {
+	case <-done:
+		if held.Err() == nil {
+			return found, err
+		}
+	case <-held.Done():
+	}
+	return true, ctx.Err()
 }
 
 // unswitched says whether something came after the round that started at since
@@ -500,10 +564,13 @@ func (s *Store) unswitched(ctx context.Context, tx *sql.Tx, j *job, since int64)
 		}
 	}
 	var late []format.ID // at an erased path
+	// Came between the search and the lock.
+	rest := map[format.ID]*Content{}
 	err = each(ctx, tx, func(rows *sql.Rows) error {
 		var id, path []byte
-		var at sql.NullInt64
-		if err := rows.Scan(&path, &id, &at); err != nil {
+		var at, size sql.NullInt64
+		var name sql.NullString
+		if err := rows.Scan(&path, &id, &at, &name, &size); err != nil {
 			return err
 		}
 		// By component, as the search does: else the round finds nothing to do.
@@ -520,10 +587,11 @@ func (s *Store) unswitched(ctx context.Context, tx *sql.Tx, j *job, since int64)
 		if j.req.erasesPath(path) && !made[c] {
 			late = append(late, c)
 		}
-		// Came between the search and the lock: searched without it, next time.
-		found = found || len(j.ns) > 0 && at.Int64 >= since && !j.seen[c]
+		if len(j.ns) > 0 && at.Int64 >= since && !j.seen[c] {
+			rest[c] = &Content{pool: j.pool, ID: c, name: name.String, Size: size.Int64}
+		}
 		return nil
-	}, `SELECT f.path, f.content_id, c.created_at FROM changesets s
+	}, `SELECT f.path, f.content_id, c.created_at, c.file_name, c.size FROM changesets s
 		JOIN changeset_files f ON f.pool_id=s.pool_id AND f.changeset_id=s.changeset_id
 		LEFT JOIN contents c ON c.pool_id=f.pool_id AND c.content_id=f.content_id
 		WHERE s.pool_id=$1 AND s.created_at>=$2
@@ -536,7 +604,17 @@ func (s *Store) unswitched(ctx context.Context, tx *sql.Tx, j *job, since int64)
 	if late, err = lateVersions(ctx, tx, j, late); err != nil {
 		return false, err
 	}
-	return found || len(late) > 0, nil
+	if found || len(late) > 0 || len(rest) == 0 {
+		return found || len(late) > 0, nil
+	}
+	// Searched here: with writers that do not stop, something is always new.
+	found, err = s.searchHeld(ctx, j.ns, slices.Collect(maps.Values(rest)))
+	if err == nil && !found {
+		for c := range rest {
+			j.seen[c] = true
+		}
+	}
+	return found, err
 }
 
 // reclose closes again each repository that the scan opened and that reaches
@@ -617,11 +695,11 @@ func (s *Store) RemovalSwitch(ctx context.Context, id format.RowID, base *NewBas
 			return err
 		}
 		fault.Point("removal.switch_round")
-		if found, err := s.searchSince(ctx, j, since); err != nil {
+		found, err := s.searchSince(ctx, j, since)
+		if err != nil {
 			return err
-		} else if found {
-			continue // the next round takes it
 		}
+		fault.Point("removal.switch_searched")
 		again := false
 		var closed []format.RowID
 		err = s.removalTx(ctx, func(tx *sql.Tx) error {
@@ -643,12 +721,18 @@ func (s *Store) RemovalSwitch(ctx context.Context, id format.RowID, base *NewBas
 			if taken, err := dropTaken(ctx, tx, j); err != nil || taken {
 				return err
 			}
+			// Before anything that sends the job round again: a writer to a repository
+			// that is still open brings something new each time. The job builds their
+			// copies and comes back.
 			var err error
-			if again, err = s.unswitched(ctx, tx, j, since); err != nil || again {
+			if closed, err = s.reclose(ctx, tx, j); err != nil || len(closed) > 0 {
 				return err
 			}
-			// The job builds their copies and comes back.
-			if closed, err = s.reclose(ctx, tx, j); err != nil || len(closed) > 0 {
+			// What the search found, the next round takes.
+			if again = found; again {
+				return nil
+			}
+			if again, err = s.unswitched(ctx, tx, j, since); err != nil || again {
 				return err
 			}
 			if err := s.exchangeRows(ctx, tx, j, dirs, base); err != nil {
