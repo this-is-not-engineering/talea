@@ -25,6 +25,9 @@ import (
 var ctx = context.Background()
 
 func TestMain(m *testing.M) {
+	if config := os.Getenv("TAL_TEST_SERVE"); config != "" {
+		serveChild(config)
+	}
 	drainTime, lockWait, leaseEvery = 300*time.Millisecond, 200*time.Millisecond, 100*time.Millisecond
 	code := m.Run()
 	taltest.StopPostgres()

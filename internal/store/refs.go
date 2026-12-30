@@ -10,7 +10,6 @@ import (
 	"strings"
 
 	"github.com/this-is-not-engineering/talea/internal/access"
-	"github.com/this-is-not-engineering/talea/internal/db"
 	"github.com/this-is-not-engineering/talea/internal/format"
 )
 
@@ -271,7 +270,7 @@ func (s *Store) Behind(ctx context.Context, server format.RowID) (repos []format
 func (s *Store) Epoch(ctx context.Context, repo, server format.RowID) (epoch int64, err error) {
 	err = s.db.Read.QueryRowContext(ctx, `SELECT epoch FROM homes WHERE repo_id=$1 AND server_id=$2`, repo[:], server[:]).Scan(&epoch)
 	if errors.Is(err, sql.ErrNoRows) {
-		return 0, fmt.Errorf("%w: this server is not the home of the repository", db.ErrUnavailable)
+		return 0, ErrNotHome
 	}
 	return epoch, err
 }

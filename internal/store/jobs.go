@@ -7,8 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -103,14 +101,15 @@ func (s *Store) TakeJob(ctx context.Context, kinds ...string) (*Job, error) {
 	if len(kinds) == 0 {
 		return nil, nil
 	}
-	marks := make([]string, len(kinds))
-	for i := range kinds {
-		marks[i] = "$" + strconv.Itoa(i+3)
-	}
+	return s.leaseJob(ctx, `SELECT job_key FROM jobs WHERE run_after <= $2 AND lease_until <= $2 AND kind IN (`+marks(3, len(kinds))+`)
+		ORDER BY run_after LIMIT 1`, anys(kinds)...)
+}
+
+// leaseJob leases the job that the query pick names. $1 of it is the new lease, $2
+// the time now, and what follows is rest.
+func (s *Store) leaseJob(ctx context.Context, pick string, rest ...any) (*Job, error) {
 	take := `UPDATE jobs SET lease_until = $1, attempts = attempts + 1
-		WHERE lease_until <= $2 AND job_key = (
-		  SELECT job_key FROM jobs WHERE run_after <= $2 AND lease_until <= $2 AND kind IN (` + strings.Join(marks, ",") + `)
-		  ORDER BY run_after LIMIT 1)
+		WHERE lease_until <= $2 AND job_key = (` + pick + `)
 		RETURNING job_key, kind, repo_id, payload, attempts`
 	var out *Job
 	err := s.update(ctx, func(tx *sql.Tx) error {
@@ -120,10 +119,7 @@ func (s *Store) TakeJob(ctx context.Context, kinds ...string) (*Job, error) {
 			return err
 		}
 		j := &Job{started: t, lease: t + leaseLife.Microseconds()}
-		args := []any{j.lease, t}
-		for _, k := range kinds {
-			args = append(args, k)
-		}
+		args := append([]any{j.lease, t}, rest...)
 		var repo []byte
 		var payload string
 		err = tx.QueryRowContext(ctx, take, args...).Scan(&j.Key, &j.Kind, &repo, &payload, &j.Attempts)
