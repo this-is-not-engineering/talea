@@ -208,6 +208,12 @@ func (c *Copies) removalNewBase(ctx context.Context, id, pool format.RowID) (*st
 		}
 	}
 	oldDir := filepath.Join(c.baseDir(old.ID), "r.git")
+	// What is only in the bucket is checked too.
+	if bucket := c.Store.Bucket(); bucket != nil && changes {
+		if err := c.fetchBase(ctx, bucket, old); err != nil {
+			return nil, err
+		}
+	}
 	if _, err := os.Stat(oldDir); errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
 	}
@@ -224,6 +230,15 @@ func (c *Copies) removalNewBase(ctx context.Context, id, pool format.RowID) (*st
 	files, size, err := packFiles(filepath.Join(tmp, "r.git", "objects", "pack"))
 	if err != nil {
 		return nil, busy("%w", err)
+	}
+	if bucket := c.Store.Bucket(); bucket != nil {
+		no, err := c.Store.RemovalNextNo(ctx, id, old.Repo)
+		if err != nil {
+			return nil, err
+		}
+		if err := putBase(ctx, bucket, filepath.Join(tmp, "r.git"), old.Repo, no, files); err != nil {
+			return nil, err
+		}
 	}
 	if err := os.WriteFile(filepath.Join(tmp, keepBase), nil, 0o600); err != nil {
 		return nil, busy("%w", err)

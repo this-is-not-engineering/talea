@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -38,7 +39,8 @@ const (
 type Manifest struct {
 	Release  int       `json:"release"`
 	Schema   int64     `json:"schema"`
-	Database string    `json:"database"` // "sqlite" or "postgres"
+	Database string    `json:"database"`         // "sqlite" or "postgres"
+	Bucket   bool      `json:"bucket,omitempty"` // the contents stayed in the bucket
 	Repos    int64     `json:"repos"`
 	Contents int64     `json:"contents"`
 	Time     time.Time `json:"time"`
@@ -120,14 +122,15 @@ func newestBackup(dir string) (string, error) {
 	return "", nil
 }
 
-// copyAll fills the directory of a backup.
+// copyAll fills the directory of a backup. With a bucket the contents are not
+// copied: the versions that the bucket keeps are their backup.
 func (s *Store) copyAll(ctx context.Context, dsn, to, previous string) (Manifest, error) {
-	m := Manifest{Release: db.Release, Database: "sqlite"}
+	m := Manifest{Release: db.Release, Database: "sqlite", Bucket: s.bucket != nil}
 	// files reads from one state of the database: that of its copy.
 	files := func(q querier) error {
 		err := q.QueryRowContext(ctx, `SELECT (SELECT max(version) FROM schema_migrations),
 			(SELECT count(*) FROM repos), (SELECT count(*) FROM contents)`).Scan(&m.Schema, &m.Repos, &m.Contents)
-		if err != nil {
+		if err != nil || m.Bucket {
 			return err
 		}
 		var names []string
@@ -162,7 +165,31 @@ func (s *Store) copyAll(ctx context.Context, dsn, to, previous string) (Manifest
 	if err != nil {
 		return m, err
 	}
-	return m, copyTree(filepath.Join(s.dir, "removals"), filepath.Join(to, "removals"))
+	return m, s.copyRemovals(ctx, to)
+}
+
+func (s *Store) copyRemovals(ctx context.Context, to string) error {
+	var names []string
+	if err := s.objects().List(ctx, "removals/", func(name string, _ int64, _ time.Time) error {
+		names = append(names, name)
+		return nil
+	}); err != nil {
+		return err
+	}
+	for _, name := range names {
+		b, err := s.readObject(ctx, name)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(to, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+			return err
+		}
+		if err := writeFileSync(target, bytes.NewReader(b)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Store) copyContent(name, to, previous string) error {
@@ -306,15 +333,6 @@ func filesBelow(root string, f func(rel string) error) error {
 	return err
 }
 
-func copyTree(from, to string) error {
-	return filesBelow(from, func(rel string) error {
-		if err := os.MkdirAll(filepath.Dir(filepath.Join(to, rel)), 0o700); err != nil {
-			return err
-		}
-		return copyFile(filepath.Join(from, rel), filepath.Join(to, rel))
-	})
-}
-
 // syncDirs puts the entries of every directory below root on disk.
 func syncDirs(root string) error {
 	return filepath.WalkDir(root, func(path string, e fs.DirEntry, err error) error {
@@ -327,8 +345,8 @@ func syncDirs(root string) error {
 
 // Restore brings a backup into a data directory and an empty database, with the
 // server stopped, and then runs Verify. The server may start only if that finds
-// no fault.
-func Restore(ctx context.Context, dsn, dataDir, backup string, report func(Fault)) (Summary, error) {
+// no fault. bucket is that of the setting contents, or nil.
+func Restore(ctx context.Context, dsn, dataDir string, bucket *Bucket, backup string, report func(Fault)) (Summary, error) {
 	var none Summary
 	b, err := os.ReadFile(filepath.Join(backup, manifestName))
 	if err != nil {
@@ -345,6 +363,9 @@ func Restore(ctx context.Context, dsn, dataDir, backup string, report func(Fault
 	if m.Database != kind {
 		return none, fmt.Errorf("%w: the backup is of %s and the target is %s", format.ErrInvalid, m.Database, kind)
 	}
+	if m.Bucket && bucket == nil {
+		return none, fmt.Errorf(`%w: the backup is of a server with a bucket and holds no contents: set "contents"`, format.ErrInvalid)
+	}
 	if err := emptyTarget(ctx, dsn); err != nil {
 		return none, err
 	}
@@ -352,8 +373,14 @@ func Restore(ctx context.Context, dsn, dataDir, backup string, report func(Fault
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return none, err
 	}
-	s := New(nil, dataDir)
-	if err := s.restoreFiles(ctx, backup); err != nil {
+	open := func(d *db.DB) *Store {
+		s := New(d, dataDir)
+		if bucket != nil {
+			s.UseBucket(bucket)
+		}
+		return s
+	}
+	if err := open(nil).restoreFiles(ctx, backup); err != nil {
 		return none, err
 	}
 	fault.Point("restore.contents_copied")
@@ -374,7 +401,7 @@ func Restore(ctx context.Context, dsn, dataDir, backup string, report func(Fault
 		return none, err
 	}
 	defer d.Close()
-	return New(d, dataDir).Verify(ctx, false, report)
+	return open(d).Verify(ctx, false, report)
 }
 
 // emptyTarget refuses a target that has a database. An old -wal beside a new
@@ -414,26 +441,27 @@ func (s *Store) restoreFiles(ctx context.Context, backup string) error {
 		return err
 	}
 	for _, part := range []string{"contents", "removals"} {
+		there := map[string]bool{}
+		if err := s.objects().List(ctx, part+"/", func(name string, _ int64, _ time.Time) error {
+			there[name] = true
+			return nil
+		}); err != nil {
+			return err
+		}
 		err := filesBelow(filepath.Join(backup, part), func(rel string) error {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			target := filepath.Join(s.dir, part, rel)
-			if _, err := os.Lstat(target); !errors.Is(err, fs.ErrNotExist) {
-				return err
-			}
-			if err := s.mkdir(filepath.Dir(target)); err != nil {
-				return err
+			name := part + "/" + filepath.ToSlash(rel)
+			if there[name] {
+				return nil
 			}
 			// By way of tmp/, so that no half file gets the name.
 			half := filepath.Join(tmp, "restore-"+newRowID().String())
 			if err := copyFile(filepath.Join(backup, part, rel), half); err != nil {
 				return err
 			}
-			if err := os.Rename(half, target); err != nil {
-				return err
-			}
-			return syncDir(filepath.Dir(target))
+			return s.putFile(ctx, name, half)
 		})
 		if err != nil {
 			return err

@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 
 	"github.com/this-is-not-engineering/talea/internal/db"
@@ -30,6 +31,7 @@ On the machine of the server, each with [--config file]:
   restore <dir>
   verify [--rebuild]
   db restored
+  contents copy --to <file>    the file holds the wanted value of "contents"
 
 Sign in at the identity provider of a server (or set TAL_TOKEN):
   login [<url>] [--device] [--issuer <url>]
@@ -161,11 +163,11 @@ func run(ctx context.Context, args []string) error {
 		return errUsage
 	}
 	name, rest := args[0], args[1:]
-	if (name == "admin" || name == "db" || name == "changeset" || name == "ssh-key" || name == "check" || name == "repo" || name == "follow" || name == "member" || name == "principal" || name == "grant" || name == "agent" || name == "trust" || name == "removal" || name == "identity") && len(rest) > 0 {
+	if (name == "admin" || name == "db" || name == "contents" || name == "changeset" || name == "ssh-key" || name == "check" || name == "repo" || name == "follow" || name == "member" || name == "principal" || name == "grant" || name == "agent" || name == "trust" || name == "removal" || name == "identity") && len(rest) > 0 {
 		name, rest = name+" "+rest[0], rest[1:]
 	}
 	switch name {
-	case "serve", "admin init", "admin key-new", "admin key-revoke", "backup", "restore", "verify", "db restored":
+	case "serve", "admin init", "admin key-new", "admin key-revoke", "backup", "restore", "verify", "db restored", "contents copy":
 		return local(ctx, name, rest)
 	case "upload":
 		return upload(ctx, rest)
@@ -255,12 +257,15 @@ func local(ctx context.Context, name string, args []string) error {
 	config := c.String("config", server.DefaultConfig, "")
 	var account *string
 	var rebuild *bool
+	var to *string
 	want := 0
 	switch name {
 	case "admin init":
 		account = c.String("name", "", "")
 	case "verify":
 		rebuild = c.Bool("rebuild", false, "")
+	case "contents copy":
+		to = c.String("to", "", "")
 	case "backup", "restore", "admin key-revoke":
 		want = 1
 	}
@@ -269,6 +274,9 @@ func local(ctx context.Context, name string, args []string) error {
 	}
 	if account != nil && *account == "" {
 		return fmt.Errorf("%w: admin init needs --name", errUsage)
+	}
+	if to != nil && *to == "" {
+		return fmt.Errorf("%w: contents copy needs --to", errUsage)
 	}
 	cfg, err := server.Load(*config)
 	if err != nil {
@@ -319,7 +327,11 @@ func local(ctx context.Context, name string, args []string) error {
 			return err
 		}
 		defer lock.Close()
-		sum, err := store.Restore(ctx, cfg.DSN(), cfg.DataDir, c.arg(0), printFault)
+		bucket, err := cfg.Bucket()
+		if err != nil {
+			return err
+		}
+		sum, err := store.Restore(ctx, cfg.DSN(), cfg.DataDir, bucket, c.arg(0), printFault)
 		return verified(sum, err)
 	case "db restored":
 		lock, err := server.Lock(cfg.DataDir, 0)
@@ -339,8 +351,13 @@ func local(ctx context.Context, name string, args []string) error {
 		return err
 	}
 	defer d.Close()
-	s := store.New(d, cfg.DataDir)
+	s, err := cfg.Store(d)
+	if err != nil {
+		return err
+	}
 	switch name {
+	case "contents copy":
+		return copyContents(ctx, cfg, s, *to)
 	case "backup":
 		path, err := s.Backup(ctx, cfg.DSN(), c.arg(0))
 		if err != nil {
@@ -348,6 +365,9 @@ func local(ctx context.Context, name string, args []string) error {
 		}
 		fmt.Println(path)
 		fmt.Fprintln(os.Stderr, "keys/ is not in the backup: keep a copy of it in another place.")
+		if s.Bucket() != nil {
+			fmt.Fprintln(os.Stderr, "The contents are not in the backup either: keep versions of the bucket for 14 days.")
+		}
 		return nil
 	case "verify":
 		sum, err := s.Verify(ctx, *rebuild, printFault)
@@ -364,6 +384,31 @@ func local(ctx context.Context, name string, args []string) error {
 	default: // db restored
 		return s.DBRestored(ctx)
 	}
+}
+
+// copyContents is tal contents copy: the file at to holds the value of the
+// setting contents that is wanted.
+func copyContents(ctx context.Context, cfg *server.Config, s *store.Store, to string) error {
+	raw, err := os.ReadFile(to)
+	if err != nil {
+		return err
+	}
+	bc, err := store.ParseContents(raw)
+	if err != nil {
+		return fmt.Errorf("%s: %w", to, err)
+	}
+	var target *store.Bucket
+	if bc != nil {
+		if target, err = store.OpenBucket(*bc); err != nil {
+			return err
+		}
+	}
+	n, err := s.CopyContents(ctx, target, filepath.Join(cfg.DataDir, "git", "base"))
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(os.Stderr, "%d files copied. Stop the server, run this again, set \"contents\" and start it; then run tal verify.\n", n)
+	return nil
 }
 
 func printFault(f store.Fault) { json.NewEncoder(os.Stdout).Encode(f) }

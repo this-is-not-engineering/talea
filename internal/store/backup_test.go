@@ -57,7 +57,7 @@ func target(t *testing.T, s *Store, dsn string) string {
 func restore(t *testing.T, dsn, backup string) (*Store, Summary) {
 	t.Helper()
 	dir := t.TempDir()
-	sum, err := Restore(ctx, dsn, dir, backup, func(f Fault) { t.Errorf("after restore: %v", f) })
+	sum, err := Restore(ctx, dsn, dir, nil, backup, func(f Fault) { t.Errorf("after restore: %v", f) })
 	must(t, err)
 	d, err := db.Open(ctx, dsn)
 	must(t, err)
@@ -126,7 +126,7 @@ func TestBackupRestore(t *testing.T) {
 		}
 
 		// The same target again is refused: it has a database now.
-		if _, err := Restore(ctx, to, r.dir, second, nil); !errors.Is(err, access.ErrConflict) {
+		if _, err := Restore(ctx, to, r.dir, nil, second, nil); !errors.Is(err, access.ErrConflict) {
 			t.Errorf("restore over a database: %v", err)
 		}
 	})
@@ -140,7 +140,7 @@ func TestRestoreRefuses(t *testing.T) {
 		refused := func(dsn, backup string, want error) {
 			t.Helper()
 			dir := t.TempDir()
-			_, err := Restore(ctx, dsn, dir, backup, func(Fault) {})
+			_, err := Restore(ctx, dsn, dir, nil, backup, func(Fault) {})
 			if !errors.Is(err, want) {
 				t.Errorf("Restore(%s, %s) = %v, want %v", dsn, backup, err, want)
 			}

@@ -108,3 +108,8 @@ Found while the code was written, from 2026-12-29 on. Each line is a place where
 | `quality.md`, `client` | Go gives `null` for a forgotten field. For `scope` of `token_create` that is a token without limits, and for `to` of `ref_set` it deletes the branch. | The package refuses a nil `Scope` without `FullScope` and a nil `To` without `Delete` |
 | `quality.md`, `client` | `encoding/json` sends U+FFFD for a byte that is no UTF-8, before the server can refuse it (`writing.md`). | The package sends nothing then. `tal` checks its JSON files too |
 | `writing.md`, "Uploads" | A client that stops at `Content-Length` cuts a longer content and reports success. | The package fails the call. Content must end after its size; a `Read` that blocks holds the call |
+| `servers.md`, "Put to a bucket" | A 412 for a `contents/` name was said to be impossible. It happens when the answer of the first try is lost. | Success, as for `git/` |
+| `servers.md`, "Making one" | The files of a pack other than `.pack` can change under their name, so a hash of an earlier row may be old. | Only the hash of a `.pack` is reused |
+| `servers.md`, "Snapshots" | The packs of a fork lack what its base holds. With no base they would pass for complete. | The snapshot is skipped, and the rows stand in |
+| `storage.md`, "Split" | "In a bucket, copy" inside the batch would keep a transaction and its locks open for the time of the copies. | The batch rolls back, copies, and runs again |
+| `removal.md`, "`purge`" | A base row can keep an older `removal_no`, so the old number is not a prefix that can be deleted as a whole. | All versions of the files that no row names |
