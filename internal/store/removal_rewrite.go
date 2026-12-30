@@ -93,15 +93,14 @@ func (s *Store) caseFiles(ctx context.Context, j *job) (own RemovalRecord, other
 }
 
 // restoredTail is the new tail that the edits of the files give, or nil. misfit
-// says that the tail has to go whole: its own edits do not fit, or those of a
-// file that replaced it whole, and one that was named has no literal that takes
-// its text out. Other edits of another file that do not fit are from a text that
-// is not the one here, so they are not used.
+// says that the tail has to go whole: the edits do not fit, and their file
+// replaced it whole, so it may have no literal that takes its text out. Else
+// edits that do not fit are from a text that is not the one here.
 func restoredTail(own RemovalRecord, others []RemovalRecord, id format.ID, old []byte, tag bool) (b []byte, misfit bool) {
 	plain := plainTail(old, tag)
 	if edits, has := own.Edits[id.String()]; has {
 		b = edited(plain, edits)
-		return b, b == nil
+		return b, b == nil && slices.Contains(own.Erase, id)
 	}
 	for _, f := range others {
 		if edits, has := f.Edits[id.String()]; has {

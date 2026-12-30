@@ -56,16 +56,15 @@ func (s *Store) RemovalRestore(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	// A file without a row: the database is from before that removal, and so from
-	// before what it wiped, which an earlier one in copies or hold still reads.
+	// A removal that runs again by this: the database is from before what it
+	// wiped, which an earlier one in copies or hold still reads.
 	older := false
 	for _, f := range files {
-		_, err := readRemoval(ctx, s.db.Read, f.RemovalID)
-		if errors.Is(err, access.ErrNotFound) {
-			older = true
-		} else if err != nil {
+		again, err := s.runsAgain(ctx, f.RemovalID, false)
+		if err != nil {
 			return err
 		}
+		older = older || again
 	}
 	for i, f := range files {
 		again, err := s.runsAgain(ctx, f.RemovalID, older)
@@ -465,12 +464,14 @@ func (s *Store) restoreTargets(ctx context.Context, pool format.RowID, records, 
 	}
 	// What a later removal wiped is gone for this one too, which takes it along.
 	for i, g := range later {
-		ids := g.Dropped
-		if i > 0 {
-			for _, t := range g.Targets {
-				if t.Kind == "content" || t.Kind == "lfs" {
-					ids = append(slices.Clip(ids), t.ID)
-				}
+		ids := slices.Clip(g.Dropped)
+		for _, t := range g.Targets {
+			if i > 0 && (t.Kind == "content" || t.Kind == "lfs") {
+				ids = append(ids, t.ID)
+			}
+			// The purge also deletes a new content that nothing uses.
+			if t.Kind == "content" && t.Replacement != nil {
+				ids = append(ids, t.Replacement)
 			}
 		}
 		for _, id := range ids {
@@ -490,6 +491,7 @@ func (s *Store) restoreTargets(ctx context.Context, pool format.RowID, records, 
 		}
 	}
 	line = append(line, later...)
+	own := records[len(records)-len(later)] // f without what withCase added
 	for _, t := range all {
 		x := removalTarget{kind: t.Kind, id: format.ID(t.ID)}
 		switch t.Kind {
@@ -514,7 +516,13 @@ func (s *Store) restoreTargets(ctx context.Context, pool format.RowID, records, 
 			case pointer:
 				x.kind = "lfs"
 			case lost: // a removal wiped it
-				c, err := s.newAgain(ctx, pool, records, madeOf(line, x.id))
+				made := line
+				// What its own target became, it made: another row may have made
+				// something else of the same bytes elsewhere.
+				if slices.ContainsFunc(own.Targets, func(t fileTarget) bool { return t.Kind == "content" && bytes.Equal(t.ID, x.id[:]) }) {
+					made = later
+				}
+				c, err := s.newAgain(ctx, pool, records, madeOf(made, x.id))
 				if err != nil {
 					return nil, nil, err
 				}
