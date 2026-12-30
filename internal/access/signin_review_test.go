@@ -346,6 +346,19 @@ func TestNothingStaysOfAnErasedPerson(t *testing.T) {
 			t.Error("identities:", n)
 		}
 
+		e.account("person", "carl")
+		if err := during("carl", func() error {
+			return e.do(func(tx *sql.Tx) error {
+				_, err := EmailSet(ctx, tx, e.root, EmailSetInput{Principal: "carl", Email: "carl@example.com"})
+				return err
+			})
+		}); !errors.Is(err, ErrNotFound) {
+			t.Error("email_set:", err)
+		}
+		if n := e.count("emails"); n != 0 {
+			t.Error("emails:", n)
+		}
+
 		e.account("person", "bob")
 		if err := link("bob", "2"); err != nil {
 			t.Fatal(err)
