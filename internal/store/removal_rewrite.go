@@ -47,6 +47,27 @@ func (s *Store) contentBytes(ctx context.Context, pool format.RowID, id format.I
 	return b, disk(err)
 }
 
+// edited is old with the edits of a record, or nil when they were made from
+// other bytes.
+func edited(old []byte, edits []edit) []byte {
+	at := 0
+	for _, e := range edits {
+		if e.At < at || e.Len < 0 || e.At+e.Len > len(old) {
+			return nil
+		}
+		at = e.At + e.Len
+	}
+	return apply(old, edits)
+}
+
+// restoredTail is the new tail that the record of a restore has, or nil.
+func (j *job) restoredTail(id format.ID, old []byte) []byte {
+	if edits, has := j.req.Edits[id.String()]; has {
+		return edited(old, edits)
+	}
+	return nil
+}
+
 // replacements chooses the new value of each target that has none, and stores
 // it: from here on a second run gives the same result.
 func (s *Store) replacements(ctx context.Context, j *job) (targetSet, error) {
@@ -79,7 +100,9 @@ func (s *Store) replacements(ctx context.Context, j *job) (targetSet, error) {
 			if err != nil {
 				return nil, err
 			}
-			if whole {
+			if b := j.restoredTail(t.id, old); b != nil {
+				value = b
+			} else if whole {
 				value = erasedTail(old, nil, newToken())
 			} else {
 				value = maskedTail(old, j.ns, false, newToken())
@@ -92,7 +115,9 @@ func (s *Store) replacements(ctx context.Context, j *job) (targetSet, error) {
 			if err != nil {
 				return nil, err
 			}
-			if whole {
+			if b := j.restoredTail(t.id, old); b != nil {
+				value = b
+			} else if whole {
 				value = erasedTail(old, j.ns.replace(headerLine(old, "tag")), newToken())
 			} else {
 				value = maskedTail(old, j.ns, true, newToken())
