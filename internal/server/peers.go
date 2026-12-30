@@ -1,0 +1,184 @@
+package server
+
+// Calls between servers (servers.md, "Certificates"). Each makes its key pair at
+// each start, and the hash of the certificate in the row of a server is all that
+// makes a server one of them.
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"database/sql"
+	"errors"
+	"fmt"
+	"math/big"
+	"sync"
+	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/keepalive"
+
+	"github.com/this-is-not-engineering/talea/internal/db"
+)
+
+const (
+	maxMessage = 16<<20 + 64<<10 // in both directions
+	// How long after its lease a server may still call.
+	peerGrace = 5 * time.Minute
+)
+
+// certKept is how long the answer about a certificate is kept. A variable only
+// for the tests.
+var certKept = 5 * time.Second
+
+type peers struct {
+	db   *db.DB
+	cert tls.Certificate
+
+	mu    sync.Mutex
+	known map[[32]byte]knownCert
+	conns map[string]peerConn // by address
+}
+
+type knownCert struct {
+	ok    bool
+	until time.Time
+}
+
+type peerConn struct {
+	hash [32]byte
+	*grpc.ClientConn
+}
+
+// newPeers makes the key pair of this start. The private key stays in memory.
+func newPeers(d *db.DB) (*peers, error) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	template := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "talea"},
+		NotBefore: time.Now().Add(-clockSkew), NotAfter: time.Now().AddDate(10, 0, 0)}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		return nil, err
+	}
+	return &peers{db: d, cert: tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key},
+		known: map[[32]byte]knownCert{}, conns: map[string]peerConn{}}, nil
+}
+
+// hash is servers.cert_sha256.
+func (p *peers) hash() [32]byte { return sha256.Sum256(p.cert.Certificate[0]) }
+
+// config is one side of a connection. VerifyConnection is the whole check: it
+// takes the place of the one against public authorities, and also runs when a
+// session is resumed.
+func (p *peers) config(protos []string, check func([32]byte) error) *tls.Config {
+	return &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{p.cert},
+		NextProtos:   protos,
+		VerifyConnection: func(s tls.ConnectionState) error {
+			if len(s.PeerCertificates) == 0 {
+				return errors.New("the peer has no certificate")
+			}
+			return check(sha256.Sum256(s.PeerCertificates[0].Raw))
+		},
+	}
+}
+
+// serverTLS takes the certificate of any server that has, or just had, a lease.
+func (p *peers) serverTLS(protos ...string) *tls.Config {
+	c := p.config(protos, p.member)
+	c.ClientAuth = tls.RequireAnyClientCert
+	return c
+}
+
+// clientTLS takes exactly the certificate with the hash want, that of the row of
+// the server that is called.
+func (p *peers) clientTLS(want [32]byte, protos ...string) *tls.Config {
+	c := p.config(protos, func(got [32]byte) error {
+		if got != want {
+			return errors.New("the server has another certificate than its row says")
+		}
+		return nil
+	})
+	c.InsecureSkipVerify = true // VerifyConnection checks
+	return c
+}
+
+// member says whether the certificate is in a row of servers.
+func (p *peers) member(hash [32]byte) error {
+	no := errors.New("no server has this certificate")
+	p.mu.Lock()
+	k, found := p.known[hash]
+	p.mu.Unlock()
+	if !found || !time.Now().Before(k.until) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		now, err := (&instance{db: p.db}).clock(ctx, p.db.Read)
+		if err != nil {
+			return err
+		}
+		var one int
+		err = p.db.Read.QueryRowContext(ctx, `SELECT 1 FROM servers WHERE cert_sha256 = $1 AND lease_until > $2`,
+			hash[:], now-peerGrace.Microseconds()).Scan(&one)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("look for the certificate: %w", err)
+		}
+		k = knownCert{ok: err == nil, until: time.Now().Add(certKept)}
+		p.mu.Lock()
+		// A stranger can show any number of certificates.
+		if len(p.known) >= 1000 {
+			clear(p.known)
+		}
+		p.known[hash] = k
+		p.mu.Unlock()
+	}
+	if !k.ok {
+		return no
+	}
+	return nil
+}
+
+// dial gives the connection to the server at addr whose certificate has the hash
+// want. There is one for each pair; another one to this address is of a process
+// that is gone, and is closed.
+func (p *peers) dial(addr string, want [32]byte) (*grpc.ClientConn, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	old, found := p.conns[addr]
+	if found && old.hash == want {
+		return old.ClientConn, nil
+	}
+	conn, err := grpc.NewClient("passthrough:///"+addr,
+		grpc.WithTransportCredentials(credentials.NewTLS(p.clientTLS(want))),
+		// A stopped peer is noticed without waiting for the deadline of a call.
+		grpc.WithKeepaliveParams(keepalive.ClientParameters{Time: 10 * time.Second, Timeout: 5 * time.Second}),
+		// The addresses of servers are internal: no proxy of the environment.
+		grpc.WithNoProxy(),
+		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(maxMessage), grpc.MaxCallSendMsgSize(maxMessage)))
+	if err != nil {
+		return nil, err
+	}
+	if found {
+		old.Close()
+	}
+	p.conns[addr] = peerConn{want, conn}
+	return conn, nil
+}
+
+// grpcServer is the server of the internal port; the caller registers on it.
+func (p *peers) grpcServer() *grpc.Server {
+	return grpc.NewServer(
+		grpc.Creds(credentials.NewTLS(p.serverTLS())),
+		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{MinTime: 5 * time.Second, PermitWithoutStream: true}),
+		grpc.MaxConcurrentStreams(1000),
+		grpc.MaxRecvMsgSize(maxMessage),
+		grpc.MaxSendMsgSize(maxMessage))
+}
