@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -23,6 +24,10 @@ import (
 // it.
 var otherWait = 20 * time.Second
 
+// lockSlow is when a start says that it waits for another one. A test changes
+// it.
+var lockSlow = 5 * time.Second
+
 // startLock is the advisory lock of a start: two servers cannot both pass the
 // refusals before either has its row.
 const startLock int64 = 0x74616c6562
@@ -32,7 +37,9 @@ const startLock int64 = 0x74616c6562
 func (s *instance) enter(ctx context.Context, name string, key ed25519.PrivateKey) error {
 	for deadline, told := time.Now().Add(otherWait), false; ; told = true {
 		wait := false
+		slow := time.AfterFunc(lockSlow, func() { s.log.Warn("waiting for the start of another server to end") })
 		err := s.db.Locked(ctx, startLock, func() (err error) {
+			slow.Stop()
 			if wait, err = s.refused(ctx, name); err != nil {
 				return err
 			}
@@ -53,6 +60,7 @@ func (s *instance) enter(ctx context.Context, name string, key ed25519.PrivateKe
 			}
 			return s.register(ctx, name)
 		})
+		slow.Stop() // if the lock failed
 		if !wait || time.Now().After(deadline) {
 			return err
 		}
@@ -78,6 +86,11 @@ func (s *instance) refused(ctx context.Context, name string) (wait bool, err err
 	if err := s.db.Read.QueryRowContext(ctx, exists).Scan(&tables); err != nil || tables == 0 {
 		return false, err // a new database
 	}
+	// SQLite has one server, which the lock of data_dir proves. The leases are
+	// never read there: a clock that was wrong would hold up or refuse a start.
+	if !s.db.Postgres() {
+		return false, s.laterCopy(ctx)
+	}
 	now, err := s.clock(ctx, s.db.Read)
 	if err != nil {
 		return false, err
@@ -95,7 +108,8 @@ func (s *instance) refused(ctx context.Context, name string) (wait bool, err err
 			return false, err
 		}
 		switch {
-		case release < db.Release-1 || release > db.Release+1:
+		// The own row is of a dead process, maybe from before a step back in releases.
+		case its != name && (release < db.Release-1 || release > db.Release+1):
 			return false, fmt.Errorf("a server of release %d runs on this database: this is release %d, and only neighbouring releases work together", release, db.Release)
 		case its == name && addr != "" && addr != s.cfg.InternalAddr:
 			other = fmt.Errorf("a server with the name of this data directory runs at %s: if the directory was copied, delete %s on the copy", addr, filepath.Join(s.cfg.DataDir, "server_name"))
@@ -153,6 +167,9 @@ func (s *instance) laterCopy(ctx context.Context) error {
 // if another server ran in the last 5 minutes: it has done that, and a second
 // run would reset a removal that goes on.
 func (s *instance) restoreRemovals(ctx context.Context, name string) error {
+	if !s.db.Postgres() {
+		return s.store.RemovalRestore(ctx) // there is no other server
+	}
 	now, err := s.clock(ctx, s.db.Read)
 	if err != nil {
 		return err
@@ -199,10 +216,16 @@ func (s *instance) register(ctx context.Context, name string) error {
 			}
 			old := now - (24 * time.Hour).Microseconds()
 			// A server without internal ports is the only one. It also takes the
-			// homes that name nobody, or a row that will not be there.
+			// homes that name nobody, or a row that will not be there; on SQLite,
+			// whatever the lease of that row says.
 			if s.cfg.InternalAddr == "" {
+				kept := old
+				if !s.db.Postgres() {
+					kept = math.MaxInt64
+				}
 				if _, err := tx.ExecContext(ctx, `UPDATE homes SET server_id = $1, epoch = epoch + 1 WHERE NOT EXISTS (
-					SELECT 1 FROM servers s WHERE s.server_id = homes.server_id AND s.lease_until >= $2)`, s.id[:], old); err != nil {
+					SELECT 1 FROM servers s WHERE s.server_id = homes.server_id AND (s.server_id = $1 OR s.lease_until >= $2))`,
+					s.id[:], kept); err != nil {
 					return err
 				}
 			}

@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -73,6 +74,25 @@ func setWait(t *testing.T, d time.Duration) {
 	t.Cleanup(func() { otherWait = old })
 }
 
+// onPostgres says whether there can be several servers, which read each other's
+// leases.
+func onPostgres(cfg *Config) bool { return strings.HasPrefix(cfg.Database, "postgres") }
+
+// served asks the server at url for the refs of ana/shop.
+func served(t *testing.T, w world, url string) {
+	t.Helper()
+	req, err := http.NewRequest("GET", url+"/ana/shop.git/info/refs?service=git-upload-pack", nil)
+	must(t, err)
+	req.SetBasicAuth("x", w.token)
+	res, err := http.DefaultClient.Do(req)
+	must(t, err)
+	body, _ := io.ReadAll(res.Body)
+	res.Body.Close()
+	if res.StatusCode != 200 {
+		t.Error("info/refs", res.Status, string(body))
+	}
+}
+
 // A home must not name a server without a row: nobody would serve it.
 func TestHomesAfterDaysDown(t *testing.T) {
 	each(t, func(t *testing.T, w world) {
@@ -96,16 +116,7 @@ func TestHomesAfterDaysDown(t *testing.T) {
 		if !taken() {
 			t.Error("the home was not taken")
 		}
-		req, err := http.NewRequest("GET", r.url+"/ana/shop.git/info/refs?service=git-upload-pack", nil)
-		must(t, err)
-		req.SetBasicAuth("x", w.token)
-		res, err := http.DefaultClient.Do(req)
-		must(t, err)
-		body, _ := io.ReadAll(res.Body)
-		res.Body.Close()
-		if res.StatusCode != 200 {
-			t.Error("info/refs", res.Status, string(body))
-		}
+		served(t, w, r.url)
 		r.stop()
 		must(t, r.wait(t))
 
@@ -123,6 +134,15 @@ func TestHomesAfterDaysDown(t *testing.T) {
 		restart(`UPDATE homes SET server_id = $1`, gone[:])
 		if !taken() {
 			t.Error("the home of an old row was not taken")
+		}
+		// SQLite has one server: after a new name it serves at once, however
+		// long the lease in the row of the old name still is.
+		if !onPostgres(w.cfg) {
+			must(t, os.Remove(filepath.Join(w.cfg.DataDir, "server_name")))
+			r = start(t, w.cfg)
+			served(t, w, r.url)
+			r.stop()
+			must(t, r.wait(t))
 		}
 
 		// With internal ports only the homes of its own name are its own.
@@ -154,6 +174,9 @@ func TestRefusedStart(t *testing.T) {
 				query[int64](t, w.cfg, `SELECT count(*) + max(valid_from) FROM signing_keys`),
 				query[int64](t, w.cfg, `SELECT count(*) FROM signing_keys WHERE valid_until IS NULL`)}
 		}
+		// A start that migrates before it refuses would now fail on the schema.
+		version := query[int64](t, w.cfg, `SELECT max(version) FROM schema_migrations`)
+		execute(t, w.cfg, `UPDATE schema_migrations SET version = 1 WHERE version = $1`, version)
 		before := unchanged()
 		refused := func(why string) {
 			t.Helper()
@@ -171,27 +194,29 @@ func TestRefusedStart(t *testing.T) {
 			}
 			execute(t, w.cfg, `DELETE FROM servers`)
 		}
-		name := nameOf(t, w.cfg)
+		// The rows of other servers count only where there can be several.
+		if onPostgres(w.cfg) {
+			name := nameOf(t, w.cfg)
+			setWait(t, 1200*time.Millisecond)
+			serverRow(t, w.cfg, name, there, db.Release, time.Hour) // a copied data directory
+			refused("server_name")
+			setWait(t, 0)
+			// One with internal ports runs, one without starts, and the other way round.
+			serverRow(t, w.cfg, "other", there, db.Release, time.Hour)
+			refused("needs internal_addr")
+			serverRow(t, w.cfg, "other", "", db.Release, time.Hour)
+			refused("needs internal_addr")
+			w.cfg.InternalAddr = "192.0.2.1:7443"
+			serverRow(t, w.cfg, "other", "", db.Release, time.Hour)
+			refused("without internal_addr")
+			serverRow(t, w.cfg, name, there, db.Release, time.Hour)
+			refused("server_name")
 
-		setWait(t, 1200*time.Millisecond)
-		serverRow(t, w.cfg, name, there, db.Release, time.Hour) // a copied data directory
-		refused("server_name")
-		setWait(t, 0)
-		// One with internal ports runs, one without starts, and the other way round.
-		serverRow(t, w.cfg, "other", there, db.Release, time.Hour)
-		refused("needs internal_addr")
-		serverRow(t, w.cfg, "other", "", db.Release, time.Hour)
-		refused("needs internal_addr")
-		w.cfg.InternalAddr = "192.0.2.1:7443"
-		serverRow(t, w.cfg, "other", "", db.Release, time.Hour)
-		refused("without internal_addr")
-		serverRow(t, w.cfg, name, there, db.Release, time.Hour)
-		refused("server_name")
-
-		// These two do not go away by waiting.
-		setWait(t, time.Hour)
-		serverRow(t, w.cfg, "other", there, db.Release+2, time.Hour)
-		refused("release 3")
+			// These two do not go away by waiting.
+			setWait(t, time.Hour)
+			serverRow(t, w.cfg, "other", there, db.Release+2, time.Hour)
+			refused("release 3")
+		}
 
 		w.cfg.InternalAddr = ""
 		var repo format.RowID
@@ -200,6 +225,7 @@ func TestRefusedStart(t *testing.T) {
 		later := filepath.Join(w.cfg.DataDir, "git", repo.String(), strconv.FormatInt(epoch+1, 10))
 		must(t, os.MkdirAll(later, 0o700))
 		refused("tal db restored")
+		execute(t, w.cfg, `UPDATE schema_migrations SET version = $1 WHERE version = 1`, version)
 		d, err := db.Open(ctx, w.cfg.DSN())
 		must(t, err)
 		defer d.Close()
@@ -244,6 +270,19 @@ func TestStartAlongside(t *testing.T) {
 		w.cfg.InternalAddr = ""
 		serverRow(t, w.cfg, "other", "", db.Release, 1500*time.Millisecond)
 		starts("after waiting for the lease to end", 20*time.Second)
+		// The own row is of a process that is dead, whatever its release was.
+		setWait(t, 0)
+		serverRow(t, w.cfg, name, "", db.Release+2, time.Hour)
+		starts("a restart over the own row of another release", 10*time.Second)
+		// The lease of another row is read only where there can be several servers.
+		if !onPostgres(w.cfg) {
+			serverRow(t, w.cfg, "other", "", db.Release, time.Hour)
+			starts("beside the row of another name", 10*time.Second)
+			serverRow(t, w.cfg, name, there, db.Release, time.Hour)
+			starts("beside the own name at another address", 10*time.Second)
+			serverRow(t, w.cfg, "other", "", db.Release+2, time.Hour)
+			starts("beside the row of a later release", 10*time.Second)
+		}
 	})
 }
 
@@ -321,20 +360,28 @@ func TestRestoreOnOneServer(t *testing.T) {
 			t.Fatal("the removal did not run again")
 		}
 		execute(t, w.cfg, `UPDATE removals SET phase = 'rewrite'`)
-		for _, left := range []time.Duration{time.Hour, -time.Minute} { // it runs; the database was away
+		// Another server runs, or the database was away. SQLite has one server, so
+		// there such a row says nothing.
+		want := "rewrite"
+		if !onPostgres(w.cfg) {
+			want = "scan"
+		}
+		for _, left := range []time.Duration{time.Hour, -time.Minute} {
+			execute(t, w.cfg, `UPDATE removals SET phase = 'rewrite'`)
 			serverRow(t, w.cfg, "a", there, db.Release, left)
 			enter()
-			if phase() != "rewrite" {
-				t.Fatal("a running removal was reset, lease left", left)
+			if got := phase(); got != want {
+				t.Fatal("lease left", left, "phase", got, "want", want)
 			}
 		}
+		execute(t, w.cfg, `UPDATE removals SET phase = 'rewrite'`)
 		serverRow(t, w.cfg, "a", there, db.Release, -6*time.Minute)
 		enter()
 		if phase() != "scan" {
 			t.Error("after a server that is long gone the removal did not run again")
 		}
 
-		if !strings.HasPrefix(w.cfg.Database, "postgres") {
+		if !onPostgres(w.cfg) {
 			return // several servers need PostgreSQL
 		}
 		// Two servers start at once on a database from before the removal.
@@ -367,6 +414,72 @@ func TestRestoreOnOneServer(t *testing.T) {
 		logged := out.b.String()
 		if strings.Count(logged, "it runs again") != 1 || strings.Count(logged, "removals are left") != 1 {
 			t.Error("the removal did not run exactly once:", logged)
+		}
+	})
+}
+
+type writerFunc func([]byte)
+
+func (f writerFunc) Write(p []byte) (int, error) { f(p); return len(p), nil }
+
+// heard logs into f when a line holds msg.
+func heard(msg string, f func()) *slog.Logger {
+	return slog.New(slog.NewTextHandler(writerFunc(func(p []byte) {
+		if bytes.Contains(p, []byte(msg)) {
+			f()
+		}
+	}), nil))
+}
+
+// A signal ends a start that waits, and that is no failure.
+func TestStopWhileWaiting(t *testing.T) {
+	each(t, func(t *testing.T, w world) {
+		if !onPostgres(w.cfg) {
+			return // a start waits only for another server
+		}
+		withRepo(t, w)
+		setWait(t, 20*time.Second)
+		serverRow(t, w.cfg, "other", "", db.Release, time.Hour)
+		run, stop := context.WithCancel(ctx)
+		defer stop()
+		if err := Run(run, w.cfg, heard("waiting for another server", stop), nil); err != nil {
+			t.Error(err)
+		}
+	})
+}
+
+// A start that another one holds up says so.
+func TestWaitForStartLockIsLogged(t *testing.T) {
+	each(t, func(t *testing.T, w world) {
+		if !onPostgres(w.cfg) {
+			return // the lock of data_dir
+		}
+		old := lockSlow
+		lockSlow = 100 * time.Millisecond
+		defer func() { lockSlow = old }()
+		key, err := checkKeys(w.cfg.DataDir)
+		must(t, err)
+		d, err := db.Open(ctx, w.cfg.DSN())
+		must(t, err)
+		defer d.Close()
+		other, err := d.Write.Conn(ctx)
+		must(t, err)
+		defer other.Close()
+		_, err = other.ExecContext(ctx, `SELECT pg_advisory_lock($1)`, startLock)
+		must(t, err)
+		unlock := sync.OnceFunc(func() {
+			if _, err := other.ExecContext(ctx, `SELECT pg_advisory_unlock($1)`, startLock); err != nil {
+				t.Error(err)
+			}
+		})
+		defer time.AfterFunc(10*time.Second, unlock).Stop() // without the line
+		var told atomic.Bool
+		must(t, enterAs(t, w.cfg, "", nameOf(t, w.cfg), key, heard("waiting for the start of another server", func() {
+			told.Store(true)
+			unlock()
+		})))
+		if !told.Load() {
+			t.Error("nothing was said about the wait")
 		}
 	})
 }

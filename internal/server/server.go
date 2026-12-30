@@ -92,6 +92,9 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger, listening func(net.
 	}
 	access.Host, access.AnonymousRead = cfg.Host(), cfg.AnonymousRead
 	if err := s.enter(ctx, name, key); err != nil {
+		if errors.Is(err, context.Canceled) && ctx.Err() != nil {
+			return nil // a signal while the start waited
+		}
 		return err
 	}
 	st := s.store
