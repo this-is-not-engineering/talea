@@ -77,7 +77,7 @@ Found while the code was written, from 2026-12-29 on. Each line is a place where
 | `removal.md`, "Step 3: the block" | A merge during a block answers 503 without the id of the removal. | Open, low |
 | `removal.md`, "Step 4: the scan" | The name of an empty directory is not found. | As the design says now. Open, low |
 | `removal.md`, "Operations", `files` without `rev` | A version that comes after the plan stays if another path has the same bytes, also when it holds a new secret. A literal removes such a text. | As the design says now. Open, low |
-| `removal.md`, "Tests that prove it" | Tests 2 and 16 and parts of 4, 5, 8, 11, 12 and 14 are not written; see the end of that file. | Open, before first use |
+| `removal.md`, "Tests that prove it" | Parts of tests 4, 5, 8, 11, 12 and 14 are not written, and tests 2 and 16 did not run as written; see the end of that file. | Open, before first use |
 | `events.md`, "Phase B: one run" | `problem` is cut to 4 KiB, so after a removal `follow_get` cannot list every ref that needs `overwrite`. | As the design says now. Open, medium |
 | `events.md`, "Phase B: one run" | LFS objects are uploaded one at a time. A ref that is held back still uses up its `overwrite`. For each such ref the history is read again. | As the design says now. Open, low |
 | `events.md`, "Phase B: one run" | After a removal the mirror cannot name a deleted branch whose name held the text. It stays on the forge until a person deletes it there. | As the design says now. Open, low |
