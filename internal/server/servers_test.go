@@ -754,15 +754,31 @@ func TestFindAndClaim(t *testing.T) {
 		old := nextWait
 		nextWait = 100 * time.Millisecond
 		defer func() { nextWait = old }()
-		if _, err := h.next(ctx, repo, home); err != store.ErrNotHome {
+		if _, err := h.next(ctx, repo, home, 0); err != store.ErrNotHome {
 			t.Error("next without a change:", err)
 		}
+		// Unless the try did not reach it: then it answers again, after a pause.
+		nextWait = 10 * time.Second
+		const pause = 700 * time.Millisecond
+		began := time.Now()
+		same, err := h.next(ctx, repo, home, pause)
+		if err != nil || same != home || time.Since(began) < pause {
+			t.Error("next after a broken connection:", same, err, time.Since(began))
+		}
+		// Not once its lease has ended.
+		execute(t, w.cfg, `UPDATE servers SET lease_until = 0 WHERE name = 'a'`)
+		nextWait = 100 * time.Millisecond
+		if _, err := h.next(ctx, repo, home, time.Nanosecond); err != store.ErrNotHome {
+			t.Error("next with a home that is not live:", err)
+		}
+		must(t, s.renew(ctx))
+		late(s) // the lapse was a break, after which nothing is claimed
 		nextWait = 10 * time.Second
 		b := serverRow(t, w.cfg, "b", "b.example.com:7443", db.Release, time.Hour)
 		defer time.AfterFunc(300*time.Millisecond, func() {
 			execute(t, w.cfg, `UPDATE homes SET server_id = $1, epoch = epoch + 1`, b[:])
 		}).Stop()
-		moved, err := h.next(ctx, repo, home)
+		moved, err := h.next(ctx, repo, home, 0)
 		if err != nil || moved.Server != b || moved.Epoch != home.Epoch+1 {
 			t.Error("next:", moved, err)
 		}
@@ -772,15 +788,15 @@ func TestFindAndClaim(t *testing.T) {
 		defer time.AfterFunc(700*time.Millisecond, func() {
 			execute(t, w.cfg, `ALTER TABLE homes_away RENAME TO homes`)
 		}).Stop()
-		if back, err := h.next(ctx, repo, home); err != nil || back.Server != b {
+		if back, err := h.next(ctx, repo, home, 0); err != nil || back.Server != b {
 			t.Error("next after an error:", back, err)
 		}
-		if _, err := h.next(ctx, format.RowID{9}, home); !errors.Is(err, access.ErrNotFound) {
+		if _, err := h.next(ctx, format.RowID{9}, home, 0); !errors.Is(err, access.ErrNotFound) {
 			t.Error("next of no repository:", err)
 		}
 		// Its own time ends during a query.
 		nextWait = time.Nanosecond
-		if _, err := h.next(ctx, repo, moved); err != store.ErrNotHome {
+		if _, err := h.next(ctx, repo, moved, 0); err != store.ErrNotHome {
 			t.Error("next with no time:", err)
 		}
 

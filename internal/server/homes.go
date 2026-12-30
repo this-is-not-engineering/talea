@@ -106,8 +106,11 @@ func (h homes) find(ctx context.Context, repo format.RowID) (store.Home, error) 
 }
 
 // next waits, after tried did not answer as the home, for another server or
-// epoch. When its time is over it says ErrNotHome, whatever it saw last.
-func (h homes) next(ctx context.Context, repo format.RowID, tried store.Home) (store.Home, error) {
+// epoch. With again > 0, tried itself answers too once that long has passed and it
+// is still live: a connection to it may only have broken. When the time is over,
+// next says ErrNotHome, whatever it saw last.
+func (h homes) next(ctx context.Context, repo format.RowID, tried store.Home, again time.Duration) (store.Home, error) {
+	began := time.Now()
 	ctx, cancel := context.WithTimeout(ctx, nextWait)
 	defer cancel()
 	for {
@@ -115,7 +118,8 @@ func (h homes) next(ctx context.Context, repo format.RowID, tried store.Home) (s
 		switch {
 		case errors.Is(err, access.ErrNotFound):
 			return home, err
-		case err == nil && home.Live && (home.Server != tried.Server || home.Epoch != tried.Epoch):
+		case err == nil && home.Live && (home.Server != tried.Server || home.Epoch != tried.Epoch ||
+			again > 0 && time.Since(began) >= again):
 			return home, nil
 		}
 		// Any other error may pass: the database was away, or no server has space.
