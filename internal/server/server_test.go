@@ -30,9 +30,8 @@ func TestMain(m *testing.M) {
 	if gitcopy.IsHook(os.Args[0]) {
 		os.Exit(gitcopy.RunHook(os.Args[0], os.Stdin, os.Stdout, os.Stderr))
 	}
-	// The disk of the machine says nothing about the tests. TestFullDisk tests
-	// the rule.
-	homeShare = 0
+	// These tests run on any disk, child servers too. TestFullDisk sets its own.
+	homeShare, gitcopy.LeastFreeImport = 0, 0
 	if config := os.Getenv("TAL_TEST_SERVE"); config != "" {
 		serveChild(config)
 	}

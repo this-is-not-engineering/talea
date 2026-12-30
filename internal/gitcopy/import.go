@@ -45,10 +45,12 @@ var (
 	diskShare       = freeShare
 	movesAtOnce     = 1000
 	importCA        = "" // a certificate that git trusts besides those of the machine
+	// Of the disk. Exported for the tests of package server, which run whole
+	// servers on any disk.
+	LeastFreeImport = 0.10
 )
 
 const (
-	leastFreeImport = 0.10 // of the disk
 	maxRefList      = 64 << 20
 	maxListed       = 1000 // entries of a list of the report
 	maxProblemText  = 4 << 10
@@ -441,8 +443,8 @@ func (x *importRun) diskFree() error {
 	if err != nil {
 		return unavailable(err)
 	}
-	if share < leastFreeImport {
-		return failure("disk", "less than %d %% of the disk is free", int(leastFreeImport*100))
+	if share < LeastFreeImport {
+		return failure("disk", "less than %d %% of the disk is free", int(LeastFreeImport*100))
 	}
 	return nil
 }
