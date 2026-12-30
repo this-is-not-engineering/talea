@@ -393,6 +393,7 @@ type FollowRow struct {
 	Problem   []byte
 	// Direction out: the forge has every move up to this one.
 	PushedMove int64
+	LastTryAt  int64 // when the run before this one began; 0: none did
 }
 
 // FollowRow reads the row of a repository for its job. nil: there is none.
@@ -402,8 +403,8 @@ func (s *Store) FollowRow(ctx context.Context, repo format.RowID) (*FollowRow, e
 	var skipped string
 	var lastOK sql.NullInt64
 	err := s.db.Read.QueryRowContext(ctx, `SELECT direction, url, credential, principal_id, state, skipped, last_ok_at,
-		failures, created_at, problem, pushed_move FROM follows WHERE repo_id=$1`, repo[:]).Scan(&r.Direction, &r.URL, &r.sealed,
-		&principal, &r.State, &skipped, &lastOK, &r.Failures, &r.CreatedAt, &r.Problem, &r.PushedMove)
+		failures, created_at, problem, pushed_move, last_try_at FROM follows WHERE repo_id=$1`, repo[:]).Scan(&r.Direction, &r.URL, &r.sealed,
+		&principal, &r.State, &skipped, &lastOK, &r.Failures, &r.CreatedAt, &r.Problem, &r.PushedMove, &r.LastTryAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}

@@ -158,6 +158,7 @@ type MirrorRef struct {
 	Known  bool            // false: the changeset of Expect is gone
 	Want   string          // after the last one
 	Given  map[string]bool // every value that a move gave it
+	At     int64           // when the last one was made
 }
 
 // MirrorMoves gives the refs that moved after the move number after, up to upTo:
@@ -178,7 +179,8 @@ func (s *Store) MirrorMoves(ctx context.Context, repo format.RowID, after int64)
 		return each(ctx, tx, func(rows *sql.Rows) error {
 			var name string
 			var oldID, newID, oldGit, newGit []byte
-			if err := rows.Scan(&name, &oldID, &newID, &oldGit, &newGit); err != nil {
+			var made int64
+			if err := rows.Scan(&name, &oldID, &newID, &oldGit, &newGit, &made); err != nil {
 				return err
 			}
 			hexOf := func(git []byte) string {
@@ -192,12 +194,12 @@ func (s *Store) MirrorMoves(ctx context.Context, repo format.RowID, after int64)
 				m = &MirrorRef{Ref: name, Expect: hexOf(oldGit), Known: oldID == nil || oldGit != nil, Given: map[string]bool{}}
 				at[name], refs = m, append(refs, m)
 			}
-			m.Want = hexOf(newGit)
+			m.Want, m.At = hexOf(newGit), made
 			m.Given[m.Want] = true
 			return nil
 		}, `SELECT m.ref, m.old_id, m.new_id,
 			CASE WHEN m.old_tag_id IS NULL THEN oc.git_id ELSE ot.git_id END,
-			CASE WHEN m.new_tag_id IS NULL THEN nc.git_id ELSE nt.git_id END
+			CASE WHEN m.new_tag_id IS NULL THEN nc.git_id ELSE nt.git_id END, m.created_at
 			FROM ref_moves m
 			LEFT JOIN changesets oc ON oc.pool_id=$4 AND oc.changeset_id=m.old_id
 			LEFT JOIN tags ot ON ot.pool_id=$4 AND ot.tag_id=m.old_tag_id
