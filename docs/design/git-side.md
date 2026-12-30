@@ -134,6 +134,8 @@ SELECT i.id FROM ids i WHERE EXISTS (
 
 `ids` is `unnest($4::bytea[])` on PostgreSQL. On SQLite it is `SELECT unhex(value) FROM json_each($4)`, marked `MATERIALIZED`.
 
+On PostgreSQL the query inside each `EXISTS` ends in `OFFSET 0`, so that it is a look-up for one id. Without it the planner hashed the whole pool for many ids, with a join that grows with its square (`pool_id` has no statistics, `storage.md`). For 1,003 ids in a pool of 3,000 changesets the query took 0.9 s, and 5 ms with it, on 2026-12-30.
+
 **Why this is exact.** Every file and directory of a commit was written by that commit or by one below it on its line of first parents. If a ref reaches the commit, it reaches the writer too.
 
 **After a force push** or the deletion of a branch, every commit that no ref reaches any more is a draft here for 14 days (`storage.md`). So a partial clone of the old branch still loads its files in that time.

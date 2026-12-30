@@ -161,7 +161,7 @@ The id depends on parent, paths, contents, modes, message, account and time. So:
 - **Across a fork.** There is no `source_repo` here: `parent_id`, `replaces` and `from.rev` are read in this repository, so a fork builds on its own ids. A change crosses a fork with `changeset_combine` or `land` ([merging.md](merging.md)).
 - **`replaces`** makes the new changeset the next version of the same change. If that change has landed, the answer is `conflict`, reason `landed`, with `landed_id`: start from the branch. If two callers replace one draft at the same time, both succeed and get two version numbers.
 
-A repository in mode `following` accepts drafts. One in mode `archived` answers `denied`. While a removal runs, creates go on, and a commit may get a new git id afterwards. Only in its short phase `hold` a create on a parent that waits for its new git id answers `unavailable` ([removal.md](removal.md)).
+A repository in mode `following` accepts drafts. One in mode `archived` answers `denied`. While a removal runs, creates go on, and a commit may get a new git id afterwards. Only in its phase `hold` a create on a parent that waits for its new git id answers `unavailable`. The phase is short, except after a push took a new git id ([removal.md](removal.md)).
 
 ### Errors
 
