@@ -269,6 +269,12 @@ func (s *Store) search(ctx context.Context, j *job, since int64) error {
 		}
 		j.whole = true
 	}
+	// The plan has shown what the scan takes; later only some versions go.
+	if j.phase != "scan" {
+		if whole, err = lateVersions(ctx, s.db.Read, j, whole); err != nil {
+			return err
+		}
+	}
 	for _, id := range whole {
 		if err := add("content", id); err != nil {
 			return err
@@ -288,6 +294,32 @@ func (s *Store) search(ctx context.Context, j *job, since int64) error {
 		})
 	}
 	return nil
+}
+
+// lateVersions keeps, of the contents that came to an erased path after the
+// plan, those that the removal takes. One that a file which stays has too is
+// left: that file would go with it, and a rewritten changeset with it gets no
+// new form again. The empty one holds no text.
+func lateVersions(ctx context.Context, q querier, j *job, ids []format.ID) (out []format.ID, err error) {
+	for _, id := range ids {
+		if id == sha256.Sum256(nil) {
+			continue
+		}
+		stays := false
+		err := each(ctx, q, func(rows *sql.Rows) error {
+			var path []byte
+			err := rows.Scan(&path)
+			stays = stays || !j.req.erasesPath(path)
+			return err
+		}, `SELECT path FROM changeset_files WHERE pool_id=$1 AND content_id=$2`, j.pool[:], id[:])
+		if err != nil {
+			return nil, err
+		}
+		if !stays {
+			out = append(out, id)
+		}
+	}
+	return out, nil
 }
 
 type node struct {
@@ -373,6 +405,13 @@ func (s *Store) targetSet(ctx context.Context, q querier, removal format.RowID) 
 		out[t.kind][t.id] = t.replacement
 	}
 	return out, all, err
+}
+
+// removes says whether the content is one that no new copy may have.
+func (t targetSet) removes(id format.ID) bool {
+	_, content := t["content"][id]
+	_, object := t["lfs"][id]
+	return content || object
 }
 
 func (t targetSet) name(part []byte) ([]byte, bool) {

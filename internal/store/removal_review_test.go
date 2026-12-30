@@ -414,3 +414,58 @@ func TestRemovalWarnsOfEmptyContent(t *testing.T) {
 		}
 	})
 }
+
+// A late version of an erased path that a rewritten changeset holds at another
+// path is left: that changeset gets no new form again, and the copy would keep
+// the content.
+func TestRemovalLateVersionAtAnotherPath(t *testing.T) {
+	eachStore(t, func(t *testing.T, s *Store) {
+		repo, id, _ := removalOf(t, s, map[string]string{"env": "K=1", "env.example": "K="},
+			RemovalCreateInput{Files: []RemovalFile{{Path: "env"}}})
+		other := commit(t, s, repo, "not affected", map[string]string{"o": "o"})
+		atSwitch(t, s, id, func() {
+			commit(t, s, repo, "late", map[string]string{"env": "K="}, other)
+		})
+		if n := one[int](t, s, `SELECT count(*) FROM removal_targets WHERE removal_id=$1 AND kind='content'`, id[:]); n != 1 {
+			t.Errorf("%d targets, want the first version only", n)
+		}
+		if n := stillThere(t, s, id); n != 0 {
+			t.Error(n, "files still have a removed content")
+		}
+	})
+}
+
+// After the plan, a draft that gives an erased path the bytes of another file,
+// or no bytes, does not take that file or every empty file with it.
+func TestRemovalDraftAtErasedPath(t *testing.T) {
+	eachStore(t, func(t *testing.T, s *Store) {
+		repo, id, tip := removalOf(t, s, map[string]string{"env": "K=1", "LICENSE": "MIT"},
+			RemovalCreateInput{Files: []RemovalFile{{Path: "env"}}})
+		must(t, s.RemovalScan(ctx, id, nil))
+		commit(t, s, repo, "copy", map[string]string{"env": "MIT"}, tip)
+		commit(t, s, repo, "emptied", map[string]string{"env": ""}, tip)
+		startNow(t, s, id)
+		must(t, s.RemovalRewrite(ctx, id))
+		must(t, s.RemovalSwitch(ctx, id, nil))
+		if n := one[int](t, s, `SELECT count(*) FROM removal_targets WHERE removal_id=$1 AND kind='content'`, id[:]); n != 1 {
+			t.Errorf("%d targets, want the version of the plan only", n)
+		}
+	})
+}
+
+// A masked file that would be a content which is removed whole is erased whole:
+// else the new copy has a removed object for ever.
+func TestRemovalMaskEqualsErased(t *testing.T) {
+	eachStore(t, func(t *testing.T, s *Store) {
+		in := theText
+		in.Files = []RemovalFile{{Path: "env"}}
+		_, id, _ := removalOf(t, s, map[string]string{"env": "K=***REMOVED***", "s": "K=" + shortSecret}, in)
+		must(t, s.RemovalScan(ctx, id, nil))
+		startNow(t, s, id)
+		must(t, s.RemovalRewrite(ctx, id))
+		must(t, s.RemovalSwitch(ctx, id, nil))
+		if n := stillThere(t, s, id); n != 0 {
+			t.Error(n, "files have a removed content")
+		}
+	})
+}

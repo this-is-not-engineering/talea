@@ -394,6 +394,7 @@ func (s *Store) unswitched(ctx context.Context, tx *sql.Tx, j *job, since int64)
 		}
 	}
 	unseen := map[format.ID]Content{}
+	var late []format.ID // at an erased path
 	err = each(ctx, tx, func(rows *sql.Rows) error {
 		var id, path []byte
 		var name sql.NullString
@@ -411,7 +412,10 @@ func (s *Store) unswitched(ctx context.Context, tx *sql.Tx, j *job, since int64)
 		c := Content{ID: format.ID(id), name: name.String, Size: size.Int64, pool: j.pool}
 		to := targets["content"][c.ID]
 		// A target that the round gave no new value stays as it is.
-		found = found || to != nil || j.req.erasesPath(path) && !made[c.ID]
+		found = found || to != nil
+		if j.req.erasesPath(path) && !made[c.ID] {
+			late = append(late, c.ID)
+		}
 		if at.Int64 >= since && !j.seen[c.ID] {
 			unseen[c.ID] = c
 		}
@@ -422,8 +426,16 @@ func (s *Store) unswitched(ctx context.Context, tx *sql.Tx, j *job, since int64)
 		WHERE s.pool_id=$1 AND s.created_at>=$2
 		AND NOT EXISTS (SELECT 1 FROM removal_rewrites x WHERE x.removal_id=$3 AND x.object_id=s.changeset_id)`,
 		j.pool[:], since, j.id[:])
-	if err != nil || len(j.ns) == 0 {
-		return found, err
+	if err != nil {
+		return false, err
+	}
+	// As the search takes them: else the round finds nothing to do.
+	if late, err = lateVersions(ctx, tx, j, late); err != nil {
+		return false, err
+	}
+	found = found || len(late) > 0
+	if len(j.ns) == 0 {
+		return found, nil
 	}
 	for _, c := range unseen {
 		if found {

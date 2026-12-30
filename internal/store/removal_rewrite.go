@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
 	"errors"
@@ -110,6 +111,9 @@ func (s *Store) replacements(ctx context.Context, j *job) (targetSet, error) {
 				b = []byte(wholeToken(newToken()))
 			} else if b = j.ns.replace(old); bytes.Equal(b, old) {
 				continue // nothing to mask: an old target of another block
+			} else if targets.removes(sha256.Sum256(b)) {
+				// The masked file would bring back a content that goes.
+				b = []byte(wholeToken(newToken()))
 			}
 			if content, err = s.writeFile(j.pool, bytes.NewReader(b), int64(len(b))); err != nil {
 				return nil, disk(err)
