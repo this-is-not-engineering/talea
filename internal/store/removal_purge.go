@@ -569,10 +569,13 @@ func (s *Store) RemovalPurge(ctx context.Context, id format.RowID) error {
 		return err
 	}
 	// A new message may hold a text that a later removal takes out, and the block
-	// list stays: after the switch nothing reads it.
+	// list stays: after the switch nothing reads it. The request holds the texts
+	// themselves, so it goes before forget. All that needs it is done: a run
+	// after a crash finds no literal and has nothing left to exchange.
 	if err := s.update(ctx, func(tx *sql.Tx) error {
 		for _, stmt := range []string{`UPDATE removal_targets SET replacement=NULL WHERE removal_id=$1 AND kind IN ('tail','tag')`,
-			`DELETE FROM removal_rewrites WHERE removal_id=$1`} {
+			`DELETE FROM removal_rewrites WHERE removal_id=$1`,
+			`UPDATE removals SET request=NULL WHERE removal_id=$1`} {
 			if _, err := tx.ExecContext(ctx, stmt, id[:]); err != nil {
 				return err
 			}
