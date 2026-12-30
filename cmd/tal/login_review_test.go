@@ -11,6 +11,9 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/coreos/go-oidc/v3/oidc"
+	"github.com/this-is-not-engineering/talea/internal/taltest"
 )
 
 // A host is the same however it is written: git asks with the name of its remote.
@@ -84,5 +87,50 @@ func TestSignInAfterTheIssuerChanged(t *testing.T) {
 	_, err = c.signIn(context.Background(), "https://127.0.0.1:1/old", true, false)
 	if err == nil || !strings.Contains(err.Error(), "choose with --issuer") {
 		t.Error("another issuer than the named one:", err)
+	}
+}
+
+// A sign-in that tal starts by itself does not change the account: an operator
+// who replaces the issuer would else move the next command to a new one.
+func TestSignInAgainKeepsTheAccount(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("a fake secret-tool and /dev/ptmx")
+	}
+	idp := taltest.NewIssuer(t)
+	idp.SetPerson(map[string]any{"sub": "1"})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/sign_in" {
+			io.WriteString(w, `{"issuers":[{"url":"`+idp.URL+`","client_id":"tal"}]}`)
+			return
+		}
+		io.WriteString(w, `{"token":"y","id":"j","account":"ana-2"}`)
+	}))
+	defer server.Close()
+	bin := t.TempDir()
+	stored := filepath.Join(bin, "stored")
+	entry := base64.StdEncoding.EncodeToString([]byte(`{"token":"x","id":"i","account":"ana","issuer":"https://127.0.0.1:1/old"}`))
+	must(t, os.WriteFile(filepath.Join(bin, "secret-tool"),
+		[]byte("#!/bin/sh\nif [ $1 = store ]; then cat >'"+stored+"'; else echo "+entry+"; fi\n"), 0o700))
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("TAL_SERVER", server.URL)
+	t.Setenv("TAL_TOKEN", "")
+	t.Setenv("DISPLAY", "") // the device flow
+	t.Setenv("WAYLAND_DISPLAY", "")
+	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(bin, "gitconfig"))
+	pty, err := os.OpenFile("/dev/ptmx", os.O_RDWR, 0)
+	must(t, err)
+	defer pty.Close()
+	stdin, stderr := os.Stdin, os.Stderr
+	defer func() { os.Stdin, os.Stderr = stdin, stderr }()
+	os.Stdin, os.Stderr = pty, pty
+
+	c, err := newClient()
+	must(t, err)
+	err = c.signInAgain(oidc.ClientContext(context.Background(), &http.Client{Transport: idp.Transport()}))
+	if err == nil || !strings.Contains(err.Error(), "account ana-2, not of ana ") {
+		t.Error("another account is taken:", err)
+	}
+	if _, err := os.Stat(stored); err == nil || c.token != "x" {
+		t.Error("the sign-in of ana is replaced")
 	}
 }

@@ -198,6 +198,10 @@ func (c *client) signIn(ctx context.Context, issuer string, named, device bool) 
 	if _, err := c.call(ctx, "token_exchange", access.ExchangeInput{Token: idToken, Label: "tal login"}, &made); err != nil {
 		return k, err
 	}
+	if c.account != "" && made.Account != c.account {
+		return k, fmt.Errorf("the sign-in at %s is of the account %s, not of %s as before, so nothing is kept: "+
+			"run tal login if you want %s", chosen.URL, made.Account, c.account, made.Account)
+	}
 	k = kept{made.Token, made.ID, made.Account, chosen.URL}
 	b, err := json.Marshal(k)
 	if err != nil {
