@@ -72,6 +72,43 @@ func removalBaseLost(t *testing.T, inBucket bool) {
 	})
 }
 
+// The same, when only a fork has the text: the base does not change, and its new
+// copy must not borrow from the missing directory.
+func TestRemovalBaseLostWithoutTheText(t *testing.T) {
+	eachServed(t, func(t *testing.T, e *served) {
+		const secret = "leaked-0123456789-abcdefgh"
+		app := e.repo("ana/app")
+		clean := e.commit(app, "clean", map[string]string{"f": "1\n"})
+		e.set(app, "refs/heads/main", format.ID{}, clean)
+		fork, err := e.s.RepoFork(bg, e.ana, e.server, store.RepoForkInput{Repo: "ana/app", To: "ana/fork"})
+		e.must(err)
+		e.forkJobs("base", "git_copy")
+		e.set(fork.ID, "refs/heads/main", clean, e.commit(fork.ID, "secret", map[string]string{"s.env": "S=" + secret}, clean))
+		pool, err := e.c.pool(bg, app)
+		e.must(err)
+		b, _, err := e.s.BaseOf(bg, pool, format.RowID{})
+		e.must(err)
+		if b == nil {
+			t.Fatal("no base")
+		}
+		// As after a restore: the rows are there and git/ is not. The fork gets a
+		// complete copy when it is asked for.
+		e.must(os.RemoveAll(filepath.Join(e.data, "git")))
+		e.must(e.c.Hooks())
+		trimmed(t, t.TempDir(), "clone", "--quiet", e.url("ana/fork"), "was")
+
+		id := e.block(secret)
+		e.startRemoval(id)
+		e.removalJobs()
+		e.removalDone(id)
+		dir := t.TempDir()
+		trimmed(t, dir, "clone", "--quiet", e.url("ana/fork"), "now")
+		if log := trimmed(t, dir+"/now", "log", "--all", "-p"); strings.Contains(log, secret) || !strings.Contains(log, "secret") {
+			t.Error("the clone of the fork:", log)
+		}
+	})
+}
+
 func fakeBucket(e *served, fake *taltest.S3) *store.Bucket {
 	e.t.Helper()
 	cfg, err := store.ParseContents([]byte(fake.Contents("main")))
