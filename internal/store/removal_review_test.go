@@ -1,10 +1,15 @@
 package store
 
 import (
+	"bytes"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -13,6 +18,7 @@ import (
 	"github.com/this-is-not-engineering/talea/internal/db"
 	"github.com/this-is-not-engineering/talea/internal/fault"
 	"github.com/this-is-not-engineering/talea/internal/format"
+	"github.com/this-is-not-engineering/talea/internal/taltest"
 )
 
 // shortSecret has no fingerprint: it is under 20 bytes.
@@ -580,6 +586,38 @@ func TestRemovalKeepsDrafts(t *testing.T) {
 		expire()
 		if drafts() != 0 {
 			t.Error("the draft did not expire after the removal")
+		}
+	})
+}
+
+// The request holds the text itself. After the end the file of the database has
+// it in no form, also not in a page that is free.
+func TestRemovalLeavesNoRequestInTheFile(t *testing.T) {
+	quick(t)
+	taltest.EachDB(t, func(t *testing.T, dsn string) {
+		d, err := db.Open(ctx, dsn)
+		must(t, err)
+		defer d.Close()
+		if d.Postgres() {
+			t.Skip("PostgreSQL has no VACUUM of ours")
+		}
+		s := New(d, t.TempDir())
+		exec(t, s, `INSERT INTO principals (principal_id, kind, name, display, created_at) VALUES ($1,'person','ana','',0)`, ana.Principal[:])
+		repo := appRepo(t, s)
+		serverAdminAccount(t, s, ana)
+		text := strings.Repeat("a long key ", 1000)
+		move(t, s, repo, "refs/heads/main", commit(t, s, repo, "used "+text, map[string]string{"a": "a"}))
+		removed(t, s, repo, text)
+		for _, file := range []string{dsn, dsn + "-wal"} {
+			b, err := os.ReadFile(file)
+			if err != nil && !errors.Is(err, fs.ErrNotExist) {
+				t.Fatal(err)
+			}
+			for _, form := range []string{text, base64.StdEncoding.EncodeToString([]byte(text))} {
+				if bytes.Contains(b, []byte(form[:300])) {
+					t.Error(filepath.Base(file), "still holds the text")
+				}
+			}
 		}
 	})
 }

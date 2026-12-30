@@ -124,7 +124,7 @@ CREATE TABLE erased (
 ) /*sqlite STRICT */;
 ```
 
-`request` holds the literal in clear text while the removal runs. That is no loss: until the end, the same database or store holds the secret itself. The job needs the text again after a crash. It is set to NULL in the transaction that sets `done` or `cancelled`. Targets, prints and retired ids stay after `done`, because they keep the text out. When a pool is split later, the new pool gets copies of them (`storage.md`).
+`request` holds the literal in clear text while the removal runs. That is no loss: until the end, the same database or store holds the secret itself. The job needs the text again after a crash. It is set to NULL at the end of the purge, before `VACUUM`, or in the transaction that sets `cancelled`. Targets, prints and retired ids stay after `done`, because they keep the text out. When a pool is split later, the new pool gets copies of them (`storage.md`).
 
 After a second removal an old id still leads to the present one, because `native_id` never changes.
 
@@ -332,10 +332,10 @@ Git is open again. The tools show the masked text since the switch. Between `swi
 1. Delete the rows in `uploads`, `lfs_objects` and `lfs_pointers` that name a removed content or LFS object. They would keep it. Delete the new contents that nothing uses.
 2. Delete the old git directories, those moved aside included, the old base, and all old snapshots with their files. Delete the rows of contents and trees that nothing names now, and the files of these contents, in object storage with all their versions. This does not wait 14 days as the collector does.
 3. A content that the collector dropped earlier has no row, so the scan did not see it, but its file is still there: it waits for a job `unlink`, or in object storage it is an old version. Delete at once, with all versions, those that hold a literal or are a target. With `files` without `rev` delete all of them, because such a file need not hold a literal. Then a backup from before their collection cannot get them back. Every other dropped file keeps its 14 days. Wait until every waiting `split_pool` job of the pool has deleted its half-filled new pool.
-4. Exchange the literals and the old git ids in the text columns. The number of an event stays. Git is open again, so a row is written only if it still has the value that was read. Otherwise the column is read again. After five tries the step gives `unavailable`, and the job tries again. Delete the rows of `removal_rewrites`, and empty the new tails in `removal_targets`: one can hold a text that a later removal takes out.
+4. Exchange the literals and the old git ids in the text columns. The number of an event stays. Git is open again, so a row is written only if it still has the value that was read. Otherwise the column is read again. After five tries the step gives `unavailable`, and the job tries again. Delete the rows of `removal_rewrites`, and empty the new tails in `removal_targets`: one can hold a text that a later removal takes out. In the same transaction set `request` to NULL: it holds the literals, and after `VACUUM` they would stay in the file.
 5. SQLite: `VACUUM`, then `PRAGMA wal_checkpoint(TRUNCATE)`. Without it the deleted text stayed in the file, also with `secure_delete=on` `[P]`. The checkpoint gives no error when a reader is active: the first number in its row is then 1, and the text is still in the WAL. Repeat it until the number is 0 `[P]`. PostgreSQL: see "Snapshots, backups and restore".
 6. Take a new snapshot of each copy.
-7. Set `request` to NULL, `state = 'done'`. Append the event.
+7. Set `state = 'done'`. Append the event.
 
 One day later a job deletes the prefix of the old removal number again, because a slow snapshot may still have been on its way (`servers.md`). Every server empties its caches of trees and files within a minute after it sees the new number. A file without a row that a crash left behind goes with the weekly sweep.
 
