@@ -17,7 +17,7 @@ import (
 // The two tests of quality.md, "Packages and the order of work".
 
 // packages is the order: a package imports only those above it.
-var packages = []string{"format", "fault", "db", "access", "store", "read", "gitcopy", "merge", "api", "server", "internalpb"}
+var packages = []string{"internalpb", "format", "fault", "db", "access", "store", "read", "gitcopy", "merge", "api", "server"}
 
 func TestPackageOrder(t *testing.T) {
 	list := exec.Command("go", "list", "-deps", "-f", `{{.ImportPath}}{{range .Imports}} {{.}}{{end}}`, "./...")

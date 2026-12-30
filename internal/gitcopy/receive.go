@@ -52,9 +52,9 @@ type receiver struct {
 
 // pushCommand is one ref of a push, as the client and git write it.
 type pushCommand struct {
-	Ref string `json:"ref"`
-	Old string `json:"old_git_id"`
-	New string `json:"new_git_id"`
+	Ref string
+	Old string
+	New string
 }
 
 // pushRun is what the server keeps about one git receive-pack, under a random
