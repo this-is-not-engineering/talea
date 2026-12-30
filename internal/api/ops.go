@@ -29,6 +29,7 @@ type operation struct {
 	scope   string // of a tool: the right that an access token of the identity provider needs
 	in, out *jsonschema.Schema
 	decode  func([]byte) (any, error) // the body of /v1
+	it, ot  reflect.Type              // of the input and the answer
 	at      func(any) (repo string, revs []string)
 	run     func(context.Context, *api, *access.Caller, any) (any, error)
 	addTool func(*api, *mcp.Server)
@@ -42,7 +43,7 @@ var schemaTypes = map[reflect.Type]*jsonschema.Schema{
 	reflect.TypeFor[json.RawMessage](): {},
 	// It writes itself, without json tags.
 	reflect.TypeFor[merge.MergedFile](): {Type: "object", Properties: map[string]*jsonschema.Schema{
-		"changeset": {Type: "string"}, "path": {Type: "string"}}},
+		"changeset_id": {Type: "string"}, "path": {Type: "string"}}},
 }
 
 func schemaOf[T any]() *jsonschema.Schema {
@@ -57,7 +58,8 @@ func schemaOf[T any]() *jsonschema.Schema {
 // the repository and the revisions of an input; nil: it names none.
 func op[In, Out any](name string, at func(In) (string, []string),
 	f func(context.Context, *api, *access.Caller, In) (Out, error)) *operation {
-	o := &operation{name: name, in: schemaOf[In](), out: schemaOf[Out]()}
+	o := &operation{name: name, in: schemaOf[In](), out: schemaOf[Out](),
+		it: reflect.TypeFor[In](), ot: reflect.TypeFor[Out]()}
 	resolved, err := o.in.Resolve(nil)
 	if err != nil {
 		panic(err)

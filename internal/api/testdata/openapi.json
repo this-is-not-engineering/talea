@@ -834,7 +834,7 @@
                       "items": {
                         "type": "object",
                         "properties": {
-                          "changeset": {
+                          "changeset_id": {
                             "type": "string"
                           },
                           "path": {
@@ -4060,7 +4060,7 @@
                       "items": {
                         "type": "object",
                         "properties": {
-                          "changeset": {
+                          "changeset_id": {
                             "type": "string"
                           },
                           "path": {
