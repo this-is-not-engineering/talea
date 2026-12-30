@@ -38,8 +38,9 @@ func TestMain(m *testing.M) {
 	if IsHook(os.Args[0]) {
 		os.Exit(RunHook(os.Args[0], os.Stdin, os.Stdout, os.Stderr))
 	}
-	// These tests run on any disk, also one with little free space.
-	LeastFreeImport = 0
+	// These tests run on any disk, also one with little free space. The limit of
+	// an import stays as it is.
+	diskShare = func(string) (float64, error) { return 1, nil }
 	code := m.Run()
 	taltest.StopPostgres()
 	os.Exit(code)

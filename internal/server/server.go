@@ -83,7 +83,7 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger, listening func(net.
 			return err
 		}
 	}
-	name, err := serverName(cfg.DataDir)
+	name, err := ServerName(cfg.DataDir)
 	if err != nil {
 		return err
 	}
@@ -263,8 +263,8 @@ func empty(dir string) error {
 	return err
 }
 
-// serverName belongs to the data directory and is the same after a restart.
-func serverName(dir string) (string, error) {
+// ServerName belongs to the data directory and is the same after a restart.
+func ServerName(dir string) (string, error) {
 	path := filepath.Join(dir, "server_name")
 	b, err := os.ReadFile(path)
 	if err == nil {

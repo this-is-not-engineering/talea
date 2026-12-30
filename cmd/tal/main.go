@@ -397,10 +397,19 @@ func copyDatabase(ctx context.Context, cfg *server.Config, d *db.DB, to string) 
 	if to != "sqlite" && !strings.HasPrefix(to, "postgres://") && !strings.HasPrefix(to, "postgresql://") {
 		return fmt.Errorf(`%w: --to is sqlite or a postgres:// URL`, errUsage)
 	}
-	if err := store.CopyDatabase(ctx, d, wanted.DSN()); err != nil {
+	name, err := server.ServerName(cfg.DataDir)
+	if err != nil {
 		return err
 	}
-	fmt.Fprintln(os.Stderr, "The database is copied. Set \"database\" and start the server.")
+	if err := store.CopyDatabase(ctx, d, wanted.DSN(), name); err != nil {
+		return err
+	}
+	old := "drop the old PostgreSQL database"
+	if !d.Postgres() {
+		old = "delete tal.db, tal.db-wal and tal.db-shm in " + cfg.DataDir
+	}
+	fmt.Fprintf(os.Stderr, "The database is copied. Set \"database\" and start the server.\n"+
+		"When tal verify passes, %s: no removal reaches what is left there.\n", old)
 	return nil
 }
 

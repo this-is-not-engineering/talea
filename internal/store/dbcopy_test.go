@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/this-is-not-engineering/talea/internal/access"
 	"github.com/this-is-not-engineering/talea/internal/db"
@@ -95,12 +96,12 @@ func TestCopyDatabase(t *testing.T) {
 			t.Fatalf("too little to copy: %v", want)
 		}
 
-		must(t, CopyDatabase(ctx, s.db, to))
+		must(t, CopyDatabase(ctx, s.db, to, "own"))
 		sameRows(t, want, everything(t, to))
 		sameRows(t, want, everything(t, from))
 
 		// The target has rows now.
-		if err := CopyDatabase(ctx, s.db, to); !errors.Is(err, access.ErrConflict) {
+		if err := CopyDatabase(ctx, s.db, to, "own"); !errors.Is(err, access.ErrConflict) {
 			t.Error("a second copy into the same target:", err)
 		}
 		sameRows(t, want, everything(t, to))
@@ -113,7 +114,7 @@ func TestCopyDatabaseRefused(t *testing.T) {
 		refused := func(why string) {
 			t.Helper()
 			before := everything(t, to)
-			if err := CopyDatabase(ctx, s.db, to); !errors.Is(err, access.ErrConflict) {
+			if err := CopyDatabase(ctx, s.db, to, "own"); !errors.Is(err, access.ErrConflict) {
 				t.Errorf("%s: %v", why, err)
 			}
 			sameRows(t, before, everything(t, to))
@@ -135,18 +136,59 @@ func TestCopyDatabaseRefused(t *testing.T) {
 		run(s.db, `UPDATE schema_migrations SET version=version+1`)
 
 		server := `INSERT INTO servers (server_id, name, addr, cert_sha256, release, disk_free, started_at, lease_until)
-			VALUES ($1,'n',$2,$3,1,0,0,9000000000000000)`
+			VALUES ($1,'other','192.0.2.1:7443',$2,1,0,0,9000000000000000)`
 		id := newRowID()
-		run(s.db, server, id[:], "192.0.2.1:7443", make([]byte, 32))
+		run(s.db, server, id[:], make([]byte, 32))
+		// On SQLite the lock of data_dir has stopped whoever wrote a row.
 		if s.db.Postgres() {
-			refused("a source that one of several servers writes to")
-		}
-		// A live row without an address is of the only server, and on SQLite the
-		// lock of data_dir has stopped whoever wrote a row.
-		if s.db.Postgres() {
+			refused("a source that another server writes to")
 			run(s.db, `UPDATE servers SET addr=''`)
+			refused("another server without an address")
+			// The server of this data_dir is dead, also one with an address.
+			run(s.db, `UPDATE servers SET name='own', addr='192.0.2.1:7443'`)
 		}
-		must(t, CopyDatabase(ctx, s.db, to))
+		must(t, CopyDatabase(ctx, s.db, to, "own"))
+	})
+}
+
+// A refused target gets no schema: it stays as it is.
+func TestCopyDatabaseRefusedTargetStays(t *testing.T) {
+	eachBackup(t, func(t *testing.T, s *Store, from string) {
+		to := target(t, s, from)
+		d, err := db.Open(ctx, to)
+		must(t, err)
+		defer d.Close()
+		for _, stmt := range []string{`CREATE TABLE other (x INTEGER)`, `INSERT INTO other VALUES (1)`} {
+			_, err := d.Write.ExecContext(ctx, stmt)
+			must(t, err)
+		}
+		if err := CopyDatabase(ctx, s.db, to, "own"); !errors.Is(err, access.ErrConflict) {
+			t.Error(err)
+		}
+		tables, err := tablesInOrder(ctx, d)
+		must(t, err)
+		if !slices.Equal(tables, []string{"other"}) {
+			t.Error("tables of the refused target:", tables)
+		}
+	})
+}
+
+// A table may take longer than PostgreSQL lets a transaction be idle, on the
+// source and on the target.
+func TestCopyDatabaseSlow(t *testing.T) {
+	eachBackup(t, func(t *testing.T, s *Store, from string) {
+		if !s.db.Postgres() {
+			return
+		}
+		slept := false
+		fault.Hook = func(name string) {
+			if name == "dbcopy.table" && !slept {
+				slept = true
+				time.Sleep(11 * time.Second) // the limit is 10 s
+			}
+		}
+		defer func() { fault.Hook = nil }()
+		must(t, CopyDatabase(ctx, s.db, target(t, s, from), "own"))
 	})
 }
 
@@ -179,7 +221,7 @@ func TestCopyDatabaseWhole(t *testing.T) {
 		for _, stmt := range drop {
 			run(stmt)
 		}
-		if err := CopyDatabase(ctx, s.db, to); err == nil || !strings.Contains(err.Error(), "arrived") {
+		if err := CopyDatabase(ctx, s.db, to, "own"); err == nil || !strings.Contains(err.Error(), "arrived") {
 			t.Error("a lost row:", err)
 		}
 		empty()
@@ -196,12 +238,12 @@ func TestCopyDatabaseWhole(t *testing.T) {
 			}
 		}
 		defer func() { fault.Hook = nil }()
-		if err := CopyDatabase(broken, s.db, to); err == nil || tables != 10 {
+		if err := CopyDatabase(broken, s.db, to, "own"); err == nil || tables != 10 {
 			t.Error("a broken copy:", tables, err)
 		}
 		fault.Hook = nil
 		empty()
-		must(t, CopyDatabase(ctx, s.db, to))
+		must(t, CopyDatabase(ctx, s.db, to, "own"))
 	})
 }
 
@@ -209,7 +251,7 @@ func TestCopyDatabaseStrayLog(t *testing.T) {
 	eachBackup(t, func(t *testing.T, s *Store, from string) {
 		to := filepath.Join(t.TempDir(), "tal.db")
 		must(t, os.WriteFile(to+"-wal", []byte("old"), 0o600))
-		if err := CopyDatabase(ctx, s.db, to); !errors.Is(err, access.ErrConflict) {
+		if err := CopyDatabase(ctx, s.db, to, "own"); !errors.Is(err, access.ErrConflict) {
 			t.Error(err)
 		}
 		if _, err := os.Stat(to); !errors.Is(err, os.ErrNotExist) {
@@ -217,7 +259,7 @@ func TestCopyDatabaseStrayLog(t *testing.T) {
 		}
 		// A new file gets the schema.
 		must(t, os.Remove(to+"-wal"))
-		must(t, CopyDatabase(ctx, s.db, to))
+		must(t, CopyDatabase(ctx, s.db, to, "own"))
 		sameRows(t, everything(t, from), everything(t, to))
 	})
 }

@@ -46,7 +46,7 @@ func serverRow(t *testing.T, cfg *Config, name, addr string, release int, left t
 
 func nameOf(t *testing.T, cfg *Config) string {
 	t.Helper()
-	name, err := serverName(cfg.DataDir)
+	name, err := ServerName(cfg.DataDir)
 	must(t, err)
 	return name
 }

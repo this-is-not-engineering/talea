@@ -1042,7 +1042,7 @@ func (s *Store) RemovalFailed(ctx context.Context, id format.RowID, cause error)
 	text := string(j.ns.replace([]byte(cause.Error())))
 	err = s.update(ctx, func(tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx, `UPDATE removals SET last_error=$1 WHERE removal_id=$2 AND state IN ('blocked','running')`,
-			text[:min(len(text), 4096)], id[:])
+			cleanOutput(text[:min(len(text), 4096)]), id[:])
 		return err
 	})
 	return errors.Join(err, errors.New(text))

@@ -68,16 +68,25 @@ func TestShapesEndToEnd(t *testing.T) {
 			}
 		}
 
+		// copied runs a copy, which says what to do with the database left behind.
+		copied := func(old string, args ...string) {
+			t.Helper()
+			_, errs, code := tal(t, nil, "", "", args...)
+			if code != 0 || !strings.Contains(errs, old) {
+				t.Fatalf("tal %s: exit %d, %s", strings.Join(args, " "), code, errs)
+			}
+		}
+
 		// A to B.
 		database := emptyDatabase(t, dsn)
 		toB := []string{"db", "copy", "--config", f.in.config, "--to", database}
 		refused("lock", toB...) // the server runs
 		f.stop()
 		refused("--to", "db", "copy", "--config", f.in.config, "--to", "mysql://x")
-		if _, _, code := tal(t, []string{"TAL_TEST_KILL=dbcopy.table"}, "", "", toB...); code == 0 {
-			t.Fatal("the copy was not killed")
+		if _, _, code := tal(t, []string{"TAL_TEST_KILL=dbcopy.table:15"}, "", "", toB...); code != -1 { // by the signal
+			t.Fatal("the copy was not killed: exit", code)
 		}
-		ok(t, nil, toB...) // nothing of the killed one is in the way
+		copied("delete tal.db, tal.db-wal and tal.db-shm", toB...) // nothing of the killed one is in the way
 		refused("the target has rows", toB...)
 		f.dsn = database
 		f.setting("database", database)
@@ -104,7 +113,7 @@ func TestShapesEndToEnd(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		ok(t, nil, toA...)
+		copied("drop the old PostgreSQL database", toA...)
 		f.dsn = "sqlite"
 		f.setting("database", "sqlite")
 		moved("A again")

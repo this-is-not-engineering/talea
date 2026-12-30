@@ -465,3 +465,24 @@ func TestRemovalTwoBlocks(t *testing.T) {
 		}
 	})
 }
+
+// The cause of a failed step may hold what git printed, which need not be UTF-8.
+func TestRemovalCauseIsText(t *testing.T) {
+	eachStore(t, func(t *testing.T, s *Store) {
+		owner(t, s)
+		serverAdminAccount(t, s, ana)
+		app, err := s.RepoCreate(ctx, ana, format.RowID{}, RepoCreateInput{Repo: "ana/app"})
+		must(t, err)
+		const secret = "leaked-short"
+		move(t, s, app.ID, main_, commit(t, s, app.ID, "one", map[string]string{"s": "S=" + secret}))
+		made, err := s.RemovalCreate(ctx, ana, RemovalCreateInput{Repo: "ana/app", Literals: []RemovalLiteral{{Find: secret}}})
+		must(t, err)
+		must(t, s.RemovalScan(ctx, made.RemovalID, nil))
+		_ = s.RemovalFailed(ctx, made.RemovalID, errors.New("git: \xff and \x00"))
+		got, err := s.RemovalGet(ctx, ana, RemovalRef{made.RemovalID})
+		must(t, err)
+		if want := "git: \uFFFD and \uFFFD"; got.LastError != want {
+			t.Errorf("last_error %q, want %q", got.LastError, want)
+		}
+	})
+}

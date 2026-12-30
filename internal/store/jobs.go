@@ -234,7 +234,7 @@ func (s *Store) endJob(ctx context.Context, j *Job, lease int64, again time.Dura
 			// 2 to the power of attempts minutes, at most an hour.
 			pause := min(time.Hour, time.Minute<<min(j.Attempts, 6))
 			return leased(ctx, tx, `UPDATE jobs SET lease_until=0, last_error=$1, run_after=$2 WHERE job_key=$3 AND lease_until=$4`,
-				failed.Error(), t+pause.Microseconds(), j.Key, lease)
+				cleanOutput(failed.Error()), t+pause.Microseconds(), j.Key, lease)
 		case again == Once:
 			return leased(ctx, tx, `DELETE FROM jobs WHERE job_key=$1 AND lease_until=$2`, j.Key, lease)
 		}

@@ -25,8 +25,9 @@ const versionsTable = "schema_migrations"
 
 // CopyDatabase creates the schema in the database to, as db.Open takes it, and
 // copies every row of from there in one transaction. A target with any row is
-// refused. On SQLite the caller holds the lock file of data_dir.
-func CopyDatabase(ctx context.Context, from *db.DB, to string) error {
+// refused. On SQLite the caller holds the lock file of data_dir; name is the
+// server_name of that directory.
+func CopyDatabase(ctx context.Context, from *db.DB, to, name string) error {
 	// An old -wal beside a new database destroys it.
 	if !isPostgres(to) {
 		if _, err := os.Lstat(to); errors.Is(err, fs.ErrNotExist) {
@@ -74,7 +75,7 @@ func CopyDatabase(ctx context.Context, from *db.DB, to string) error {
 		return err
 	}
 	defer src.Rollback()
-	if err := readyToCopy(ctx, from, src, d); err != nil {
+	if err := readyToCopy(ctx, from, src, d, name); err != nil {
 		return err
 	}
 	tables = slices.DeleteFunc(tables, func(t string) bool { return t == versionsTable })
@@ -134,18 +135,18 @@ func unhurried(exec func(string) error) error {
 	return errors.Join(exec(`SET LOCAL statement_timeout = 0`), exec(`SET LOCAL idle_in_transaction_session_timeout = 0`))
 }
 
-// readyToCopy refuses a source of another schema, and one that several servers
-// still write to.
-func readyToCopy(ctx context.Context, from *db.DB, src *sql.Tx, to *db.DB) error {
+// readyToCopy refuses a source of another schema, and one that another server
+// may still write to.
+func readyToCopy(ctx context.Context, from *db.DB, src *sql.Tx, to *db.DB, name string) error {
 	if from.Postgres() {
 		if err := unhurried(func(s string) error { _, err := src.ExecContext(ctx, s); return err }); err != nil {
 			return err
 		}
-		// A live row without an address is of the only server, which the lock of
-		// data_dir has stopped.
+		// The lock of data_dir proves the server of this name dead. Any other live
+		// row may still write, with or without an address.
 		var live int
-		if err := src.QueryRowContext(ctx, `SELECT count(*) FROM servers WHERE addr <> ''
-			AND lease_until > (extract(epoch FROM clock_timestamp()) * 1000000)::bigint`).Scan(&live); err != nil {
+		if err := src.QueryRowContext(ctx, `SELECT count(*) FROM servers WHERE name <> $1
+			AND lease_until > (extract(epoch FROM clock_timestamp()) * 1000000)::bigint`, name).Scan(&live); err != nil {
 			return err
 		}
 		if live > 0 {
