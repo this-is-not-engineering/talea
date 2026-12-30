@@ -529,7 +529,12 @@ func (c *Copies) removalOpen(ctx context.Context, id format.RowID, st store.Remo
 func (c *Copies) removalSwap(ctx context.Context, id, repo format.RowID) error {
 	work := c.work(repo, id)
 	if _, err := os.Stat(work); errors.Is(err, fs.ErrNotExist) {
-		return nil // renamed before a crash, or there was no copy
+		// Renamed before a crash, there was no copy, or the old one is damaged:
+		// an open one is not used on, so the next use builds it from the rows.
+		return c.with(ctx, repo, func(_ context.Context, g *gitCopy) error {
+			g.set("", 0)
+			return nil
+		})
 	}
 	release, err := c.Maintenance(ctx, repo)
 	if err != nil {
