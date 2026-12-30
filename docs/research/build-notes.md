@@ -67,7 +67,6 @@ Found while the code was written, from 2026-12-29 on. Each line is a place where
 | `access.md`, "People: `tal login`" | Without a keychain `tal login` refuses, also with `--device`, so a machine without a desktop session gets no sign-in. | As the design says now. To decide |
 | `access.md`, "Sign-in" | No operation lists identities, and removing one does not end the tokens issued with it. | Open |
 | `access.md`, "`token_exchange`" | A provider that fails is asked again by each request. Only the limits per address bound this. An answer 200 with JSON that holds no keys is remembered for a minute. | Open, low |
-| `access.md`, "Sign-in" | An agent with `server_admin` and `credentials` cannot add an identity to its owner, but it can make a token for another administrator, and that one can. Read in the code, not run. | Open. To decide |
 | `access.md`, "Sign-in" | `identity_set` accepts a disabled person. | Open, low |
 | `removal.md`, "Building one directory" | A damaged base of a pool is not replaced: the new base is built from the old one, so the removal stays in `copies` with `last_error`. A base that is not on the disk keeps its row. Read in the code, not run. | Open |
 | `removal.md`, "`hold`" | The phase refuses no new tag and no new version of an erased path. A caller who writes them without a pause keeps the switch away, and the job tries again. Read in the code, not run. | Open, low |
