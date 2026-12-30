@@ -237,7 +237,8 @@ func TestRemovalHold(t *testing.T) {
 		elsewhere := commit(t, s, app.ID, "after the last round too", map[string]string{"e": "e"}, other)
 		exec(t, s, `UPDATE removals SET phase='hold' WHERE removal_id=$1`, id[:])
 		refused := func(message string, parent format.ID, extra ...string) bool {
-			in := input(t, s, app.ID, message, map[string]string{"n": message}, parent)
+			// Not the message: a content with a literal is refused too.
+			in := input(t, s, app.ID, message, map[string]string{"n": message[:1]}, parent)
 			for _, name := range extra {
 				in.Tail = format.AppendHeader(in.Tail, name, []byte("1"))
 			}

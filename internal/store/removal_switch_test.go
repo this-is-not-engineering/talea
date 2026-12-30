@@ -1,12 +1,14 @@
 package store
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/this-is-not-engineering/talea/internal/db"
 	"github.com/this-is-not-engineering/talea/internal/fault"
 	"github.com/this-is-not-engineering/talea/internal/format"
 	"github.com/this-is-not-engineering/talea/internal/taltest"
@@ -189,4 +191,134 @@ func TestRemovalWriterToOpenFork(t *testing.T) {
 			})
 		})
 	}
+}
+
+// Writers that bring what the switch must take, again and again, are refused in
+// the phase hold, also when they only upload: the removal ends. Writers to other
+// repositories go on.
+func TestRemovalWritersInHold(t *testing.T) {
+	for name, c := range map[string]struct {
+		in    RemovalCreateInput
+		path  string // empty: only an upload
+		other string // a write that the removal has no part in
+	}{
+		"a literal in a file":  {theText, "h", "harmless"},
+		"a literal in upload":  {theText, "", "harmless"},
+		"an erased path again": {RemovalCreateInput{Files: []RemovalFile{{Path: "s.env"}}}, "s.env", shortSecret},
+	} {
+		t.Run(name, func(t *testing.T) {
+			eachStore(t, func(t *testing.T, s *Store) {
+				repo, id, _ := removalOf(t, s, map[string]string{"s.env": "S=" + shortSecret}, c.in)
+				parent := commit(t, s, repo, "not affected", map[string]string{"o": "o"})
+				outside, _ := newRepo(t, s, "other")
+				write := func(to format.RowID, path, data string, parents ...format.ID) error {
+					if path == "" {
+						u, err := s.Upload(ctx, to, ana.Principal, strings.NewReader(data), int64(len(data)))
+						if err == nil {
+							u.Cleanup()
+						}
+						return err
+					}
+					blob, err := content(s, to, data)
+					if err != nil {
+						return err
+					}
+					out, err := s.StoreChangeset(ctx, NewChangeset{Repo: to, Caller: ana, Via: "mcp", Parents: parents,
+						Tail: tail(t, "late "+data[:1]), Contents: []*Content{blob},
+						Changes: []format.Change{{Path: []byte(path), Mode: format.ModeFile, Blob: blob.ID}}})
+					if err == nil {
+						out.Cleanup()
+					}
+					return err
+				}
+				accepted, refused := 0, 0
+				toSwitch(t, s, id, func(point string) {
+					if point != "removal.switch_round" {
+						return
+					}
+					data := fmt.Sprint(accepted, " ", shortSecret)
+					switch err := write(repo, c.path, data, parent); {
+					case err == nil:
+						accepted++
+					case errors.Is(err, db.ErrUnavailable):
+						refused++
+						var removed *RemovedError
+						if phaseOf(t, s, id) != "hold" || errors.As(err, &removed) || strings.Contains(err.Error(), shortSecret) {
+							t.Error("the refusal:", err)
+						}
+					default:
+						t.Fatal(err)
+					}
+					if phaseOf(t, s, id) == "hold" {
+						must(t, write(repo, "fine", "harmless in hold", parent))
+						must(t, write(outside, "h", c.other))
+					}
+				})
+				must(t, s.RemovalSwitch(ctx, id, nil))
+				if phase := phaseOf(t, s, id); phase != "open" || accepted != maxRounds || refused != 1 {
+					t.Error("phase", phase, "accepted", accepted, "refused", refused)
+				}
+				if n := stillThere(t, s, id); n != 0 {
+					t.Error(n, "files still have a text")
+				}
+			})
+		})
+	}
+}
+
+// A read from a bucket takes long. The scan and the switch read many contents at
+// once, and what comes during a pass of the switch is read before the lock.
+func TestBucketRemovalReadsAtOnce(t *testing.T) {
+	const many, delay = 80, 300 * time.Millisecond // 24 s for one reader
+	files := func(kind string) map[string]string {
+		out := map[string]string{}
+		for i := range many {
+			out[fmt.Sprint(kind, i)] = fmt.Sprint(kind, " ", i)
+		}
+		return out
+	}
+	eachBucket(t, func(t *testing.T, s *Store, fake *taltest.S3) {
+		repo, id, _ := removalOf(t, s, files("a"), theText)
+		fake.Fail(taltest.S3Fault{Method: "GET", Times: -1, Delay: delay})
+		within := func(what string, limit time.Duration, f func()) {
+			t.Helper()
+			start := time.Now()
+			f()
+			if took := time.Since(start); took > limit {
+				t.Error(what, "took", took)
+			}
+		}
+		within("the scan", 15*time.Second, func() { must(t, s.RemovalScan(ctx, id, nil)) })
+		if n := fake.Requests("GET", "contents/"); n < many {
+			t.Fatal("the scan read from the bucket", n, "times")
+		}
+		startNow(t, s, id)
+		must(t, s.RemovalRewrite(ctx, id))
+
+		first, second := input(t, s, repo, "first", files("b")), input(t, s, repo, "second", files("c"))
+		rounds := 0
+		var writer sync.WaitGroup
+		defer func() { fault.Hook = nil }()
+		fault.Hook = func(point string) {
+			if point != "removal.switch_round" {
+				return
+			}
+			if rounds++; rounds > 1 {
+				return
+			}
+			store(t, s, first)
+			seen := fake.Requests("GET", "")
+			writer.Go(func() {
+				for fake.Requests("GET", "") == seen {
+					time.Sleep(10 * time.Millisecond)
+				}
+				store(t, s, second)
+			})
+		}
+		within("the switch", 20*time.Second, func() { must(t, s.RemovalSwitch(ctx, id, nil)) })
+		writer.Wait()
+		if phase := phaseOf(t, s, id); phase != "open" || rounds != 1 {
+			t.Error("phase", phase, "after rounds:", rounds)
+		}
+	})
 }

@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"slices"
 	"strings"
@@ -204,8 +205,16 @@ func searchText(ctx context.Context, q querier, pool, repo format.RowID, tail []
 	if err != nil {
 		return x, err
 	}
-	x.running, x.held = id, holdsText(req.needles(), tail, changes)
+	x.running, x.held = id, holdsText(req.needles(), tail, changes) || newVersion(req, changes)
 	return x, nil
+}
+
+// newVersion says whether a change brings a version of a path of which the
+// removal takes every version: the switch would have to wait for it.
+func newVersion(req *request, changes []format.Change) bool {
+	return slices.ContainsFunc(changes, func(c format.Change) bool {
+		return c.Mode != format.ModeDeleted && c.Mode != format.ModeSubmodule && req.erasesPath(c.Path)
+	})
 }
 
 // check is refuseText in the transaction. It searches again only if another
@@ -249,7 +258,11 @@ func (s *Store) refuseBytes(ctx context.Context, repo format.RowID, c *Content, 
 	}
 	c.searched = &searchedFor{repo, present}
 	ns, from, err := keptPrints(ctx, s.db.Read, c.pool, repo)
-	if err != nil || len(ns) == 0 {
+	if err != nil {
+		return err
+	}
+	held, err := heldNeedles(ctx, s.db.Read, c.pool)
+	if err != nil || len(ns)+len(held) == 0 {
 		return err
 	}
 	r, err := decode(f, c.gzipped(), c.Size)
@@ -260,7 +273,38 @@ func (s *Store) refuseBytes(ctx context.Context, repo format.RowID, c *Content, 
 	if err == nil && found >= 0 {
 		return &RemovedError{Removal: from[found]}
 	}
+	if err == nil && len(held) > 0 {
+		if _, err = r.Seek(0, io.SeekStart); err == nil {
+			found, err = held.inReader(r)
+		}
+		if err == nil && found >= 0 {
+			return errHeld
+		}
+	}
 	return disk(err)
+}
+
+// errHeld is for a content with a literal in the phase hold. It names neither
+// the text nor the removal.
+var errHeld = fmt.Errorf("%w: a removal is rewriting history: try again", db.ErrUnavailable)
+
+// heldNeedles gives the literals of the removal that is in the phase hold, those
+// without a print too: an upload alone would keep its switch away.
+func heldNeedles(ctx context.Context, q querier, pool format.RowID) (needles, error) {
+	var stored []byte
+	err := q.QueryRowContext(ctx, `SELECT request FROM removals WHERE pool_id=$1 AND state='running' AND phase='hold'`,
+		pool[:]).Scan(&stored)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	req, err := parseRequest(stored)
+	if err != nil {
+		return nil, err
+	}
+	return req.needles(), nil
 }
 
 // An account and its agents; an agent has none.

@@ -181,15 +181,20 @@ func (s *Store) search(ctx context.Context, j *job, since int64) error {
 		if err != nil {
 			return err
 		}
-		for _, c := range batch {
+		var read []storedContent
+		var list []*Content
+		for i, c := range batch {
 			after = c.ID[:]
 			if j.seen != nil {
 				j.seen[c.ID] = true
 			}
-			if made[c.ID] {
-				continue
+			if !made[c.ID] {
+				read, list = append(read, c), append(list, &batch[i].Content)
 			}
-			found, err := s.searchFile(ctx, &c.Content, j.ns)
+		}
+		at, errs := s.searchEach(ctx, j.ns, list)
+		for i, c := range read {
+			found, err := at[i], errs[i]
 			// A restore of a backup: the run before this one wiped the file.
 			if errors.Is(err, fs.ErrNotExist) && taken[c.ID] {
 				continue

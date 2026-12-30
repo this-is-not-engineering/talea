@@ -434,15 +434,26 @@ const (
 	heldSearch = 2 * time.Second
 )
 
+// searchEach is searchFile for each content, searchers of them at once.
+func (s *Store) searchEach(ctx context.Context, ns needles, list []*Content) ([]int, []error) {
+	at, errs := make([]int, len(list)), make([]error, len(list))
+	free := make(chan struct{}, searchers)
+	var wg sync.WaitGroup
+	for i, c := range list {
+		free <- struct{}{}
+		wg.Go(func() {
+			at[i], errs[i] = s.searchFile(ctx, c, ns)
+			<-free
+		})
+	}
+	wg.Wait()
+	return at, errs
+}
+
 // searchAll says whether one of the contents holds a needle.
 func (s *Store) searchAll(ctx context.Context, ns needles, list []*Content) (bool, error) {
 	for part := range slices.Chunk(list, searchers) {
-		at, errs := make([]int, len(part)), make([]error, len(part))
-		var wg sync.WaitGroup
-		for i, c := range part {
-			wg.Go(func() { at[i], errs[i] = s.searchFile(ctx, c, ns) })
-		}
-		wg.Wait()
+		at, errs := s.searchEach(ctx, ns, part)
 		if err := errors.Join(errs...); err != nil {
 			return false, err
 		}
