@@ -1,0 +1,7 @@
+# The calls between tal's own processes. docs/design holds a copy of the source.
+version: v2
+modules:
+  - path: .
+    excludes: [docs]
+lint:
+  use: [STANDARD, COMMENT_SERVICE, COMMENT_RPC]
