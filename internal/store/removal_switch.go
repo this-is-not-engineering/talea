@@ -367,20 +367,22 @@ func (s *Store) unswitched(ctx context.Context, tx *sql.Tx, j *job, since int64)
 	if err != nil {
 		return false, err
 	}
+	// A target without a row counts: the round may have found it too late to
+	// rewrite it.
 	found := false
 	m := j.ns.matcher()
-	for _, q := range []struct{ kind, stmt string }{
-		{"tail", `SELECT changeset_id, tail FROM changesets WHERE pool_id=$1 AND created_at>=$2`},
-		{"tag", `SELECT tag_id, tail FROM tags WHERE pool_id=$1 AND created_at>=$2`},
+	for _, stmt := range []string{
+		`SELECT tail FROM changesets o WHERE pool_id=$1 AND created_at>=$2
+			AND NOT EXISTS (SELECT 1 FROM removal_rewrites x WHERE x.removal_id=$3 AND x.object_id=o.changeset_id)`,
+		`SELECT tail FROM tags o WHERE pool_id=$1 AND created_at>=$2
+			AND NOT EXISTS (SELECT 1 FROM removal_rewrites x WHERE x.removal_id=$3 AND x.object_id=o.tag_id)`,
 	} {
 		err = each(ctx, tx, func(rows *sql.Rows) error {
-			var id, text []byte
-			err := rows.Scan(&id, &text)
-			if _, known := targets[q.kind][format.ID(id)]; err == nil && !known && m.find(text) >= 0 {
-				found = true
-			}
+			var text []byte
+			err := rows.Scan(&text)
+			found = found || err == nil && m.find(text) >= 0
 			return err
-		}, q.stmt, j.pool[:], since)
+		}, stmt, j.pool[:], since, j.id[:])
 		if err != nil || found {
 			return found, err
 		}

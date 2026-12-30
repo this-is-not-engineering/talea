@@ -87,6 +87,10 @@ Found while the code was written, from 2026-12-29 on. Each line is a place where
 | `large-files.md`, "How an agent writes a large file" | No rule for `from` that copies an ordinary file onto an LFS path. | It is copied as it is, so history gets the file and no pointer |
 | `large-files.md`, "Limits", with `access.md` | Each LFS batch and download counts for `calls_per_minute`, so a large clone may meet the limit. Not tried. | As the design says |
 | `large-files.md`, "Import" | The first run downloads the objects under the maintenance lock of the repository, so maintenance waits that long. | As built. Fix before heavy use |
+| `removal.md`, "`purge`" | A repository that the scan opened loses its git copy at the purge and answers "try again" until the copy is built from the rows. Measured with 5,000 small commits: 7 s on SQLite, 12 s on PostgreSQL. | As built. Open |
+| `removal.md`, "`purge`" | A push that runs during the purge can fail with a git message such as "unable to migrate objects" and not with "try again". Nothing moves, and a new push works. | Open, low |
+| `removal.md` with `import.md` | An uploaded bundle that waits for import is lost at a removal. | It must be sent again |
+| `quality.md`, databases | The design names PostgreSQL 16. The tests ran on PostgreSQL 19.0 too: all packages, without the race detector, at commit 4f4abea. | No change |
 
 ## Settled in the code
 

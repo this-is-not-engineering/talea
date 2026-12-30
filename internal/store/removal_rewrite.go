@@ -276,16 +276,11 @@ func (r *rewriter) load(id format.ID) (*format.Node, error) {
 	return r.s.tree(r.ctx, r.j.pool, id)
 }
 
-func (s *Store) newRewriter(ctx context.Context, j *job, targets targetSet) (*rewriter, error) {
-	r := &rewriter{s: s, j: j, ctx: ctx, targets: targets, ids: newOldIDs(), taken: map[format.GitID]bool{},
+func (s *Store) newRewriter(ctx context.Context, j *job, targets targetSet, g *graph,
+	tags map[format.ID]*poolTag) (*rewriter, error) {
+	r := &rewriter{s: s, j: j, ctx: ctx, targets: targets, g: g, tags: tags, ids: newOldIDs(), taken: map[format.GitID]bool{},
 		fresh: map[format.ID]*format.Node{}, bases: map[format.ID]*format.Node{}}
 	var err error
-	if r.g, err = s.graph(ctx, j.pool); err != nil {
-		return nil, err
-	}
-	if r.tags, err = poolTags(ctx, s.db.Read, j.pool); err != nil {
-		return nil, err
-	}
 	if r.changed, r.tagged, err = s.affected(ctx, j.pool, r.g, r.tags, targets); err != nil {
 		return nil, err
 	}
@@ -649,15 +644,27 @@ func (r *rewriter) tag(t *poolTag) error {
 // gives the number of new rows.
 func (s *Store) round(ctx context.Context, j *job) (int, error) {
 	start := now() - scanSlack
+	// Read before the search: all that gets a row here has been searched, or a
+	// row would stay that keeps the old value. Tags first, so that each has its
+	// changeset.
+	tags, err := poolTags(ctx, s.db.Read, j.pool)
+	if err != nil {
+		return 0, err
+	}
+	g, err := s.graph(ctx, j.pool)
+	if err != nil {
+		return 0, err
+	}
 	j.seen = map[format.ID]bool{}
 	if err := s.search(ctx, j, j.p.Since); err != nil {
 		return 0, err
 	}
+	fault.Point("removal.searched")
 	targets, err := s.replacements(ctx, j)
 	if err != nil {
 		return 0, err
 	}
-	r, err := s.newRewriter(ctx, j, targets)
+	r, err := s.newRewriter(ctx, j, targets, g, tags)
 	if err != nil {
 		return 0, err
 	}

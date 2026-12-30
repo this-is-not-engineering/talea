@@ -498,3 +498,75 @@ func TestRemovalForkWithoutCopy(t *testing.T) {
 		})
 	}
 }
+
+// What arrives during a round, on what that round rewrites, is rewritten by the
+// next one.
+func TestRemovalArrivesInRound(t *testing.T) {
+	const secret = "pw-4711-abc" // short and without keep_out: a commit may have it
+	for _, c := range []struct {
+		name string
+		in   store.RemovalCreateInput
+		tag  bool
+	}{
+		{"file without rev", store.RemovalCreateInput{Files: []store.RemovalFile{{Path: "env"}}}, false},
+		{"literal in a file", store.RemovalCreateInput{Literals: []store.RemovalLiteral{{Find: secret}}}, false},
+		{"literal in a tag", store.RemovalCreateInput{Literals: []store.RemovalLiteral{{Find: secret}}}, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			eachServed(t, func(t *testing.T, e *served) {
+				repo := e.repo("ana/app")
+				pool, err := e.c.pool(bg, repo)
+				e.must(err)
+				tip := e.commit(repo, "one", map[string]string{"env": "K=" + secret})
+				e.set(repo, "refs/heads/main", format.ID{}, tip)
+				c.in.Repo = "ana/app"
+				made, err := e.s.RemovalCreate(bg, e.ana, c.in)
+				e.must(err)
+				e.removalJobs()
+				e.startRemoval(made.RemovalID)
+				var tag format.ID
+				arrived := false
+				fault.Hook = func(point string) {
+					if point != "removal.searched" || arrived {
+						return
+					}
+					arrived = true
+					if c.tag {
+						on, err := e.s.GitCommit(bg, pool, tip)
+						e.must(err)
+						text := []byte("tag v1\ntagger ana <ana@example.com> 1700000000 +0000\n\n" + secret + "\n")
+						git := format.GitHash("tag", format.TagBytes(on.Git, format.TargetChangeset, text))
+						b, err := e.s.NewBulk(bg, repo, nil)
+						e.must(err)
+						ids, _, err := b.Tags(bg, []store.Tag{{Git: git, Target: on.Git, Kind: format.TargetChangeset, Tail: text}})
+						e.must(err)
+						tag = ids[git]
+						return
+					}
+					next := e.commit(repo, "meanwhile", map[string]string{"env": "K=2 " + secret}, tip)
+					epoch, err := e.s.Epoch(bg, repo, e.server)
+					e.must(err)
+					_, err = e.s.MoveRefs(bg, store.MoveCall{Repo: repo, Caller: e.ana, Epoch: epoch, Via: "ref_set",
+						Moves: []store.Move{move("refs/heads/main", tip, next)}})
+					e.must(err)
+				}
+				defer func() { fault.Hook = nil }()
+				e.removalJobs()
+				if !arrived {
+					t.Fatal("the point was not reached")
+				}
+				e.removalDone(made.RemovalID)
+				if c.tag {
+					text, err := e.s.ReadTag(bg, repo, pool, tag)
+					e.must(err)
+					if bytes.Contains(text, []byte(secret)) {
+						t.Errorf("the tag still says %q", text)
+					}
+				}
+				if found := holding(t, e.c.DataDir, secret); len(found) > 0 {
+					t.Error("the text is still in", found)
+				}
+			})
+		})
+	}
+}

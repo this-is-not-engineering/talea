@@ -469,3 +469,21 @@ func TestRemovalMaskEqualsErased(t *testing.T) {
 		}
 	})
 }
+
+// A text that the last round found but came too late to rewrite keeps the switch
+// back. The hook makes what such a round leaves: a target and no row.
+func TestRemovalLateKnownText(t *testing.T) {
+	eachStore(t, func(t *testing.T, s *Store) {
+		repo, id, _ := removalOf(t, s, map[string]string{"s": "S=" + shortSecret}, theText)
+		other := commit(t, s, repo, "not affected", map[string]string{"o": "o"})
+		pool := poolID(t, s, repo)
+		var late format.ID
+		atSwitch(t, s, id, func() {
+			late = commit(t, s, repo, shortSecret, map[string]string{"l": "l"}, other)
+			must(t, s.inTx(func(tx *sql.Tx) error { return insertTarget(ctx, tx, id, pool, "tail", late) }))
+		})
+		if got := one[[]byte](t, s, `SELECT tail FROM changesets WHERE changeset_id=$1`, late[:]); strings.Contains(string(got), shortSecret) {
+			t.Errorf("the message still says %q", got)
+		}
+	})
+}

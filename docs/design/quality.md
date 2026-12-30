@@ -200,7 +200,7 @@ The probe did this with 12 points, a real git copy and real pushes. In three com
 | `push.accepted`, `push.between_refs` | Changesets as drafts, no ref; one of two refs moved | 4 |
 | `fork.committed` | A repository without a git copy | 5 |
 | `split.batch`, `split.before_switch` | Half a pool | 5 |
-| `removal.scan`, `removal.rewrite`, `removal.copies`, `removal.switch_round`, `removal.in_switch`, `removal.open_repaired`, `removal.open_renamed`, `removal.purge_files` | As in `removal.md` | 5 |
+| `removal.scan`, `removal.rewrite`, `removal.searched`, `removal.copies`, `removal.switch_round`, `removal.in_switch`, `removal.open_repaired`, `removal.open_renamed`, `removal.purge_files` | As in `removal.md` | 5 |
 | `snapshot.put`, `home.claimed`, `home.given` | Files without a row; a home without a copy; a home that moved | 6 |
 
 `Attributes` and the strict check have no point, because they write nothing that stays.
