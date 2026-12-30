@@ -116,7 +116,7 @@ func TouchKey(ctx context.Context, tx *sql.Tx, key format.RowID) error {
 // narrowing; an empty list allows nothing, so only a nil one is left out.
 type SSHKeyAddInput struct {
 	PublicKey string      `json:"public_key"`
-	Scope     []ScopeItem `json:"scope,omitzero"`
+	Scope     []ScopeItem `json:"scope,omitzero" jsonschema:"narrows the key; without it the key may do all that the token which adds it may"`
 	Label     string      `json:"label"`
 	Seconds   int64       `json:"seconds"`
 	Proof     string      `json:"proof"` // by the private key, over KeyProofMessage
