@@ -331,7 +331,7 @@ The new name comes from `preferred_username`, else from the part of the email be
 
 Either way `tal` receives an ID token, calls `token_exchange`, and keeps only our token, in the system's keychain, in an entry for this scheme and host, with the token id, the account and the issuer. It makes itself git's only credential helper for this address, in the global configuration. `tal logout` ends the token and removes the entry and the helper. Our server never sees the provider's code, refresh token or password.
 
-`tal login [<url>] [--device] [--issuer <url>]`: `--issuer` is needed when the server has several issuers for people. When `tal` signs in again by itself, it takes the issuer of the last time, or the only one if that has gone. The keychain is `secret-tool` on Linux and `security` on macOS. Without one, `tal login` refuses before the sign-in, also with `--device`, and says to set `TAL_TOKEN`. With a provider that offers neither flow, the operator makes the token with `token_create`.
+`tal login [<url>] [--device] [--issuer <url>]`: `--issuer` is needed when the server has several issuers for people. When `tal` signs in again by itself, it takes the issuer of the last time, or the only one if that has gone. If that sign-in is of another account than the kept one, it keeps nothing and the command stops with an error that names both. The keychain is `secret-tool` on Linux and `security` on macOS. Without one, `tal login` refuses before the sign-in, also with `--device`, and says to set `TAL_TOKEN`. With a provider that offers neither flow, the operator makes the token with `token_create`.
 
 This is the only sign-in that needs `tal`. A person who uses only git can get a token from the forge product's web page, or from the operator.
 

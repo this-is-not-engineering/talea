@@ -22,6 +22,9 @@ type client struct {
 	http        *http.Client
 	// signInAgain gets a new token for a person at a terminal; nil: none.
 	signInAgain func(context.Context) error
+	// account, if set, is the only one that a sign-in may give: nobody asked
+	// for another.
+	account string
 }
 
 const noToken = "set TAL_SERVER to the URL of the server and TAL_TOKEN to a token, or run tal login"
@@ -38,6 +41,7 @@ func newClient() (*client, error) {
 	}
 	c.token = k.Token
 	if terminal(os.Stdin) && terminal(os.Stderr) {
+		c.account = k.Account
 		c.signInAgain = func(ctx context.Context) error {
 			_, err := c.signIn(ctx, k.Issuer, false, false)
 			return err

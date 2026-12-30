@@ -957,3 +957,38 @@ func TestSwitchKill(t *testing.T) {
 		}
 	}
 }
+
+// A ref that the forge refuses for good keeps pushed_move at 0. A branch that
+// the mirror pushed and that is deleted here after that is still deleted there,
+// and a foreign branch under a name that was here before the first run is not.
+func TestMirrorDeletesWhileOneRefIsRefused(t *testing.T) {
+	eachServed(t, func(t *testing.T, e *served) {
+		r := newRemote(t)
+		r.password = "s3cret-password"
+		forge := emptyForge(t, r, "forge.git")
+		repo := e.repo("ana/app")
+		im := e.importer(r.host())
+		e.bundle(im, "ana/app", repo, generated(t))
+		e.wantDone(im, "ana/app")
+		// The forge has a commit under a name that is made and deleted here.
+		taltest.Git(t, forge, "fetch", "-q", e.copyDir(repo), "refs/heads/trunk:refs/heads/theirs")
+		theirs := foreign(t, forge, "theirs")
+		e.move("ana/app", "refs/heads/theirs", "refs/heads/trunk")
+		e.move("ana/app", "refs/heads/theirs", "")
+		e.must(os.WriteFile(filepath.Join(forge, "hooks", "update"), []byte("#!/bin/sh\n[ \"$1\" != refs/heads/side ]\n"), 0o700))
+		e.mirrorStart("ana/app", r.URL+"/forge.git", r.password)
+		wantFollow(t, e.mirrored(im, "ana/app"), "failing", "diverged")
+
+		e.move("ana/app", "refs/heads/feat", "refs/heads/trunk")
+		e.mirrored(im, "ana/app")
+		trimmed(t, forge, "rev-parse", "--verify", "refs/heads/feat")
+		e.move("ana/app", "refs/heads/feat", "")
+		p := problemOf(t, e.mirrored(im, "ana/app"))
+		if len(p.Diverged) != 1 || p.Diverged[0].Ref != "refs/heads/theirs" {
+			t.Errorf("diverged: %+v", p.Diverged)
+		}
+		if got := refsOf(t, forge); strings.Contains(got, "refs/heads/feat") || !strings.Contains(got, theirs) {
+			t.Error("the forge after the delete:", got)
+		}
+	})
+}

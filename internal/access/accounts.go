@@ -445,6 +445,13 @@ func EmailSet(ctx context.Context, tx *sql.Tx, c *Caller, in EmailSetInput) ([]E
 	if err != nil {
 		return nil, err
 	}
+	// As in IdentitySet: no address stays behind an erasure that runs now.
+	if err := lockAccount(ctx, tx, a.id); err != nil {
+		return nil, err
+	}
+	if a, err = accountByName(ctx, tx, in.Principal); err != nil {
+		return nil, err
+	}
 	if a.kind != "person" && a.kind != "service" {
 		return nil, invalid("a %s has no addresses of its own", a.kind)
 	}

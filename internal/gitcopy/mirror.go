@@ -186,8 +186,13 @@ func (x *importRun) mirrorRun(ctx context.Context, repo *store.Repo, overwrite [
 			case gone && x.follow.PushedMove > 0 && !m.Given[f]:
 				// What is there is not from here.
 			// At 0, after a removal too, the forge can have an id that no move
-			// here names: a person decides.
-			case m.Known && f == m.Expect, m.Given[f] && !(gone && x.follow.PushedMove == 0):
+			// here names: a person decides. Not for a ref deleted since the run
+			// before, which this server pushed itself: one refused ref keeps
+			// pushed_move at 0 for good.
+			// shortcut: a move has the server's time, a run the database's; a
+			// skew between them shifts which deletes count as new.
+			case m.Known && f == m.Expect,
+				m.Given[f] && !(gone && x.follow.PushedMove == 0 && (x.follow.LastTryAt == 0 || m.At <= x.follow.LastTryAt)):
 				list = append(list, pushRef{m, f})
 			default:
 				diverged = append(diverged, divergedRef{m.Ref, m.Expect, f})
