@@ -86,6 +86,7 @@ type request struct {
 	Restored []restorePrint `json:"restored_paths,omitempty"`
 	Erase    []format.ID    `json:"erase,omitempty"` // contents, changesets and tags that are replaced whole
 	Took     []format.RowID `json:"took,omitempty"`  // the blocks that this one took over
+	Again    bool           `json:"again,omitempty"` // runs again after a restore
 }
 
 func parseRequest(b []byte) (*request, error) {

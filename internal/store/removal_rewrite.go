@@ -77,92 +77,35 @@ func plainTail(tail []byte, tag bool) []byte {
 }
 
 // recordedEdits gives the edits of the record of this removal. Only a removal
-// that runs again after a restore has one when its new values are chosen.
-func (s *Store) recordedEdits(ctx context.Context, id format.RowID) (map[string][]edit, error) {
-	b, err := s.readObject(ctx, "removals/"+id.String()+".json")
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
+// that runs again after a restore has one when its new values are chosen. Such a
+// one also takes those of the other rows of its request, its own first: after a
+// restore of a backup from before a split, it can run in a pool that holds what
+// only another record names.
+func (s *Store) recordedEdits(ctx context.Context, j *job) (map[string][]edit, error) {
+	var ids []format.RowID
+	if j.req.Again {
+		var err error
+		if ids, err = rowIDs(ctx, s.db.Read, `SELECT removal_id FROM removals WHERE case_id=$1 AND removal_id<>$2
+			ORDER BY removal_id`, j.caseID[:], j.id[:]); err != nil {
+			return nil, err
+		}
 	}
-	if err != nil {
-		return nil, err
-	}
-	var f RemovalRecord
-	if err := json.Unmarshal(b, &f); err != nil {
-		return nil, fmt.Errorf("%w: removals/%s: %w", format.ErrDamaged, id, err)
-	}
-	return f.Edits, nil
-}
-
-// madeBefore gives the targets that a removal of the same request has run in
-// this pool, by their id. After a restore of a backup from before a split, both
-// rows of a request run in one pool, and the edits of the second do not fit what
-// the first has left. Only what the record of the first one edits counts: a text
-// that only its search found there may not be all that the second takes.
-func (s *Store) madeBefore(ctx context.Context, j *job) (map[string][]edit, error) {
-	ids, err := rowIDs(ctx, s.db.Read, `SELECT removal_id FROM removals
-		WHERE case_id=$1 AND pool_id=$2 AND removal_id<>$3 AND state='done'`, j.caseID[:], j.pool[:], j.id[:])
 	out := map[string][]edit{}
-	for _, id := range ids {
-		edits, err := s.recordedEdits(ctx, id)
+	for _, id := range append(ids, j.id) {
+		b, err := s.readObject(ctx, "removals/"+id.String()+".json")
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
-		maps.Copy(out, edits)
+		var f RemovalRecord
+		if err := json.Unmarshal(b, &f); err != nil {
+			return nil, fmt.Errorf("%w: removals/%s: %w", format.ErrDamaged, id, err)
+		}
+		maps.Copy(out, f.Edits)
 	}
-	return out, err
-}
-
-// eraseMade takes along what a removal of the same request made of a content
-// that this one erases whole: the mask of the other may keep text that goes.
-// Both run in one pool after a restore of a backup from before a split.
-func (s *Store) eraseMade(ctx context.Context, j *job) error {
-	targets, err := removalTargets(ctx, s.db.Read, j.id)
-	if err != nil {
-		return err
-	}
-	for _, t := range targets {
-		if t.kind != "content" || len(t.replacement) != len(format.ID{}) {
-			continue
-		}
-		made, err := idList(ctx, s.db.Read, `SELECT x.replacement FROM removal_targets x
-			JOIN removals m ON m.removal_id=x.removal_id
-			WHERE m.case_id=$1 AND m.pool_id=$2 AND m.removal_id<>$3 AND m.state='done'
-			AND x.pool_id=$2 AND x.kind='content' AND x.target_id=$4 AND x.replacement IS NOT NULL`,
-			j.caseID[:], j.pool[:], j.id[:], t.id[:])
-		if err != nil {
-			return err
-		}
-		if len(made) == 0 {
-			continue
-		}
-		to, err := s.contentBytes(ctx, j.pool, format.ID(t.replacement))
-		if err != nil {
-			return err
-		}
-		if !wholeContent.Match(to) {
-			continue
-		}
-		for _, id := range made {
-			old, err := s.contentBytes(ctx, j.pool, id)
-			if errors.Is(err, sql.ErrNoRows) || err == nil && wholeContent.Match(old) {
-				continue // gone, or it keeps nothing
-			}
-			if err != nil {
-				return err
-			}
-			if err := s.update(ctx, func(tx *sql.Tx) error {
-				if err := insertTarget(ctx, tx, j.id, j.pool, "content", id); err != nil {
-					return err
-				}
-				_, err := tx.ExecContext(ctx, `UPDATE removal_targets SET replacement=$1 WHERE removal_id=$2
-					AND pool_id=$3 AND kind='content' AND target_id=$4`, t.replacement, j.id[:], j.pool[:], id[:])
-				return err
-			}); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
+	return out, nil
 }
 
 // restoredTail is the new tail that the edits of a record give, or nil. misfit
@@ -187,11 +130,17 @@ func (s *Store) replacements(ctx context.Context, j *job) (targetSet, error) {
 	if err != nil {
 		return nil, err
 	}
-	recorded, err := s.recordedEdits(ctx, j.id)
+	recorded, err := s.recordedEdits(ctx, j)
 	if err != nil {
 		return nil, err
 	}
-	before, err := s.madeBefore(ctx, j)
+	// After a restore, two rows of a request run in one pool. What the first
+	// rewrote stays as it made it: the edits and literals of the second do not
+	// fit what is left.
+	made, err := idList(ctx, s.db.Read, `SELECT x.target_id FROM removal_targets x
+		JOIN removals m ON m.removal_id=x.removal_id
+		WHERE m.case_id=$1 AND m.removal_id<>$2 AND m.state='done' AND x.pool_id=$3 AND x.kind IN ('tail','tag')`,
+		j.caseID[:], j.id[:], j.pool[:])
 	if err != nil {
 		return nil, err
 	}
@@ -205,7 +154,7 @@ func (s *Store) replacements(ctx context.Context, j *job) (targetSet, error) {
 		if t.replacement != nil || t.kind == "lfs" {
 			continue
 		}
-		if _, made := before[t.id.String()]; made && (t.kind == "tail" || t.kind == "tag") {
+		if (t.kind == "tail" || t.kind == "tag") && slices.Contains(made, t.id) {
 			continue
 		}
 		whole := slices.Contains(j.req.Erase, t.id)

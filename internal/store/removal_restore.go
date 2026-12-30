@@ -15,6 +15,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"maps"
 	"path"
 	"slices"
 	"strings"
@@ -64,7 +65,7 @@ func (s *Store) RemovalRestore(ctx context.Context) error {
 			continue
 		}
 		slog.WarnContext(ctx, "the database is from before a removal: it runs again", "removal_id", f.RemovalID.String())
-		if err := s.restore(ctx, files[i:]); err != nil {
+		if err := s.restore(ctx, files, i); err != nil {
 			return fmt.Errorf("run the removal %s again: %w", f.RemovalID, err)
 		}
 	}
@@ -84,33 +85,122 @@ func (s *Store) runsAgain(ctx context.Context, id format.RowID) (bool, error) {
 	return r.state == "blocked" || r.state == "running" && (r.phase == "scan" || r.phase == "ready" || r.phase == "rewrite"), nil
 }
 
-// restore runs the removal of the first record again. The others ran after it.
-func (s *Store) restore(ctx context.Context, records []RemovalRecord) error {
-	f := &records[0]
-	// Its repositories say where. The backup can be older than a split, or from
-	// the middle of one, with a row for the pool that the split has only begun.
-	pool, err := format.RowID{}, error(access.ErrNotFound)
+// poolFor gives the pool in which a record runs again, or sql.ErrNoRows if the
+// backup has nothing of it. Its repositories say where: the backup can be older
+// than a split, or from the middle of one, with a row for the pool that the
+// split has only begun.
+func (s *Store) poolFor(ctx context.Context, f *RemovalRecord) (format.RowID, error) {
 	for _, repo := range f.Repositories {
-		if pool, err = poolOf(ctx, s.db.Read, repo); !errors.Is(err, access.ErrNotFound) {
-			break
+		if pool, err := poolOf(ctx, s.db.Read, repo); !errors.Is(err, access.ErrNotFound) {
+			return pool, err
 		}
 	}
-	if errors.Is(err, access.ErrNotFound) {
-		pool = f.Pool
-		var one int
-		err = s.db.Read.QueryRowContext(ctx, `SELECT 1 FROM pools WHERE pool_id=$1`, pool[:]).Scan(&one)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil // nothing of it is in the backup
+	var one int
+	return f.Pool, s.db.Read.QueryRowContext(ctx, `SELECT 1 FROM pools WHERE pool_id=$1`, f.Pool[:]).Scan(&one)
+}
+
+// held gives, by kind and id, the contents that the repositories of a pool
+// still have: by an upload or LFS object of one, or in what one of them reaches.
+func (s *Store) held(ctx context.Context, pool format.RowID) (map[string]bool, error) {
+	g, err := s.graph(ctx, pool)
+	if err != nil {
+		return nil, err
+	}
+	repos, err := rowIDs(ctx, s.db.Read, `SELECT repo_id FROM repos WHERE pool_id=$1`, pool[:])
+	if err != nil {
+		return nil, err
+	}
+	reached := map[format.ID]bool{}
+	for _, repo := range repos {
+		of, err := s.reachedBy(ctx, repo, g)
+		if err != nil {
+			return nil, err
 		}
+		maps.Copy(reached, of)
+	}
+	out := map[string]bool{}
+	if err := each(ctx, s.db.Read, func(rows *sql.Rows) error {
+		var changeset, content []byte
+		err := rows.Scan(&changeset, &content)
+		if err == nil && reached[format.ID(changeset)] {
+			out["content"+string(content)] = true
+		}
+		return err
+	}, `SELECT changeset_id, content_id FROM changeset_files WHERE pool_id=$1 AND content_id IS NOT NULL`, pool[:]); err != nil {
+		return nil, err
+	}
+	given, err := idList(ctx, s.db.Read, `SELECT content_id FROM uploads WHERE pool_id=$1
+		UNION SELECT oid FROM lfs_objects WHERE pool_id=$1`, pool[:])
+	if err != nil {
+		return nil, err
+	}
+	for _, id := range given {
+		out["content"+string(id[:])], out["lfs"+string(id[:])] = true, true
+	}
+	return out, nil
+}
+
+// withCase gives the record with the edits of every record of its request and
+// with targets of the others, its own first. After a restore of a backup from
+// before the collector of a split ran, its pool can hold what only another one
+// names. A record that runs in the same pool gives all its targets. One of
+// another pool gives no content that a repository of this pool has: the removal
+// may have kept it here, as a file that stands at another path.
+func (s *Store) withCase(ctx context.Context, pool format.RowID, records []RemovalRecord, f RemovalRecord) (RemovalRecord, error) {
+	f.Targets = slices.Clone(f.Targets)
+	seen := map[string]bool{}
+	for _, t := range f.Targets {
+		seen[t.Kind+string(t.ID)] = true
+	}
+	edits := map[string][]edit{}
+	var held map[string]bool
+	for _, g := range records {
+		if g.CaseID != f.CaseID || g.RemovalID == f.RemovalID {
+			continue
+		}
+		maps.Copy(edits, g.Edits)
+		in, err := s.poolFor(ctx, &g)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return f, err
+		}
+		same := err == nil && in == pool
+		if !same && held == nil {
+			if held, err = s.held(ctx, pool); err != nil {
+				return f, err
+			}
+		}
+		for _, t := range g.Targets {
+			key := t.Kind + string(t.ID)
+			if !seen[key] && (same || !held[key]) {
+				seen[key] = true
+				f.Targets = append(f.Targets, t)
+			}
+		}
+	}
+	maps.Copy(edits, f.Edits)
+	f.Edits = edits
+	return f, nil
+}
+
+// restore runs the removal of records[i] again. Those after it ran after it.
+func (s *Store) restore(ctx context.Context, records []RemovalRecord, i int) error {
+	pool, err := s.poolFor(ctx, &records[i])
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil // nothing of it is in the backup
 	}
 	if err != nil {
 		return err
 	}
+	later := slices.Clone(records[i:])
+	if later[0], err = s.withCase(ctx, pool, records, records[i]); err != nil {
+		return err
+	}
+	f := &later[0]
 	key, err := restoreKey(ctx, s.db.Read, pool)
 	if err != nil {
 		return err
 	}
-	req := &request{}
+	req := &request{Again: true}
 	for _, p := range f.Restore {
 		p.Key = key[:]
 		req.Prints = append(req.Prints, p)
@@ -119,7 +209,7 @@ func (s *Store) restore(ctx context.Context, records []RemovalRecord) error {
 		p.Key = key[:]
 		req.Restored = append(req.Restored, p)
 	}
-	targets, contents, err := s.restoreTargets(ctx, pool, records)
+	targets, contents, err := s.restoreTargets(ctx, pool, records, later)
 	if err != nil {
 		return err
 	}
@@ -249,14 +339,20 @@ func madeOf(records []RemovalRecord, id format.ID) (out []format.ID) {
 // what the removals made of it: the record keeps its id, and the purge only
 // takes the files that hold a text. So the first of them that is still there
 // stands in. Without one the whole content is erased.
-func (s *Store) newAgain(ctx context.Context, pool, was format.RowID, made []format.ID) (*Content, error) {
+func (s *Store) newAgain(ctx context.Context, pool format.RowID, records []RemovalRecord, made []format.ID) (*Content, error) {
+	// A split that the backup does not know stored it under another pool.
+	pools := []format.RowID{pool}
+	for _, f := range records {
+		if !slices.Contains(pools, f.Pool) {
+			pools = append(pools, f.Pool)
+		}
+	}
 	store := func(b []byte) (*Content, error) {
 		c, err := s.writeFile(ctx, pool, bytes.NewReader(b), int64(len(b)), nil)
 		return c, disk(err)
 	}
 	for _, id := range made {
-		// A split that the backup does not know stored it under the other pool.
-		for _, in := range []format.RowID{was, pool} {
+		for _, in := range pools {
 			var names []string
 			prefix := "contents/" + in.String() + "/"
 			if err := s.objects().List(ctx, prefix+id.String()[:2]+"/"+id.String()+".", func(object string, _ int64, _ time.Time) error {
@@ -325,18 +421,19 @@ func (s *Store) lostContent(ctx context.Context, pool format.RowID, id format.ID
 	return false, only != 0, disk(err)
 }
 
-// restoreTargets makes the new values of the first record again from what the
-// backup has, so that the commits get the same git ids. The new tails wait for
-// the run: the edits fit only what the removals before this one have left.
-func (s *Store) restoreTargets(ctx context.Context, pool format.RowID, records []RemovalRecord) (out []removalTarget, contents []*Content, err error) {
-	f := &records[0]
+// restoreTargets makes the new values of the first record of later again from
+// what the backup has, so that the commits get the same git ids. The new tails
+// wait for the run: the edits fit only what the removals before this one have
+// left.
+func (s *Store) restoreTargets(ctx context.Context, pool format.RowID, records, later []RemovalRecord) (out []removalTarget, contents []*Content, err error) {
+	f := &later[0]
 	all := slices.Clone(f.Targets)
 	seen := map[string]bool{}
 	for _, t := range all {
 		seen[string(t.ID)] = true
 	}
 	// What a later removal wiped is gone for this one too, which takes it along.
-	for i, g := range records {
+	for i, g := range later {
 		ids := g.Dropped
 		if i > 0 {
 			for _, t := range g.Targets {
@@ -376,7 +473,7 @@ func (s *Store) restoreTargets(ctx context.Context, pool format.RowID, records [
 			case pointer:
 				x.kind = "lfs"
 			case lost: // a removal wiped it
-				c, err := s.newAgain(ctx, pool, f.Pool, madeOf(records, x.id))
+				c, err := s.newAgain(ctx, pool, records, madeOf(later, x.id))
 				if err != nil {
 					return nil, nil, err
 				}
