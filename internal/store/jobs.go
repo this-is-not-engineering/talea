@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
 
@@ -63,9 +64,33 @@ func (s *Store) clock(ctx context.Context, q querier) (int64, error) {
 	return t, err
 }
 
-// update runs f in one write transaction, again after a lost race.
+// fence is the key of the context of a job of a removal. Its value is the job.
+type fence struct{}
+
+var fencedKinds = []string{"removal_scan", "removal_run", "removal_repo"}
+
+// update runs f in one write transaction, again after a lost race. In the work of
+// a job of a removal the transaction commits only while this worker has the job:
+// one that lost it, also by a change of home, writes nothing (removal.md).
 func (s *Store) update(ctx context.Context, f func(tx *sql.Tx) error) error {
-	return s.db.Retry(ctx, func() error { return s.db.Tx(ctx, f) })
+	j, _ := ctx.Value(fence{}).(*Job)
+	if j == nil {
+		return s.db.Retry(ctx, func() error { return s.db.Tx(ctx, f) })
+	}
+	// The job before the transaction: renew has it too while it waits for the
+	// one writer of SQLite.
+	// shortcut: the lease is not renewed while f runs, as on SQLite before; a
+	// transaction near leaseLife would need a renewal of its own.
+	return j.hold(func(lease int64) error {
+		return s.db.Retry(ctx, func() error {
+			return s.db.Tx(ctx, func(tx *sql.Tx) error {
+				if err := f(tx); err != nil {
+					return err
+				}
+				return leased(ctx, tx, `UPDATE jobs SET lease_until=lease_until WHERE job_key=$1 AND lease_until=$2`, j.Key, lease)
+			})
+		})
+	})
 }
 
 // AddJob writes a job that may run after this time. A job with this key that
@@ -198,6 +223,9 @@ func (s *Store) RunJob(ctx context.Context, j *Job, work func(context.Context, *
 			}
 		}
 	}()
+	if slices.Contains(fencedKinds, j.Kind) {
+		working = context.WithValue(working, fence{}, j)
+	}
 	again, failed := work(working, j)
 	stop()
 	<-stopped
