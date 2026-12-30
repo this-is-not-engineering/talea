@@ -68,7 +68,7 @@ func (c *client) proveKey(ctx context.Context, file string) (string, error) {
 	if _, err := c.call(ctx, "whoami", access.WhoamiInput{}, &me); err != nil {
 		return "", err
 	}
-	u, err := url.Parse(c.base)
+	u, err := url.Parse(c.Server())
 	if err != nil {
 		return "", err
 	}

@@ -67,7 +67,6 @@ Found while the code was written, from 2026-12-29 on. Each line is a place where
 | `access.md`, "People: `tal login`" | Without a keychain `tal login` refuses, also with `--device`, so a machine without a desktop session gets no sign-in. | As the design says now. To decide |
 | `access.md`, "Sign-in" | No operation lists identities, and removing one does not end the tokens issued with it. | Open |
 | `access.md`, "`token_exchange`" | A provider that fails is asked again by each request. Only the limits per address bound this. An answer 200 with JSON that holds no keys is remembered for a minute. | Open, low |
-| `access.md`, "Sign-in" | An agent with `server_admin` and `credentials` cannot add an identity to its owner, but it can make a token for another administrator, and that one can. Read in the code, not run. | Open. To decide |
 | `access.md`, "Sign-in" | `identity_set` accepts a disabled person. | Open, low |
 | `removal.md`, "Building one directory" | A damaged base of a pool is not replaced: the new base is built from the old one, so the removal stays in `copies` with `last_error`. A base that is not on the disk keeps its row. Read in the code, not run. | Open |
 | `removal.md`, "`hold`" | The phase refuses no new tag and no new version of an erased path. A caller who writes them without a pause keeps the switch away, and the job tries again. Read in the code, not run. | Open, low |
@@ -77,7 +76,7 @@ Found while the code was written, from 2026-12-29 on. Each line is a place where
 | `removal.md`, "Step 3: the block" | A merge during a block answers 503 without the id of the removal. | Open, low |
 | `removal.md`, "Step 4: the scan" | The name of an empty directory is not found. | As the design says now. Open, low |
 | `removal.md`, "Operations", `files` without `rev` | A version that comes after the plan stays if another path has the same bytes, also when it holds a new secret. A literal removes such a text. | As the design says now. Open, low |
-| `removal.md`, "Tests that prove it" | Tests 2 and 16 and parts of 4, 5, 8, 11, 12 and 14 are not written; see the end of that file. | Open, before first use |
+| `removal.md`, "Tests that prove it" | Parts of tests 4, 5, 8, 11, 12 and 14 are not written, and tests 2 and 16 did not run as written; see the end of that file. | Open, before first use |
 | `events.md`, "Phase B: one run" | `problem` is cut to 4 KiB, so after a removal `follow_get` cannot list every ref that needs `overwrite`. | As the design says now. Open, medium |
 | `events.md`, "Phase B: one run" | LFS objects are uploaded one at a time. A ref that is held back still uses up its `overwrite`. For each such ref the history is read again. | As the design says now. Open, low |
 | `events.md`, "Phase B: one run" | After a removal the mirror cannot name a deleted branch whose name held the text. It stays on the forge until a person deletes it there. | As the design says now. Open, low |
@@ -89,7 +88,6 @@ Found while the code was written, from 2026-12-29 on. Each line is a place where
 | `large-files.md`, "Import" | The first run downloads the objects under the maintenance lock of the repository, so maintenance waits that long. | As built. Fix before heavy use |
 | `removal.md`, "`purge`" | A repository that the scan opened loses its git copy at the purge and answers "try again" until the copy is built from the rows. Measured with 5,000 small commits: 7 s on SQLite, 12 s on PostgreSQL. | As built. Open |
 | `removal.md`, "`purge`" | A push that runs during the purge can fail with a git message such as "unable to migrate objects" and not with "try again". Nothing moves, and a new push works. | Open, low |
-| `removal.md`, "Step 7: the rewrite" | A pushed commit that is byte for byte the new form of a commit in a running removal gets the git id that the switch needs. The switch then fails on the unique index, the removal never ends, and the repository stays closed. This needs a person who rewrote the same history with the same mask and pushes it before the switch. Seen in a review. | Open, fix before first use |
 | `removal.md`, "Step 3: the block" | Nothing expires in a pool while a removal is blocked or running. One that nobody starts or cancels keeps drafts, uploads and LFS objects for ever, and the drafts count against `open_drafts`. | As built. Open |
 | `removal.md` with `import.md` | An uploaded bundle that waits for import is lost at a removal. | It must be sent again |
 | `quality.md`, databases | The design names PostgreSQL 16. The tests ran on PostgreSQL 19.0 too: all packages, without the race detector, at commit 4f4abea. | No change |
@@ -105,6 +103,7 @@ Found while the code was written, from 2026-12-29 on. Each line is a place where
 | `large-files.md`, "Attributes" | One shared empty repository needs a directory that the function does not get. | One for each call |
 | `large-files.md`, "Attributes" | A failure of git counts as `invalid`, also when the disk is full. | As the design says |
 | `access.md`, signatures | `x/crypto/ssh` is said to be there already, but it is not in `go.mod`. | The standard library |
+| `quality.md`, `client` | The design does not say what the package has besides the operations. | Uploads, `raw` (a `rev` is needed), `archive`, the upload of a bundle and `Do` for other routes. No method repeats a call. Events are the calls of `events` with `wait_s`. |
 | `servers.md`, "Put to a bucket" | A 412 for a `contents/` name was said to be impossible. It happens when the answer of the first try is lost. | Success, as for `git/` |
 | `servers.md`, "Making one" | The files of a pack other than `.pack` can change under their name, so a hash of an earlier row may be old. | Only the hash of a `.pack` is reused |
 | `servers.md`, "Snapshots" | The packs of a fork lack what its base holds. With no base they would pass for complete. | The snapshot is skipped, and the rows stand in |

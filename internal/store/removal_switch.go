@@ -486,6 +486,24 @@ func (s *Store) reclose(ctx context.Context, tx *sql.Tx, j *job) ([]format.RowID
 	return repos, err
 }
 
+// dropTaken drops all prepared rows if an object that came after one of them has
+// its new git id, as a push of the same rewrite does: two rows cannot share it.
+// The next round sees the object and chooses another id (distinct). All rows,
+// because descendants and messages name the id.
+func dropTaken(ctx context.Context, tx *sql.Tx, j *job) (bool, error) {
+	res, err := tx.ExecContext(ctx, `DELETE FROM removal_rewrites WHERE removal_id=$1 AND EXISTS (
+		SELECT 1 FROM removal_rewrites x WHERE x.removal_id=$1 AND (
+			x.kind='commit' AND EXISTS (SELECT 1 FROM changesets c
+				WHERE c.pool_id=$2 AND c.git_id=x.new_git_id AND c.changeset_id<>x.object_id)
+			OR x.kind='tag' AND EXISTS (SELECT 1 FROM tags t
+				WHERE t.pool_id=$2 AND t.git_id=x.new_git_id AND t.tag_id<>x.object_id)))`, j.id[:], j.pool[:])
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
 // RemovalSwitch exchanges the old values for the new ones in one transaction.
 // base is nil when the pool keeps its base.
 func (s *Store) RemovalSwitch(ctx context.Context, id format.RowID, base *NewBase) error {
@@ -530,6 +548,9 @@ func (s *Store) RemovalSwitch(ctx context.Context, id format.RowID, base *NewBas
 				return nil
 			}
 			var err error
+			if again, err = dropTaken(ctx, tx, j); err != nil || again {
+				return err
+			}
 			if again, err = s.unswitched(ctx, tx, j, since); err != nil || again {
 				return err
 			}

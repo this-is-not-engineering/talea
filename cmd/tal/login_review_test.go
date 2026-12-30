@@ -130,7 +130,7 @@ func TestSignInAgainKeepsTheAccount(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "account ana-2, not of ana ") {
 		t.Error("another account is taken:", err)
 	}
-	if _, err := os.Stat(stored); err == nil || c.token != "x" {
+	if _, err := os.Stat(stored); err == nil || c.Token != "x" {
 		t.Error("the sign-in of ana is replaced")
 	}
 }
