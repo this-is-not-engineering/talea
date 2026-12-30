@@ -236,3 +236,58 @@ func TestRoomiestServer(t *testing.T) {
 		}
 	})
 }
+
+// A server whose own lease has ended, or whose row is gone, claims nothing: the
+// database clock may have jumped, or the machine was suspended.
+func TestClaimNeedsOwnLease(t *testing.T) {
+	eachStore(t, func(t *testing.T, s *Store) {
+		repo, _ := newRepo(t, s, "shop")
+		dead := serverOf(t, s, "dead", -time.Second, 0)
+		exec(t, s, `UPDATE homes SET server_id = $1`, dead[:])
+		claimHome(t, s, repo, serverOf(t, s, "late", -time.Second, 0), "late", 0)
+		claimHome(t, s, repo, format.RowID{9}, "gone", 0)
+		claimHome(t, s, repo, serverOf(t, s, "a", time.Hour, 0), "a", 2)
+	})
+}
+
+// A claim that waits for the start of a server sees the row of that server, and
+// leaves it its home.
+func TestClaimWaitsForAStart(t *testing.T) {
+	eachStore(t, func(t *testing.T, s *Store) {
+		if !s.db.Postgres() {
+			return
+		}
+		repo, _ := newRepo(t, s, "shop")
+		a, dead := serverOf(t, s, "a", time.Hour, 0), serverOf(t, s, "dead", -time.Second, 0)
+		exec(t, s, `UPDATE homes SET server_id = $1`, dead[:])
+		// As register does: the row of the server and its home in one transaction.
+		tx, err := s.db.Write.BeginTx(ctx, nil)
+		must(t, err)
+		defer tx.Rollback()
+		b := format.RowID{7}
+		_, err = tx.ExecContext(ctx, `INSERT INTO servers (server_id, name, addr, cert_sha256, release, disk_free, started_at, lease_until)
+			VALUES ($1,'b','b.example.com:7443',$2,1,0,0,$3)`, b[:], make([]byte, 32), int64(1)<<62)
+		must(t, err)
+		_, err = tx.ExecContext(ctx, `UPDATE homes SET server_id = $1, epoch = epoch + 1`, b[:])
+		must(t, err)
+
+		claimed := make(chan bool, 1)
+		go func() {
+			_, ok, err := s.ClaimHome(ctx, repo, a, "a")
+			if err != nil {
+				t.Error(err)
+			}
+			claimed <- ok
+		}()
+		for deadline := time.Now().Add(4 * time.Second); one[int](t, s, `SELECT count(*) FROM pg_stat_activity
+			WHERE datname = current_database() AND wait_event_type = 'Lock'`) == 0; time.Sleep(20 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatal("the claim does not wait")
+			}
+		}
+		must(t, tx.Commit())
+		if <-claimed {
+			t.Error("took the home of a server that has just started")
+		}
+	})
+}

@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/this-is-not-engineering/talea/internal/access"
 	"github.com/this-is-not-engineering/talea/internal/db"
 	"github.com/this-is-not-engineering/talea/internal/format"
 	"github.com/this-is-not-engineering/talea/internal/store"
@@ -101,18 +102,19 @@ func (h homes) find(ctx context.Context, repo format.RowID) (store.Home, error) 
 }
 
 // next waits, after tried did not answer as the home, for another server or
-// epoch.
+// epoch. When its time is over it says ErrNotHome, whatever it saw last.
 func (h homes) next(ctx context.Context, repo format.RowID, tried store.Home) (store.Home, error) {
 	ctx, cancel := context.WithTimeout(ctx, nextWait)
 	defer cancel()
 	for {
 		home, err := h.find(ctx, repo)
 		switch {
-		case err != nil && !errors.Is(err, db.ErrUnavailable):
+		case errors.Is(err, access.ErrNotFound):
 			return home, err
 		case err == nil && home.Live && (home.Server != tried.Server || home.Epoch != tried.Epoch):
 			return home, nil
 		}
+		// Any other error may pass: the database was away, or no server has space.
 		select {
 		case <-ctx.Done():
 			return store.Home{}, store.ErrNotHome

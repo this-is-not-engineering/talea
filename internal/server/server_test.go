@@ -25,6 +25,9 @@ import (
 var ctx = context.Background()
 
 func TestMain(m *testing.M) {
+	// The disk of the machine says nothing about the tests. TestFullDisk tests
+	// the rule.
+	homeShare = 0
 	if config := os.Getenv("TAL_TEST_SERVE"); config != "" {
 		serveChild(config)
 	}

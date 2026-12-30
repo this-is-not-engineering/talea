@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"io"
 	"io/fs"
 	"log/slog"
@@ -26,6 +27,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/this-is-not-engineering/talea/internal/access"
 	"github.com/this-is-not-engineering/talea/internal/db"
 	"github.com/this-is-not-engineering/talea/internal/format"
 	"github.com/this-is-not-engineering/talea/internal/store"
@@ -667,6 +669,23 @@ func TestFindAndClaim(t *testing.T) {
 		moved, err := h.next(ctx, repo, home)
 		if err != nil || moved.Server != b || moved.Epoch != home.Epoch+1 {
 			t.Error("next:", moved, err)
+		}
+
+		// An error of the database does not end the wait; it may pass.
+		execute(t, w.cfg, `ALTER TABLE homes RENAME TO homes_away`)
+		defer time.AfterFunc(700*time.Millisecond, func() {
+			execute(t, w.cfg, `ALTER TABLE homes_away RENAME TO homes`)
+		}).Stop()
+		if back, err := h.next(ctx, repo, home); err != nil || back.Server != b {
+			t.Error("next after an error:", back, err)
+		}
+		if _, err := h.next(ctx, format.RowID{9}, home); !errors.Is(err, access.ErrNotFound) {
+			t.Error("next of no repository:", err)
+		}
+		// Its own time ends during a query.
+		nextWait = time.Nanosecond
+		if _, err := h.next(ctx, repo, moved); err != store.ErrNotHome {
+			t.Error("next with no time:", err)
 		}
 
 		// The job loop: the claim first, the job in the next round.
