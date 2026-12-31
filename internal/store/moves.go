@@ -811,8 +811,7 @@ func (x *mover) apply(mv *Move, cur, next *refTarget, out *Moved) error {
 		}
 	}
 	for _, r := range raised {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM drafts WHERE repo_id=$1 AND changeset_id IN
-			(SELECT changeset_id FROM changesets WHERE pool_id=$2 AND chain_id=$3 AND depth>$4 AND depth<=$5)`,
+		if _, err := tx.ExecContext(ctx, dropGainedDrafts,
 			repo, x.pool[:], r.chain, r.low, r.high); err != nil {
 			return err
 		}
@@ -1151,3 +1150,8 @@ func (x *mover) holdsRemoved(tip format.ID) error {
 	}
 	return nil
 }
+
+// what a move raised is on a branch, so it is no draft
+const dropGainedDrafts = `WITH s AS MATERIALIZED (SELECT changeset_id FROM changesets
+  WHERE pool_id=$2 AND chain_id=$3 AND depth>$4 AND depth<=$5)
+DELETE FROM drafts WHERE repo_id=$1 AND changeset_id IN (SELECT changeset_id FROM s)`

@@ -200,16 +200,30 @@ func (x *mover) targets(ref string) (string, string) {
 	return ref, ref
 }
 
+// $1 landed, $2 repository, $3 pool, $4 version, $5 and $6 targets
+const closeOpenChange = `WITH g AS MATERIALIZED (SELECT change_id FROM change_versions
+  WHERE pool_id=$3 AND changeset_id=$4 AND repo_id=$2)
+UPDATE changes SET landed_id=$1 WHERE repo_id=$2 AND landed_id IS NULL
+  AND target IN ($5,$6) AND change_id IN (SELECT change_id FROM g)`
+
 // closeChange marks the open change of version as landed with landed, if ref is
 // its target.
 func (x *mover) closeChange(ref string, version, landed format.ID) error {
 	a, b := x.targets(ref)
-	_, err := x.tx.ExecContext(x.ctx, `UPDATE changes SET landed_id=$1 WHERE repo_id=$2 AND landed_id IS NULL
-		AND target IN ($5,$6)
-		AND change_id IN (SELECT change_id FROM change_versions WHERE pool_id=$3 AND changeset_id=$4 AND repo_id=$2)`,
+	_, err := x.tx.ExecContext(x.ctx, closeOpenChange,
 		landed[:], x.m.Repo[:], x.pool[:], version[:], a, b)
 	return err
 }
+
+// $1 repository, $2 pool, $3 to $5 the span, $6 and $7 targets. The newest version in
+// the span is picked before the update, so no step runs once for each change.
+const closeGainedChanges = `WITH s AS MATERIALIZED (SELECT pool_id, changeset_id FROM changesets
+  WHERE pool_id=$2 AND chain_id=$3 AND depth>$4 AND depth<=$5),
+g AS MATERIALIZED (SELECT v.change_id, v.changeset_id,
+  row_number() OVER (PARTITION BY v.change_id ORDER BY v.version DESC) AS newest FROM s CROSS JOIN change_versions v
+  WHERE v.pool_id=s.pool_id AND v.changeset_id=s.changeset_id AND v.repo_id=$1)
+UPDATE changes SET landed_id=g.changeset_id FROM g
+WHERE g.newest=1 AND changes.repo_id=$1 AND changes.change_id=g.change_id AND changes.landed_id IS NULL AND changes.target IN ($6,$7)`
 
 // closeGained closes the changes whose version a move has put on the branch
 // ref, also one that another branch reached already.
@@ -227,14 +241,7 @@ func (x *mover) closeGained(ref string, cur, next *refTarget) error {
 		return err
 	}
 	for _, r := range gained {
-		if _, err := tx.ExecContext(ctx, `WITH s AS MATERIALIZED (SELECT pool_id, changeset_id FROM changesets
-			WHERE pool_id=$2 AND chain_id=$3 AND depth>$4 AND depth<=$5),
-			g AS MATERIALIZED (SELECT v.change_id FROM s CROSS JOIN change_versions v
-			WHERE v.pool_id=s.pool_id AND v.changeset_id=s.changeset_id AND v.repo_id=$1)
-			UPDATE changes SET landed_id=(SELECT v.changeset_id FROM change_versions v
-			WHERE v.repo_id=changes.repo_id AND v.change_id=changes.change_id AND v.changeset_id IN (SELECT changeset_id FROM s)
-			ORDER BY v.version DESC LIMIT 1)
-			WHERE repo_id=$1 AND landed_id IS NULL AND target IN ($6,$7) AND change_id IN (SELECT change_id FROM g)`,
+		if _, err := tx.ExecContext(ctx, closeGainedChanges,
 			repo[:], x.pool[:], r.chain, r.low, r.high, a, b); err != nil {
 			return err
 		}

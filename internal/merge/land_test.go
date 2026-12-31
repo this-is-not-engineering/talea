@@ -1204,6 +1204,9 @@ func TestLandFork(t *testing.T) {
 // inside a loop makes every other move wait.
 func TestLandInAnalyzedPool(t *testing.T) {
 	each(t, func(t *testing.T, e *env) {
+		if !e.d.Postgres() {
+			return // only PostgreSQL chooses a plan from such a guess
+		}
 		e.copies()
 		base := e.put(root, files{"f": "1\n"})
 		e.land(landIn(base))

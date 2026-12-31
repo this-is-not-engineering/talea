@@ -1,7 +1,9 @@
 package store
 
 import (
+	"bytes"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/rand/v2"
@@ -598,4 +600,105 @@ func TestReadableTag(t *testing.T) {
 		canRead(t, s, source, []bool{true, true, false}, inner, outer, loose)
 		canRead(t, s, fork, []bool{false, false, false}, inner, outer, loose)
 	})
+}
+
+// The statements of a move that join on pool_id, in a pool of 250 changesets
+// after ANALYZE, where every index on pool_id looks equally good. A move holds
+// the pool, so none of them may read the pool in a loop inside a loop. The rows
+// that PostgreSQL reads are counted, because a time limit would depend on the
+// load of the machine. It also checks which version a gained change landed as.
+func TestStatementsOfAMove(t *testing.T) {
+	eachStore(t, func(t *testing.T, s *Store) {
+		const line, size = 70, 250
+		repo, pool := newRepo(t, s, "shop")
+		var root, branch, third []byte
+		must(t, s.inTx(func(tx *sql.Tx) error {
+			run := func(q string, args ...any) {
+				_, err := tx.ExecContext(ctx, q, args...)
+				must(t, err)
+			}
+			add := func(chain, depth int, parent []byte) []byte {
+				id := format.ID{byte(chain), byte(depth)}
+				run(`INSERT INTO changesets (pool_id, changeset_id, tail, git_id, tree_id, generation, chain_id, depth, committed_at, created_at)
+					VALUES ($1,$2,$3,$4,$2,$5,$6,$5,0,0)`, pool[:], id[:], []byte("x"), id[:20], depth, chain)
+				if parent != nil {
+					run(`INSERT INTO changeset_parents VALUES ($1,$2,0,$3)`, pool[:], id[:], parent)
+				}
+				return id[:]
+			}
+			// A line of changesets, and one branch on its root for each draft
+			// and change.
+			root = add(0, 1, nil)
+			tip := root
+			for d := 2; d <= line; d++ {
+				tip = add(0, d, tip)
+				if d == 3 {
+					third = tip
+				}
+			}
+			for i := 1; i <= size-line; i++ {
+				branch = add(i, 2, root)
+				change := []byte{byte(i), 15: 0}
+				run(`INSERT INTO drafts VALUES ($1,$2,$3,NULL,0,0)`, repo[:], branch, pool[:])
+				run(`INSERT INTO changes VALUES ($1,$2,'','',1,NULL,0)`, repo[:], change)
+				run(`INSERT INTO change_versions VALUES ($1,$2,1,$3,$4)`, repo[:], change, branch, pool[:])
+			}
+			// One change with two versions on the line. The newer one is lower.
+			twice := []byte{255, 15: 0}
+			run(`INSERT INTO changes VALUES ($1,$2,'','',2,NULL,0)`, repo[:], twice)
+			run(`INSERT INTO change_versions VALUES ($1,$2,1,$3,$4)`, repo[:], twice, tip, pool[:])
+			run(`INSERT INTO change_versions VALUES ($1,$2,2,$3,$4)`, repo[:], twice, third, pool[:])
+			run(closeGainedChanges, repo[:], pool[:], 0, 0, line, "", "")
+			return nil
+		}))
+		if got := one[[]byte](t, s, `SELECT landed_id FROM changes WHERE change_id=$1`, []byte{255, 15: 0}); !bytes.Equal(got, third) {
+			t.Errorf("landed as %x, want the newest version %x", got, third)
+		}
+		if !s.db.Postgres() {
+			return // SQLite follows the written order of a CROSS JOIN
+		}
+		exec(t, s, `ANALYZE`)
+
+		last := size - line // the chain of the last branch
+		for _, c := range []struct {
+			name, stmt string
+			most       float64 // rows read
+			args       []any
+		}{
+			{"the parent below a chain", belowChain, 4 * size, []any{pool[:], last}},
+			{"parents on other chains", otherChainParents, 4 * size, []any{pool[:], last, 0, 2}},
+			// It looks at each changeset of the line in turn.
+			{"highest depth held", highestHeld, 2 * line * size, []any{pool[:], 0, line, repo[:]}},
+			{"close the pushed change", closeOpenChange, 4 * size, []any{branch, repo[:], pool[:], branch, "", ""}},
+			{"close the gained changes", closeGainedChanges, 4 * size, []any{repo[:], pool[:], last, 0, 2, "", ""}},
+			{"drop the gained drafts", dropGainedDrafts, 4 * size, []any{repo[:], pool[:], last, 0, 2}},
+		} {
+			tx, err := s.db.Write.BeginTx(ctx, nil)
+			must(t, err)
+			must(t, s.fixJoins(ctx, tx))
+			var raw []byte
+			must(t, tx.QueryRowContext(ctx, `EXPLAIN (ANALYZE, FORMAT JSON) `+c.stmt, c.args...).Scan(&raw))
+			must(t, tx.Rollback())
+			var out []struct{ Plan map[string]any }
+			must(t, json.Unmarshal(raw, &out))
+			if n := rowsRead(out[0].Plan); n > c.most {
+				t.Errorf("%s: read %.0f rows, at most %.0f are expected\n%s", c.name, n, c.most, raw)
+			}
+		}
+	})
+}
+
+// rowsRead counts the rows that the scans and joins of a plan looked at.
+func rowsRead(node map[string]any) float64 {
+	num := func(key string) float64 { v, _ := node[key].(float64); return v }
+	rows := num("Rows Removed by Join Filter")
+	if node["Relation Name"] != nil || node["CTE Name"] != nil {
+		rows += num("Actual Rows") + num("Rows Removed by Filter") + num("Rows Removed by Index Recheck")
+	}
+	rows *= num("Actual Loops")
+	kids, _ := node["Plans"].([]any)
+	for _, kid := range kids {
+		rows += rowsRead(kid.(map[string]any))
+	}
+	return rows
 }

@@ -55,8 +55,10 @@ WHERE p.pool_id=span_parents.pool_id AND p.changeset_id=span_parents.parent_id A
 GROUP BY p.chain_id`
 const held = `SELECT c.depth FROM changesets c WHERE c.pool_id=$1 AND c.chain_id=$2 AND c.depth<=$3 AND (
   EXISTS (SELECT 1 FROM refs r WHERE r.pool_id=c.pool_id AND r.changeset_id=c.changeset_id AND r.repo_id=$4)
-  OR EXISTS (SELECT 1 FROM changeset_parents e CROSS JOIN changesets k CROSS JOIN reached h
-    WHERE e.pool_id=c.pool_id AND e.parent_id=c.changeset_id
-      AND k.pool_id=e.pool_id AND k.changeset_id=e.changeset_id AND k.chain_id<>c.chain_id
-      AND h.repo_id=$4 AND h.chain_id=k.chain_id AND h.depth>=k.depth))
+  OR EXISTS (WITH kids AS MATERIALIZED (SELECT pool_id, changeset_id FROM changeset_parents
+      WHERE pool_id=c.pool_id AND parent_id=c.changeset_id),
+    k AS MATERIALIZED (SELECT k.chain_id, k.depth FROM kids CROSS JOIN changesets k
+      WHERE k.pool_id=kids.pool_id AND k.changeset_id=kids.changeset_id)
+    SELECT 1 FROM k CROSS JOIN reached h
+    WHERE k.chain_id<>c.chain_id AND h.repo_id=$4 AND h.chain_id=k.chain_id AND h.depth>=k.depth))
 ORDER BY c.depth DESC LIMIT 1`
