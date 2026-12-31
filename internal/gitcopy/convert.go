@@ -276,20 +276,17 @@ func (c *converter) history(tips []format.GitID, batch int, report *Report) erro
 	for _, id := range refs {
 		in.WriteString("^" + id.String() + "\n")
 	}
-	r, w := io.Pipe()
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		w.CloseWithError(Run(c.ctx, Command{
-			GitDir: c.source, Args: []string{"rev-list", "--topo-order", "--reverse", "--ignore-missing", "--stdin"},
-			Env: []string{"GIT_NO_REPLACE_OBJECTS=1"}, Stdin: strings.NewReader(in.String()), Stdout: w, Timeout: otherTimeout,
-		}))
-	}()
-	defer func() {
-		r.Close()
-		<-done
-	}()
-	lines := bufio.NewScanner(r)
+	// The whole list first: Run gives output that is read slowly only some
+	// seconds after git has ended. The ids are 41 bytes each, and c.seen holds
+	// them anyway.
+	var list bytes.Buffer
+	if err := Run(c.ctx, Command{
+		GitDir: c.source, Args: []string{"rev-list", "--topo-order", "--reverse", "--ignore-missing", "--stdin"},
+		Env: []string{"GIT_NO_REPLACE_OBJECTS=1"}, Stdin: strings.NewReader(in.String()), Stdout: &list, Timeout: otherTimeout,
+	}); err != nil {
+		return err
+	}
+	lines := bufio.NewScanner(&list)
 	for lines.Scan() {
 		var id format.GitID
 		if err := id.UnmarshalText(lines.Bytes()); err != nil {
