@@ -870,9 +870,9 @@ func TestFullDisk(t *testing.T) {
 		execute(t, w.cfg, `DELETE FROM servers`) // its lease would hold up the next start
 		s := member(t, w.cfg, "a")
 		late(s)
-		old := homeShare
-		homeShare = 2 // no disk has that
-		defer func() { homeShare = old }()
+		old := HomeShare
+		HomeShare = 2 // no disk has that
+		defer func() { HomeShare = old }()
 		repo := repoOfTheDead(t, s)
 		small := serverRow(t, w.cfg, "small", "small.example.com:7443", db.Release, time.Hour)
 		if err := s.claim(ctx, repo); err != errNoSpace {

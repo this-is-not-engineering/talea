@@ -31,7 +31,7 @@ func TestMain(m *testing.M) {
 		os.Exit(gitcopy.RunHook(os.Args[0], os.Stdin, os.Stdout, os.Stderr))
 	}
 	// These tests run on any disk, child servers too. TestFullDisk sets its own.
-	homeShare, gitcopy.LeastFreeImport = 0, 0
+	HomeShare, gitcopy.LeastFreeImport = 0, 0
 	if os.Getenv("TAL_TEST_AS") == "ssh" { // of the git that a test runs
 		os.Exit(sshAs(os.Args[1:]))
 	}

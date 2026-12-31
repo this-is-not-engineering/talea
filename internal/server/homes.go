@@ -19,7 +19,7 @@ import (
 // Variables only for the tests. The values are those of servers.md.
 var (
 	searchEvery = 2 * time.Second
-	homeShare   = 0.10 // of the disk must be free to take a home
+	HomeShare   = 0.10 // of the disk must be free to take a home; the tests of tal set 0
 	nextAsk     = 500 * time.Millisecond
 	nextWait    = 20 * time.Second
 )
@@ -45,11 +45,11 @@ func (s *instance) claim(ctx context.Context, repo format.RowID) error {
 		return err
 	}
 	to, name := s.id, s.name
-	if float64(st.Bavail) < homeShare*float64(st.Blocks) {
+	if float64(st.Bavail) < HomeShare*float64(st.Blocks) {
 		// The rows have bytes, not shares: measured by this disk.
 		var ok bool
 		var err error
-		to, name, ok, err = s.store.RoomiestServer(ctx, s.id, int64(homeShare*float64(st.Blocks)*float64(st.Bsize)))
+		to, name, ok, err = s.store.RoomiestServer(ctx, s.id, int64(HomeShare*float64(st.Blocks)*float64(st.Bsize)))
 		if err != nil {
 			return err
 		}
