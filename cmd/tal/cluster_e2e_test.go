@@ -338,10 +338,12 @@ func cluster(t *testing.T, dsn string, full bool) {
 			shortPauses++
 			time.Sleep(time.Duration(1+mrand.IntN(8)) * time.Second) // within the lease
 		} else {
-			pauses++
 			until(takeoverWithin, "the homes of a paused server are taken", taken)
 			if held > 0 {
+				pauses++
 				takeovers = append(takeovers, time.Since(at))
+			} else {
+				shortPauses++ // nothing to take: only the sleep below
 			}
 			// The others write before the paused one comes back.
 			time.Sleep(time.Duration(1+mrand.IntN(5)) * time.Second)
