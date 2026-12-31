@@ -449,6 +449,23 @@ func (s *Store) restoreTargets(ctx context.Context, pool format.RowID, records, 
 	for _, t := range all {
 		seen[string(t.ID)] = true
 	}
+	// What earlier removals masked of a file that goes whole is still that file:
+	// after a restore to before a split, both can be in one pool.
+	masked := map[format.ID]format.ID{} // to the file
+	for _, id := range f.Erase {
+		m := id
+		for _, g := range records[:len(records)-len(later)] {
+			for _, t := range g.Targets {
+				if t.Kind == "content" && t.Replacement != nil && bytes.Equal(t.ID, m[:]) && !slices.Contains(g.Erase, m) {
+					m = format.ID(t.Replacement)
+					if !seen[string(t.Replacement)] {
+						seen[string(t.Replacement)], masked[m] = true, id
+						all = append(all, fileTarget{Kind: "content", ID: t.Replacement})
+					}
+				}
+			}
+		}
+	}
 	// What a later removal wiped is gone for this one too, which takes it along.
 	for i, g := range later {
 		ids := slices.Clip(g.Dropped)
@@ -549,6 +566,21 @@ func (s *Store) restoreTargets(ctx context.Context, pool format.RowID, records, 
 			}
 		}
 		out = append(out, x)
+	}
+	// It gets what the file gets, so the commits get the ids that they had.
+	now := map[format.ID][]byte{}
+	for _, x := range out {
+		now[x.id] = x.replacement
+	}
+	// A file that gets nothing is not in this backup: its masked form stays.
+	out = slices.DeleteFunc(out, func(x removalTarget) bool {
+		id, ok := masked[x.id]
+		return ok && now[id] == nil
+	})
+	for i := range out {
+		if id, ok := masked[out[i].id]; ok {
+			out[i].replacement = now[id]
+		}
 	}
 	return out, contents, nil
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"fmt"
 	"io"
@@ -211,6 +212,36 @@ func holding(t *testing.T, dir, text string) (found []string) {
 		t.Fatal(err)
 	}
 	return found
+}
+
+// A removal ends whose path takes a file that is gone: the new git copy and the
+// purge need none of its bytes.
+func TestRemovalOfLostFile(t *testing.T) {
+	eachServed(t, func(t *testing.T, e *served) {
+		repo := e.repo("ana/app")
+		tip := e.commit(repo, "one", map[string]string{".env": "a template", "f": "1\n"})
+		e.set(repo, "refs/heads/main", format.ID{}, tip)
+		trimmed(t, t.TempDir(), "clone", "--quiet", e.url("ana/app"), "was")
+		lost := format.ID(sha256.Sum256([]byte("a template")))
+		files, err := filepath.Glob(filepath.Join(e.c.DataDir, "contents", "*", "*", lost.String()+".*"))
+		e.must(err)
+		if len(files) != 1 {
+			t.Fatal(files)
+		}
+		e.must(os.Remove(files[0]))
+		made, err := e.s.RemovalCreate(bg, e.ana, store.RemovalCreateInput{Repo: "ana/app",
+			Files: []store.RemovalFile{{Path: ".env"}}})
+		e.must(err)
+		e.removalJobs()
+		e.startRemoval(made.RemovalID)
+		e.removalJobs()
+		e.removalDone(made.RemovalID)
+		dir := t.TempDir()
+		trimmed(t, dir, "clone", "--quiet", e.url("ana/app"), "now")
+		if got := trimmed(t, dir+"/now", "show", "origin/main:.env"); !strings.HasPrefix(got, "erased ") {
+			t.Errorf(".env is %q", got)
+		}
+	})
 }
 
 // What the collector dropped, an upload and an LFS object with the same bytes
