@@ -1455,44 +1455,98 @@ func TestRemovalEndsWithLostFile(t *testing.T) {
 	}
 }
 
-// A literal is masked in the fork, and there a second removal takes the file
-// whole in ana/app. After a restore of a backup from before the split the first
-// one masks the file for both: what it made goes whole too.
-func TestRestoreOfErasedFileThatWasMasked(t *testing.T) {
+// onDiskAndBucket runs f with the contents in each of the two places.
+func onDiskAndBucket(t *testing.T, f func(t *testing.T, s *Store, dsn string)) {
 	quick(t)
-	const file = "hunter2 and the diagnosis of eve"
 	for _, place := range []string{"disk", "bucket"} {
 		t.Run(place, func(t *testing.T) {
 			eachBackup(t, func(t *testing.T, s *Store, dsn string) {
 				if place == "bucket" {
 					inBucket(t, s)
 				}
+				f(t, s, dsn)
+			})
+		})
+	}
+}
+
+// onlyRow creates a removal and runs only the row of one pool to its end. The
+// other rows are cancelled, or stay blocked and are given back.
+func onlyRow(t *testing.T, s *Store, in RemovalCreateInput, pool format.RowID, cancel bool) (rest []format.RowID) {
+	t.Helper()
+	made, err := s.RemovalCreate(ctx, ana, in)
+	must(t, err)
+	for _, b := range made.Blocked {
+		switch {
+		case format.RowID(one[[]byte](t, s, `SELECT pool_id FROM removals WHERE removal_id=$1`, b.RemovalID[:])) == pool:
+			finishRemoval(t, s, b.RemovalID)
+		case cancel:
+			_, err := s.RemovalCancel(ctx, ana, RemovalRef{b.RemovalID})
+			must(t, err)
+		default:
+			rest = append(rest, b.RemovalID)
+		}
+	}
+	return rest
+}
+
+func splitFork(t *testing.T, s *Store, fork format.RowID) {
+	t.Helper()
+	_, err := visibility(t, s, "ana/app", "private", fork.String())
+	must(t, err)
+	runJobs(t, s, "split_pool")
+	runJobs(t, s, "collect")
+}
+
+// Literals are masked in one pool or in both, and then a removal takes the same
+// file whole in ana/app. After a restore of a backup from before the split all
+// run in one pool: no masked form of the file comes back, also not one that no
+// record names.
+func TestRestoreOfErasedFileThatWasMasked(t *testing.T) {
+	const file = "hunter2 and swordfish and the diagnosis of eve"
+	for _, how := range []string{
+		"the fork masks it",
+		"the fork masks another file",
+		"the block of the other pool is taken over",
+		"both mask it, the fork first",
+		"both mask it, ana/app first",
+	} {
+		t.Run(how, func(t *testing.T) {
+			onDiskAndBucket(t, func(t *testing.T, s *Store, dsn string) {
 				repo, copied, shared := forkedApp(t, s, "one")
 				head := commit(t, s, repo, "two", map[string]string{"notes": file}, shared)
 				moveAll(t, s, callOf(repo, to(main_, shared, head)))
 				backup, err := s.Backup(ctx, dsn, filepath.Join(t.TempDir(), "backups"))
 				must(t, err)
-				_, err = visibility(t, s, "ana/app", "private", copied.String())
-				must(t, err)
-				runJobs(t, s, "split_pool")
-				runJobs(t, s, "collect")
-				own := commit(t, s, copied, "three", map[string]string{"notes": file}, shared)
+				splitFork(t, s, copied)
+				path, text := "notes", file
+				if how == "the fork masks another file" || how == "the block of the other pool is taken over" {
+					path, text = "other", "key hunter2"
+				}
+				own := commit(t, s, copied, "three", map[string]string{path: text}, shared)
 				moveAll(t, s, callOf(copied, to(main_, shared, own)))
-				mask, err := s.RemovalCreate(ctx, ana, RemovalCreateInput{Repo: "ana/copy",
-					Literals: []RemovalLiteral{{Find: "hunter2"}}})
-				must(t, err)
-				fork := poolID(t, s, copied)
-				for _, b := range mask.Blocked {
-					pool := one[[]byte](t, s, `SELECT pool_id FROM removals WHERE removal_id=$1`, b.RemovalID[:])
-					if format.RowID(pool) == fork {
-						finishRemoval(t, s, b.RemovalID)
-					} else {
-						_, err := s.RemovalCancel(ctx, ana, RemovalRef{b.RemovalID})
-						must(t, err)
+				fork := func() []format.RowID {
+					return onlyRow(t, s, RemovalCreateInput{Repo: "ana/copy", Literals: []RemovalLiteral{{Find: "hunter2"}}},
+						poolID(t, s, copied), how != "the block of the other pool is taken over")
+				}
+				app := func() {
+					onlyRow(t, s, RemovalCreateInput{Repo: "ana/app", Literals: []RemovalLiteral{{Find: "swordfish"}}},
+						poolID(t, s, repo), true)
+				}
+				in := RemovalCreateInput{Repo: "ana/app", Files: []RemovalFile{{Path: "notes", Rev: head.String()}}}
+				switch how {
+				case "both mask it, the fork first":
+					fork()
+					app()
+				case "both mask it, ana/app first":
+					app()
+					fork()
+				default:
+					if rest := fork(); len(rest) > 0 {
+						in.From = &rest[0]
 					}
 				}
-				erase, err := s.RemovalCreate(ctx, ana, RemovalCreateInput{Repo: "ana/app",
-					Files: []RemovalFile{{Path: "notes", Rev: head.String()}}})
+				erase, err := s.RemovalCreate(ctx, ana, in)
 				must(t, err)
 				for _, b := range erase.Blocked {
 					finishRemoval(t, s, b.RemovalID)
@@ -1508,6 +1562,94 @@ func TestRestoreOfErasedFileThatWasMasked(t *testing.T) {
 			})
 		})
 	}
+}
+
+// The fork has its own pool only after the backup, so its removal does not run
+// again. The masked file of the fork holds the rest of the erased one, and goes
+// with it.
+func TestRestoreOfErasedFileThatWasMaskedInAGonePool(t *testing.T) {
+	onDiskAndBucket(t, func(t *testing.T, s *Store, dsn string) {
+		repo := appRepo(t, s)
+		serverAdminAccount(t, s, ana)
+		_, err := visibility(t, s, "ana/app", "public")
+		must(t, err)
+		head := commit(t, s, repo, "one", map[string]string{"notes": "hunter2 and the diagnosis of eve"})
+		move(t, s, repo, main_, head)
+		backup, err := s.Backup(ctx, dsn, filepath.Join(t.TempDir(), "backups"))
+		must(t, err)
+		made, err := s.RepoFork(ctx, ana, format.RowID{}, RepoForkInput{Repo: "ana/app", To: "ana/copy"})
+		must(t, err)
+		splitFork(t, s, made.ID)
+		onlyRow(t, s, RemovalCreateInput{Repo: "ana/copy", Literals: []RemovalLiteral{{Find: "hunter2"}}},
+			poolID(t, s, made.ID), true)
+		onlyRow(t, s, RemovalCreateInput{Repo: "ana/app", Files: []RemovalFile{{Path: "notes", Rev: head.String()}}},
+			poolID(t, s, repo), true)
+		again := restoredStore(t, s, dsn, backup)
+		ran(t, again, repo)
+		noTrace(t, again, "the diagnosis of eve")
+		noFaults(t, again)
+	})
+}
+
+// The mask makes of the file the bytes of an ordinary file, which no removal
+// erased. It stays.
+func TestRestoreKeepsFileWithBytesOfMask(t *testing.T) {
+	mask := "changeme"
+	onDiskAndBucket(t, func(t *testing.T, s *Store, dsn string) {
+		repo, copied, shared := forkedApp(t, s, "one")
+		head := commit(t, s, repo, "two", map[string]string{".env": "PASSWORD=hunter2\n",
+			".env.example": "PASSWORD=changeme\n"}, shared)
+		moveAll(t, s, callOf(repo, to(main_, shared, head)))
+		backup, err := s.Backup(ctx, dsn, filepath.Join(t.TempDir(), "backups"))
+		must(t, err)
+		splitFork(t, s, copied)
+		own := commit(t, s, copied, "three", map[string]string{".env": "PASSWORD=hunter2\n"}, shared)
+		moveAll(t, s, callOf(copied, to(main_, shared, own)))
+		onlyRow(t, s, RemovalCreateInput{Repo: "ana/copy", Literals: []RemovalLiteral{{Find: "hunter2", Mask: &mask}}},
+			poolID(t, s, copied), true)
+		erase, err := s.RemovalCreate(ctx, ana, RemovalCreateInput{Repo: "ana/app",
+			Files: []RemovalFile{{Path: ".env", Rev: head.String()}}})
+		must(t, err)
+		for _, b := range erase.Blocked {
+			finishRemoval(t, s, b.RemovalID)
+		}
+		want := fileAt(t, s, poolID(t, s, repo), head, ".env.example")
+		again := restoredStore(t, s, dsn, backup)
+		ran(t, again, repo)
+		if got := fileAt(t, again, poolID(t, again, repo), head, ".env.example"); got != want {
+			t.Errorf(".env.example is %q, the removals made %q", got, want)
+		}
+		noFaults(t, again)
+	})
+}
+
+// The mask of the second removal makes the bytes that the first one erased.
+// After a restore the new content of the second is stored at the start, and the
+// purge of the first one leaves it.
+func TestRestoreOfMaskThatMakesWhatWasErased(t *testing.T) {
+	onDiskAndBucket(t, func(t *testing.T, s *Store, dsn string) {
+		repo := appRepo(t, s)
+		serverAdminAccount(t, s, ana)
+		head := commit(t, s, repo, "one", map[string]string{"old.env": "PASSWORD=***REMOVED***\n", "config": "PASSWORD=hunter2\n"})
+		move(t, s, repo, main_, head)
+		backup, err := s.Backup(ctx, dsn, filepath.Join(t.TempDir(), "backups"))
+		must(t, err)
+		pool := poolID(t, s, repo)
+		onlyRow(t, s, RemovalCreateInput{Repo: "ana/app", Files: []RemovalFile{{Path: "old.env", Rev: head.String()}}}, pool, true)
+		onlyRow(t, s, RemovalCreateInput{Repo: "ana/app", Literals: []RemovalLiteral{{Find: "hunter2"}}}, pool, true)
+		want := fileAt(t, s, pool, head, "config")
+		again := restoredStore(t, s, dsn, backup)
+		ran(t, again, repo)
+		if got := fileAt(t, again, poolID(t, again, repo), head, "config"); got != want {
+			t.Errorf("config is %q, the removals made %q", got, want)
+		}
+		noTrace(t, again, "hunter2")
+		// In a bucket the first one also takes along the file that the second wiped,
+		// and tal verify reports removed_content (build-notes.md).
+		if s.bucket == nil {
+			noFaults(t, again)
+		}
+	})
 }
 
 // The file that was erased came after the backup, and a file that the backup

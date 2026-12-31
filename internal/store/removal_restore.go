@@ -221,6 +221,12 @@ func (s *Store) restore(ctx context.Context, records []RemovalRecord, i int) err
 		p.Key = key[:]
 		req.Restored = append(req.Restored, p)
 	}
+	// What earlier removals masked of a content that goes whole holds its text
+	// too, also in files of a pool that is gone: the purge takes those that have
+	// no row.
+	for _, id := range f.Erase {
+		req.Erase = append(req.Erase, formsOf(records[:i], id)...)
+	}
 	targets, contents, err := s.restoreTargets(ctx, pool, records, later)
 	if err != nil {
 		return err
@@ -352,6 +358,77 @@ func madeOf(records []RemovalRecord, id format.ID) (out []format.ID) {
 	return out
 }
 
+// formsOf gives all that the removals of the records made of a content.
+func formsOf(records []RemovalRecord, id format.ID) []format.ID {
+	ids := []format.ID{id}
+	for _, f := range records {
+		for _, t := range f.Targets {
+			if t.Kind == "content" && len(t.Replacement) == len(format.ID{}) && slices.Contains(ids, format.ID(t.ID)) {
+				ids = append(ids, format.ID(t.Replacement))
+			}
+		}
+	}
+	return ids[1:]
+}
+
+// erasedLater gives, by content of this pool, the new content of a later removal
+// of another pool that erased it whole. This pool may only mask it: a masked
+// form would stay, and a file that only has the bytes of such a form is not to
+// go. So what the other pool erased, and what it had masked that from, get that
+// new content at once, before this pool masks them.
+func (s *Store) erasedLater(ctx context.Context, pool format.RowID, records []RemovalRecord, i int) (map[format.ID]*Content, error) {
+	out := map[format.ID]*Content{}
+	for j := i + 1; j < len(records); j++ {
+		g := records[j]
+		if g.Pool == records[i].Pool {
+			continue
+		}
+		in, err := s.poolFor(ctx, &g)
+		if errors.Is(err, sql.ErrNoRows) || err == nil && in != pool {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		for _, t := range g.Targets {
+			// An LFS object that goes whole keeps its bytes and has no edit.
+			if t.Kind != "content" || !slices.Contains(g.Erase, format.ID(t.ID)) || len(g.Edits[format.ID(t.ID).String()]) != 1 {
+				continue
+			}
+			ids := []format.ID{format.ID(t.ID)}
+			for _, h := range slices.Backward(records[:j]) {
+				for _, x := range h.Targets {
+					if h.Pool == g.Pool && x.Kind == "content" && len(x.Replacement) == len(format.ID{}) &&
+						slices.Contains(ids, format.ID(x.Replacement)) {
+						ids = append(ids, format.ID(x.ID))
+					}
+				}
+			}
+			token := g.Edits[format.ID(t.ID).String()][0].New
+			var c *Content
+			for _, id := range ids {
+				if out[id] != nil || slices.Contains(records[i].Erase, id) {
+					continue
+				}
+				has, err := column(ctx, s.db.Read, `SELECT content_id FROM contents WHERE pool_id=$1 AND content_id=$2`, pool[:], id[:])
+				if err != nil {
+					return nil, err
+				}
+				if len(has) == 0 {
+					continue
+				}
+				if c == nil {
+					if c, err = s.writeFile(ctx, pool, bytes.NewReader(token), int64(len(token)), nil); err != nil {
+						return nil, disk(err)
+					}
+				}
+				out[id] = c
+			}
+		}
+	}
+	return out, nil
+}
+
 // newAgain stores the new content of a target whose old bytes are gone. made is
 // what the removals made of it: the record keeps its id, and the purge only
 // takes the files that hold a text. So the first of them that is still there
@@ -449,22 +526,9 @@ func (s *Store) restoreTargets(ctx context.Context, pool format.RowID, records, 
 	for _, t := range all {
 		seen[string(t.ID)] = true
 	}
-	// What earlier removals masked of a file that goes whole is still that file:
-	// after a restore to before a split, both can be in one pool.
-	masked := map[format.ID]format.ID{} // to the file
-	for _, id := range f.Erase {
-		m := id
-		for _, g := range records[:len(records)-len(later)] {
-			for _, t := range g.Targets {
-				if t.Kind == "content" && t.Replacement != nil && bytes.Equal(t.ID, m[:]) && !slices.Contains(g.Erase, m) {
-					m = format.ID(t.Replacement)
-					if !seen[string(t.Replacement)] {
-						seen[string(t.Replacement)], masked[m] = true, id
-						all = append(all, fileTarget{Kind: "content", ID: t.Replacement})
-					}
-				}
-			}
-		}
+	erased, err := s.erasedLater(ctx, pool, records, len(records)-len(later))
+	if err != nil {
+		return nil, nil, err
 	}
 	// What a later removal wiped is gone for this one too, which takes it along.
 	for i, g := range later {
@@ -502,6 +566,9 @@ func (s *Store) restoreTargets(ctx context.Context, pool format.RowID, records, 
 		case "name":
 			x.replacement = t.Replacement
 		case "content", "dropped", "lfs":
+			if erased[x.id] != nil {
+				continue
+			}
 			lost, pointer, err := s.lostContent(ctx, pool, x.id)
 			if err != nil {
 				return nil, nil, err
@@ -567,20 +634,9 @@ func (s *Store) restoreTargets(ctx context.Context, pool format.RowID, records, 
 		}
 		out = append(out, x)
 	}
-	// It gets what the file gets, so the commits get the ids that they had.
-	now := map[format.ID][]byte{}
-	for _, x := range out {
-		now[x.id] = x.replacement
-	}
-	// A file that gets nothing is not in this backup: its masked form stays.
-	out = slices.DeleteFunc(out, func(x removalTarget) bool {
-		id, ok := masked[x.id]
-		return ok && now[id] == nil
-	})
-	for i := range out {
-		if id, ok := masked[out[i].id]; ok {
-			out[i].replacement = now[id]
-		}
+	for id, c := range erased {
+		contents = append(contents, c)
+		out = append(out, removalTarget{kind: "content", id: id, replacement: c.ID[:]})
 	}
 	return out, contents, nil
 }

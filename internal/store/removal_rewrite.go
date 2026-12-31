@@ -146,6 +146,17 @@ func (s *Store) replacements(ctx context.Context, j *job) (targetSet, error) {
 		return err
 	}
 	for _, t := range all {
+		// After a restore the new contents are stored at the start. An earlier
+		// removal that erased the same bytes has deleted one since: choose again.
+		if j.req.Again && t.kind == "content" && t.replacement != nil {
+			has, err := column(ctx, s.db.Read, `SELECT content_id FROM contents WHERE pool_id=$1 AND content_id=$2`, j.pool[:], t.replacement)
+			if err != nil {
+				return nil, err
+			}
+			if len(has) == 0 {
+				t.replacement = nil
+			}
+		}
 		if t.replacement != nil || t.kind == "lfs" {
 			continue
 		}
