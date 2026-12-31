@@ -1,6 +1,7 @@
 package gitcopy
 
 import (
+	"database/sql"
 	"os"
 	"path/filepath"
 	"strings"
@@ -23,17 +24,25 @@ func pair(t *testing.T, e *served) (*served, *taltest.S3) {
 	return other, fake
 }
 
-// pooled makes ana/app with the text and a fork without it, both with a copy and
-// with e as their home, and blocks and starts the removal of the text.
-func (e *served) pooled(secret string) (app, fork, id format.RowID) {
+// pooled makes ana/app with the text and a fork of it, from before the text or
+// with it, both with e as their home, and blocks and starts the removal.
+func (e *served) pooled(secret string, forkHasText bool) (app, fork, id format.RowID) {
 	e.t.Helper()
 	app = e.repo("ana/app")
 	clean := e.commit(app, "clean", map[string]string{"f": "1\n"})
 	e.set(app, "refs/heads/main", format.ID{}, clean)
+	text := func() {
+		e.set(app, "refs/heads/main", clean, e.commit(app, "secret", map[string]string{"s.env": "S=" + secret}, clean))
+	}
+	if forkHasText {
+		text()
+	}
 	made, err := e.s.RepoFork(bg, e.ana, e.server, store.RepoForkInput{Repo: "ana/app", To: "ana/fork"})
 	e.must(err)
 	e.forkJobs("base", "git_copy")
-	e.set(app, "refs/heads/main", clean, e.commit(app, "secret", map[string]string{"s.env": "S=" + secret}, clean))
+	if !forkHasText {
+		text()
+	}
 	e.copyDir(app)
 	id = e.block(secret)
 	e.startRemoval(id)
@@ -46,7 +55,7 @@ func (e *served) pooled(secret string) (app, fork, id format.RowID) {
 func TestRemovalBaseFromAnotherServer(t *testing.T) {
 	eachServed(t, func(t *testing.T, e *served) {
 		other, _ := pair(t, e)
-		_, _, id := e.pooled("leaked-0123456789-abcdefgh")
+		_, _, id := e.pooled("leaked-0123456789-abcdefgh", false)
 		st, err := e.s.RemovalStateOf(bg, id)
 		e.must(err)
 		built, err := e.c.removalNewBase(bg, id, st.Pool)
@@ -73,7 +82,7 @@ func TestRemovalHomeChangesBeforeOpen(t *testing.T) {
 	eachServed(t, func(t *testing.T, e *served) {
 		const secret = "leaked-0123456789-abcdefgh"
 		other, fake := pair(t, e)
-		app, _, id := e.pooled(secret)
+		app, _, id := e.pooled(secret, false)
 		e.atHomes(id, e.c.removalCopies)
 		if _, err := os.Stat(e.c.work(app, id)); err != nil {
 			t.Fatal("no new copy at the home:", err)
@@ -100,6 +109,41 @@ func TestRemovalHomeChangesBeforeOpen(t *testing.T) {
 		trimmed(t, dir, "clone", "--quiet", other.url("ana/app"), "now")
 		if log := trimmed(t, dir+"/now", "log", "--all", "-p"); strings.Contains(log, secret) || !strings.Contains(log, "clean") {
 			t.Error("the clone:", log)
+		}
+	})
+}
+
+// Two repositories of one pool have two homes and both are at the step "copy":
+// each new copy has every parent of its commits.
+func TestRemovalTwoHomesOfOnePool(t *testing.T) {
+	eachServed(t, func(t *testing.T, e *served) {
+		const secret = "leaked-0123456789-abcdefgh"
+		other, _ := pair(t, e)
+		_, fork, id := e.pooled(secret, true)
+		e.exec(`UPDATE homes SET server_id = $1, epoch = epoch + 1 WHERE repo_id = $2`, other.server[:], fork[:])
+		both := false
+		for range 10 {
+			e.exec(`UPDATE jobs SET run_after=0 WHERE kind LIKE 'removal%' AND attempts=0`)
+			e.removalJobs()
+			// The step on the fork is left to its home.
+			var steps int
+			e.tx(func(tx *sql.Tx) error {
+				return tx.QueryRow(`SELECT count(*) FROM jobs WHERE kind='removal_repo' AND job_key LIKE '% copy'`).Scan(&steps)
+			})
+			both = both || steps > 0
+			other.removalJobs()
+		}
+		if !both {
+			t.Error("the home of the fork had no step copy")
+		}
+		e.removalDone(id)
+		for name, home := range map[string]*served{"ana/app": e, "ana/fork": other} {
+			dir := t.TempDir()
+			trimmed(t, dir, "clone", "--quiet", "--mirror", home.url(name), "now")
+			trimmed(t, dir+"/now", "fsck", "--full")
+			if log := trimmed(t, dir+"/now", "log", "--all", "-p"); strings.Contains(log, secret) || !strings.Contains(log, "clean") {
+				t.Error("the clone of", name, log)
+			}
 		}
 	})
 }
