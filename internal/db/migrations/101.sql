@@ -733,7 +733,7 @@ CREATE TABLE erased (
 CREATE TABLE servers (                   -- one row for each running process
   server_id   BYTEA  NOT NULL PRIMARY KEY CHECK (length(server_id) = 16), -- random at each start
   name        TEXT   NOT NULL,           -- belongs to the data directory; the same after a restart
-  addr        TEXT   NOT NULL,           -- host:port of the internal gRPC listener; '' with SQLite
+  addr        TEXT   NOT NULL,           -- host:port of the internal gRPC listener; '' without internal_addr, so always with SQLite
   cert_sha256 BYTEA  NOT NULL CHECK (length(cert_sha256) = 32),
   release     BIGINT NOT NULL,           -- number of the release, 1, 2, 3, ...
   disk_free   BIGINT NOT NULL,           -- bytes, for the choice of a home

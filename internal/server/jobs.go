@@ -15,8 +15,8 @@ import (
 	"github.com/this-is-not-engineering/talea/internal/store"
 )
 
-// jobRunners is the five goroutines of storage.md, "Jobs", without the one for
-// removal_* jobs, which has its own.
+// jobRunners is the goroutines that run the jobs of the store (storage.md,
+// "Jobs").
 const jobRunners = 4
 
 // importRunners is how many imports and follows run at once (import.md,

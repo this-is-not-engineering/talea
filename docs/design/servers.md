@@ -55,7 +55,7 @@ One JSON file, `tal serve --config /etc/talea/tal.json`, read with `encoding/jso
 ```
 
 - `database` is `sqlite` or a `postgres://` URL. The password comes from `PGPASSFILE` or `PGPASSWORD`, never from this file. The URL must have `sslmode=verify-full`, unless the host is a unix socket or a loopback address. Without this check, someone on the network could answer in place of the database, and the certificates between servers rest on it.
-- `contents` is `disk` or `{"endpoint": "https://s3.example", "region": "…", "bucket": "tal", "prefix": ""}`. Credentials come from the usual places: `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, a web identity file, or the metadata service of the machine.
+- `contents` is `disk` or `{"endpoint": "https://s3.example", "region": "…", "bucket": "tal", "prefix": ""}`. Credentials come from the usual places: `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, a web identity file, or the metadata service of the machine. `endpoint` must be `https`, without a path, a query or a password. `http` is allowed only for a loopback address. `tal serve` refuses anything else.
 - With `tls` empty, a proxy in front ends TLS. The server then accepts connections only from `trusted_proxies`, so a token never comes in clear from elsewhere. The caller's address comes from `X-Forwarded-For` only when the connection comes from `trusted_proxies`; the last address there that is not itself a trusted proxy counts.
 - `outgoing_hosts` lists the internal `host:port` that an import, a follow, a mirror or its LFS part may reach, for example `["git.internal:8443"]`. Public hosts on port 443 need no entry (`import.md`).
 - `ssh_addr` is for example `:22`. Empty means no git over SSH. `metrics_addr` is explained in `events.md`, `anonymous_read` and `issuers` in `access.md`.
@@ -173,7 +173,7 @@ The cache never answers alone. Every read first asks the database whether this r
 CREATE TABLE servers (                   -- one row for each running process
   server_id   BYTEA  NOT NULL PRIMARY KEY CHECK (length(server_id) = 16), -- random at each start
   name        TEXT   NOT NULL,           -- belongs to the data directory; the same after a restart
-  addr        TEXT   NOT NULL,           -- host:port of the internal gRPC listener; '' with SQLite
+  addr        TEXT   NOT NULL,           -- host:port of the internal gRPC listener; '' without internal_addr, so always with SQLite
   cert_sha256 BYTEA  NOT NULL CHECK (length(cert_sha256) = 32),
   release     BIGINT NOT NULL,           -- number of the release, 1, 2, 3, ...
   disk_free   BIGINT NOT NULL,           -- bytes, for the choice of a home
@@ -305,7 +305,7 @@ A git process can live longer than the server that started it, or than the role 
 
 ### Opening the git copy
 
-After a claim, the server makes the copy ready. Requests that need it wait up to 2 seconds, then get `unavailable` with `Retry-After`; `git-side.md` has the form for git. At most two restores run at once on a server; one that somebody waits for goes first.
+After a claim, the server makes the copy ready. Requests that need it wait up to 2 seconds, then get `unavailable` with `Retry-After`; `git-side.md` has the form for git. At most two restores run at once on a server; the others wait for a free place. One that somebody waits for does not go first.
 
 1. Make `git/<repo>/<epoch>.tmp/r.git` with `git init --bare --object-format=sha1 --ref-format=files`; git 2.43 does not know the second option and gets none. For a fork whose pool has a base, fetch the base first if it is not here, and write `objects/info/alternates`. If the pool has none yet, wait for the job `base`.
 2. Choose the source:
@@ -442,10 +442,10 @@ A load balancer spreads HTTPS and SSH connections over all servers, without stic
 | `import_start`, `import_get`, `import_stop`, `follow_*` | The server that got it. They write rows and jobs. `follow_start` also asks the source once with `git ls-remote`, which needs no git copy. |
 | `git clone`, `git fetch` | The server itself if it has a current copy, else a read copy, else the home. Forwarded as bytes. |
 | `GET /<owner>/<name>[/…]?go-get=1` | The server that got it |
-| Jobs that touch a git copy: import, follow, `follow_switch`, mirror, snapshot, repack, `base`, `unborrow`, the steps of a removal on one repository (`removal_repo`) | The home. Its job loop takes them, nobody forwards them. |
+| Jobs that touch a git copy: import, follow, `follow_switch`, mirror, snapshot, repack, `base`, `git_copy` (the copy of a new fork), `unborrow`, the steps of a removal on one repository (`removal_repo`) | The home. Its job loop takes them, nobody forwards them. |
 | The other jobs, `purge_repo`, `removal_scan` and `removal_run` among them | Any server |
 
-The job loop takes a job of the last kind only where it is the home. It is the statement of `storage.md` ("Jobs") with this inner query:
+The job loop takes a job that touches a git copy only where it is the home. It is the statement of `storage.md` ("Jobs") with this inner query:
 
 ```sql
 SELECT j.job_key FROM jobs j JOIN homes h ON h.repo_id = j.repo_id
@@ -657,7 +657,8 @@ receive-pack:  -c core.hooksPath=<data_dir>/hooks -c receive.procReceiveRefs=ref
 | Runs of `receive-pack`. The slot is taken when the first command arrives. | 1 for each processor | The same |
 | Runs for one repository | Half of the slots | The same. One repository cannot stop all others. |
 | Runs for one account | `git_at_once` in `access.md` | `rate_limited` |
-| Repack, snapshot, restore | 2 at once, `nice 10` | Wait in the job table |
+| Repack, snapshot and the other jobs of git copies | 2 at once; the git programs of `repack` and `unborrow` with `nice 10` | Wait in the job table |
+| Restore of a git copy | 2 at once | A request waits up to 2 seconds, then gets `unavailable` |
 | Runs of an import or a follow | 2 at once, each with half of the processors | Wait in the job table |
 | Pack in a push | 2 GiB | Git refuses. Larger histories come through `import`. |
 | The new objects of a push, unpacked | 8 GiB in all | Refused before anything is stored. A pack of 106 KB can hold 4 GB. |
@@ -748,7 +749,7 @@ Each release has a number, 1, 2, 3 and so on. It is the middle part of the tag: 
 - `CREATE INDEX CONCURRENTLY` and the wait for `pg_advisory_lock` run with `lock_timeout = 0` and `statement_timeout = 0`. The build of the index waits for every older transaction. With `lock_timeout = '1s'` it stopped at the first open one and left an invalid index; without a limit it waited and finished `[P]`. It blocks no writer.
 - Large updates of rows run as a job in small batches, not in the migration.
 - **A new form of data is read first and written later.** A server writes it only when `SELECT min(release) FROM servers WHERE lease_until > :now` is high enough. This is also how `format.md` raises a limit.
-- `buf breaking` compares `internal.proto` with the last release in CI. In the probe it accepted a new field and refused a changed type `[P]`.
+- `buf breaking` shall compare `internal.proto` with the last release in CI. This is not built yet (`quality.md`). In the probe it accepted a new field and refused a changed type `[P]`.
 
 With SQLite there is one server: `tal backup`, stop, start. To go back, restore the backup.
 
@@ -805,7 +806,7 @@ What the probes let us compute:
 | Disk for one git copy | 1.1 times its pack; the double during a full repack |
 | Snapshots | About 1.1 times each copy, more while old ones are kept |
 
-The cost of a land, of the native rows, and of PostgreSQL under load is not in the table, because no code exists. Step 2 measures it. Three servers are advised in C, because after the loss of one the other two carry its load during a release.
+The cost of a land, of the native rows, and of PostgreSQL under load is not in the table, because nobody has measured it yet. Three servers are advised in C, because after the loss of one the other two carry its load during a release.
 
 ## Operations
 
@@ -918,7 +919,7 @@ All on 2026-12-27, on Linux with 4 processors that other work loaded heavily (lo
 
 **From documentation, not run:** Google's S3 interface has its own header for conditional writes. Reports say that Backblaze B2 has none. Both work here, because nothing depends on it.
 
-**Not checked:** object storage in a cloud other than the one run below; `tal admin init` and `tal contents copy`, which are text only; read copies over HTTP; real servers on several machines; a failover of PostgreSQL; the systemd unit and the first start; `oom_score_adj` in real shortage; the memory limit with an import of ten million objects; `core.bigFileThreshold` and the memory settings; a whole land or push with real conversion, and so every number about them; the pack cache with git 2.98; the slot limits and the machine sizes, which are guesses.
+**Not checked:** object storage in a cloud other than the one run below; read copies over HTTP; real servers on several machines; a failover of PostgreSQL; the systemd unit and the first start; `oom_score_adj` in real shortage; the memory limit with an import of ten million objects; `core.bigFileThreshold` and the memory settings; a whole land or push with real conversion, and so every number about them; the pack cache with git 2.98; the slot limits and the machine sizes, which are guesses.
 
 **Built (2026-12-29):** the base of a pool and `unborrow` with git on one machine.
 

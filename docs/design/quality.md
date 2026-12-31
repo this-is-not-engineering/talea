@@ -824,9 +824,9 @@ All on 2026-12-27, with Go 1.27.5, git 2.43.0, PostgreSQL 16.16, `modernc.org/sq
 
 - The commands against GitHub and GitLab. The addresses in the GitLab line for pipelines and merge requests, `retract` and `apidiff` are from memory.
 - The workflow on GitHub, the container job, and the build of the newest git.
-- The power test. The scripts `compat.sh`, `repos.sh` and `newest-git.sh` do not exist.
+- The power test. `tools/` holds only `clientgen` so far. The scripts `build.sh`, `compat.sh`, `fuzz.sh`, `repos.sh` and `newest-git.sh`, the program `tools/load`, the file `tools/repos.txt` and the workflow `.github/workflows/test.yml` do not exist.
 - The load program. Only the way of measuring was tried.
-- The points of steps 3, 5 and 6, and the rules for removal, erasure and homes on real data: only their damages were tried.
+- The rules for removal, erasure and homes on the data of a real team: only their damages and made repositories were tried. The points of steps 3, 5 and 6 are now used in tests, but not 20 times each at night.
 - The two races with the weekly repack. Only the damage without the maintenance lock was seen, in the probes of `merging.md`, `git-side.md` and `events.md`.
 - The rules after `erased_known`, and the present text of `event_of_move`, beside a working server.
 - `other_repo_sees_nothing` as code. `no_erased_text` and `no_retired` are in the code since 2026-12-29 (`removal.md`). `copy_refs` and `copy_objects` are there since the same day, tested on both databases on one machine, not beside heavy traffic.

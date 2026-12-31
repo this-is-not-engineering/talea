@@ -438,7 +438,7 @@ RETURNING job_key, kind, repo_id, payload, attempts;      -- $1 now + 5 minutes,
 ```
 
 - `now` is the clock of the database on PostgreSQL (`servers.md`). The text is the same on both databases. The repeated `lease_until <= $2` matters: on PostgreSQL the second of two servers waits for the row and then tests it again. 16 workers took 2,000 jobs, none twice `[P]`. Kinds that need the git copy use the query in `servers.md`. Each change of home sets, in its transaction: `UPDATE jobs SET lease_until = 0, run_after = :now WHERE repo_id = :repo AND attempts > 0 AND kind IN (the kinds of a home)`.
-- Five goroutines run jobs. Each looks every second, and at once after a job was added in this process. One does only short kinds, so that a long import does not stop expiry. One does only `removal_*`, so that nothing can hold up a removal: `removal_scan` and `removal_run`, and when none of these is due, `removal_repo` of its homes.
+- Nine goroutines run jobs, and each looks every second. Four do the jobs on rows and contents, such as `expire`, `collect` and `split_pool`. Two do `import`, `follow`, `follow_switch` and `mirror`, and two do `purge_repo` and the other jobs on git copies, so that a long import does not stop expiry. One does only `removal_*`, so that nothing can hold up a removal: `removal_scan` and `removal_run`, and when none of these is due, `removal_repo` of its homes.
 - **The lease is the proof.** The worker keeps the `lease_until` that it wrote. It renews every minute. Each renewal and each end has `WHERE job_key = $1 AND lease_until = $2`, with the kept value as `$2`. No row: someone else has the job, so stop and write nothing more. `attempts` is no proof, because a repeating job sets it back to 0. A removal's job also checks the lease at the end of each of its transactions, and writes nothing without it. On PostgreSQL the renewal goes on beside that transaction; on SQLite it waits.
 - **A job must be safe to run twice.** A lease can end while the first worker still runs.
 - Done, single job: delete the row.
@@ -645,7 +645,7 @@ From memory, not read again: `CREATE INDEX CONCURRENTLY`, `syncfs`, advisory loc
 - A forced push that drops very many commits. It writes one draft for each.
 - The speed of "create and move" with the join of chains and the drafts of step 8. The table has it without them.
 - The other parts' share of `moveRefs`, `repo_fork`, `expire` and `purge_repo`.
-- A real power loss. A cloud object store other than one run by hand (see `servers.md`). Several servers.
+- A real power loss. A cloud object store other than one run by hand (see `servers.md`). Servers on several machines; several ran on one (`servers.md`).
 - `forced`, the walk over chains for protected branches, `draft_keep`, the daily limit in step 9 of create, the renewal of leases.
 - The delay before `unlink`. The probe deleted at once, which is harder for the races.
 - The answers for SHA-1 collisions. They follow from the unique indexes.

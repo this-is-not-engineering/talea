@@ -5,7 +5,7 @@
 //   GitHookService  on the unix socket that git's hook programs use.
 //
 // Rules for a change: only add fields and methods, and never reuse a number. Two
-// neighbouring releases must work together (`buf breaking` checks this).
+// neighbouring releases must work together (`buf breaking` shall check this; it is not built yet).
 //
 // Ids are raw bytes: 16 for a row id, 32 for a changeset, tag or content id, 20
 // for a git id. Paths are bytes, because git allows paths that are not valid
