@@ -51,6 +51,7 @@ type Copies struct {
 	restore chan struct{} // at most two copies are built at once
 	slots   runSlots
 	lists   chan struct{}
+	route   GitRunner // nil: Local
 
 	mu      sync.Mutex
 	closed  bool

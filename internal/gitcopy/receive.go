@@ -9,14 +9,12 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
-	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -136,21 +134,6 @@ func (c *Copies) mayPush(ctx context.Context, caller *access.Caller, repo *store
 	return nil
 }
 
-// advertisePush is step 1 of a push: the list of refs.
-func (c *Copies) advertisePush(w http.ResponseWriter, r *http.Request, dir string) error {
-	w.Header().Set("Content-Type", "application/x-git-receive-pack-advertisement")
-	w.Header().Set("Cache-Control", "no-cache")
-	ctx, cancel := context.WithCancel(r.Context())
-	defer cancel()
-	out := &reply{w: w, rc: http.NewResponseController(w), cancel: cancel,
-		first: []byte(pkt("# service=git-receive-pack\n") + "0000")}
-	err := Run(ctx, Command{Args: c.receiveArgs("--http-backend-info-refs", dir), Stdout: out, Timeout: runLimit})
-	if out.end() && err != nil {
-		return fmt.Errorf("%w: %w", errAnswered, err)
-	}
-	return err
-}
-
 // pushRequest is what the server reads of a push before git does.
 type pushRequest struct {
 	commands []pushCommand
@@ -232,25 +215,6 @@ func refusedReport(req pushRequest, text string) []byte {
 	return out.Bytes()
 }
 
-// feed is the request as git reads it. Run may give up on its copy of it while
-// the last read still waits, so the reads take turns.
-type feed struct {
-	mu sync.Mutex
-	r  io.Reader
-	rc *http.ResponseController
-}
-
-func (f *feed) Read(p []byte) (int, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	n, err := f.r.Read(p)
-	if err == io.EOF {
-		// Or the server takes the silence of a client that waits for a dead one.
-		f.rc.SetReadDeadline(time.Time{})
-	}
-	return n, err
-}
-
 // receivePack is POST git-receive-pack: one push.
 func (c *Copies) receivePack(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
@@ -259,131 +223,47 @@ func (c *Copies) receivePack(w http.ResponseWriter, r *http.Request) {
 	rc := http.NewResponseController(w)
 	rc.EnableFullDuplex() // git answers while it reads; HTTP/2 does so anyway
 	rc.SetReadDeadline(time.Now().Add(quiet))
-	body := &patient{r: r.Body, rc: rc}
 	caller, repo, no := c.door(r)
 	if no == nil {
 		no = c.mayPush(ctx, caller, repo)
 	}
-	var req pushRequest
-	// The client gets the reason, not a broken pipe: the rest is read and dropped.
+	h := NewHTTPStream(w, r.Body)
+	defer h.End()
+	compressed := r.Header.Get("Content-Encoding") != ""
+	// The client gets the reason for each ref, so the commands are read first.
 	refuse := func(no *refusal) {
+		var req pushRequest
+		if !compressed {
+			var err error
+			if _, req, err = readCommands(h, smallRequest); err != nil {
+				req = pushRequest{}
+			} else if len(req.commands) == 0 {
+				return // git tries the way before it sends a large request
+			}
+		}
 		c.log(ctx, "git_receive_pack", caller, r, no)
-		rc.SetWriteDeadline(time.Now().Add(quiet))
-		w.Write(refusedReport(req, no.text))
-		rc.Flush()
-		rc.SetReadDeadline(time.Now().Add(dropTime))
-		io.Copy(io.Discard, r.Body)
+		h.Write(refusedReport(req, no.text))
+		h.Drain()
 	}
-	if r.Header.Get("Content-Encoding") != "" {
+	switch {
+	case no != nil:
+		refuse(no)
+		return
+	case compressed:
 		refuse(&refusal{text: "a compressed push cannot be read"})
 		return
 	}
-	// The commands are kept in memory, up to 16 MiB of them: only for a caller
-	// who may push and counts against git_at_once.
-	done := func() {}
-	if no == nil {
-		done, no = c.hold(ctx, caller, r, "git_at_once")
-	}
-	defer done()
-	limit := maxCommandBytes
-	if no != nil {
-		limit = smallRequest
-	}
-	head, req, err := readCommands(body, limit)
-	if err != nil {
-		req = pushRequest{}
-		if no == nil {
-			no = &refusal{text: "this is not a push request", cause: err}
+	switch exit, stderr, err := c.git().Run(ctx, c.runOf(caller, r, repo, "receive-pack", h)); {
+	case errors.Is(err, ErrCut):
+		c.cutClient(ctx, "git_receive_pack", caller, r, stderr, err)
+	case err != nil:
+		refuse(whyNot(err))
+	default:
+		if exit == 0 {
+			c.log(ctx, "git_receive_pack", caller, r, nil)
 		}
-		refuse(no)
-		return
+		h.Drain()
 	}
-	if len(req.commands) == 0 {
-		return // git tries the way before it sends a large request
-	}
-	if no != nil {
-		refuse(no)
-		return
-	}
-	release, ok := c.push.slots.take(ctx, repo.Access.ID)
-	if !ok {
-		refuse(busyRefusal(nil))
-		return
-	}
-	defer release()
-	// The push ends if the home is lost, or the lease is not renewed in time:
-	// also while it waits for the client.
-	ctx, ended := c.running(ctx, repo.Access.ID, true)
-	defer ended()
-	defer context.AfterFunc(ctx, func() {
-		if store.Blocked(ctx) {
-			rc.SetReadDeadline(time.Now())
-			rc.SetWriteDeadline(time.Now())
-		}
-	})()
-	dir, err := c.ready(ctx, repo)
-	if err != nil {
-		refuse(busyRefusal(err))
-		return
-	}
-	// A repack does not prune what this run may still read.
-	defer c.Reading(repo.Access.ID)()
-
-	run := &pushRun{ctx: ctx, r: r, caller: caller, repo: repo, dir: dir, shallow: req.shallow, state: "new"}
-	if req.sends() {
-		header := make([]byte, 12)
-		rc.SetReadDeadline(time.Now().Add(firstByte))
-		if _, err := io.ReadFull(r.Body, header); err != nil {
-			refuse(&refusal{text: "the pack did not come", cause: err})
-			return
-		}
-		run.sent = binary.BigEndian.Uint32(header[8:])
-		head = append(head, header...)
-	}
-	sock, err := filepath.Rel(dir, c.push.sock) // short, whatever data_dir is called
-	if err != nil {
-		refuse(busyRefusal(err))
-		return
-	}
-	c.startRun(run)
-	failed := true
-	defer func() { c.endRun(run, failed) }()
-
-	// A removal that begins now ends the push.
-	serving, finished := c.Store.Serving(ctx, repo.Access.ID)
-	defer finished()
-	// The read that waits for the client ends as well, also one that begins now.
-	body.cut = serving
-	stop := context.AfterFunc(serving, func() {
-		if store.Blocked(serving) {
-			rc.SetReadDeadline(time.Now())
-		}
-	})
-	defer stop()
-	gitCtx, cancel := context.WithCancel(serving)
-	defer cancel()
-	// A check stops with git, also one whose git was killed.
-	run.ctx = gitCtx
-	out := &reply{w: w, rc: rc, cancel: cancel}
-	in := &feed{r: io.MultiReader(bytes.NewReader(head), body), rc: rc}
-	err = Run(gitCtx, Command{
-		Args: c.receiveArgs("--stateless-rpc", dir), Protocol: r.Header.Get("Git-Protocol"),
-		Env:   []string{"TAL_RUN=" + run.id, "TAL_SOCK=" + sock},
-		Stdin: in, Stdout: out, DataLimit: pushMemory, Timeout: runLimit, ExtraFiles: c.held(),
-	})
-	sent := out.end()
-	failed = err != nil && !errors.Is(err, exec.ErrWaitDelay)
-	switch {
-	case failed && (sent || store.Blocked(serving)):
-		c.log(ctx, "git_receive_pack", caller, r, &refusal{text: "cut", cause: err})
-		panic(http.ErrAbortHandler)
-	case failed:
-		refuse(busyRefusal(err))
-		return
-	}
-	c.log(ctx, "git_receive_pack", caller, r, nil)
-	rc.SetReadDeadline(time.Now().Add(dropTime))
-	io.Copy(io.Discard, in)
 }
 
 func (c *Copies) startRun(run *pushRun) {

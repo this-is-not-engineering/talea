@@ -9,7 +9,6 @@ import (
 	"io/fs"
 	"maps"
 	"math"
-	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -254,14 +253,6 @@ func (c *Copies) followHeads(ctx context.Context) error {
 		})
 	}
 	return nil
-}
-
-// request registers one request of a git client: the context of r ends with the
-// home, and w takes no more then.
-func (c *Copies) request(w http.ResponseWriter, r *http.Request, repo format.RowID, push bool) (*http.Request, http.ResponseWriter, func()) {
-	ctx, done := c.running(r.Context(), repo, push)
-	out, stop := store.Cuttable(ctx, w)
-	return r.WithContext(ctx), out, func() { stop(); done() }
 }
 
 // HomeJob is the work of a job that touches a git copy: it ends with the home.
