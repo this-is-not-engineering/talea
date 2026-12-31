@@ -695,7 +695,7 @@ func TestPushesAtOnceThroughAnotherServer(t *testing.T) {
 		c.start(1)
 		work := t.TempDir()
 		taltest.Git(t, work, "init", "--quiet", "-b", "main")
-		data := make([]byte, 30<<20)
+		data := make([]byte, 6<<20)                      // more than the window of the connection, and soon through
 		branches := make([]string, runtime.NumCPU()/2+4) // more than one repository has slots
 		for i := range branches {
 			branches[i] = "b" + strconv.Itoa(i)
