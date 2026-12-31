@@ -257,9 +257,11 @@ func (s *Store) GiveHome(ctx context.Context, repo, from format.RowID, epoch int
 		if err != nil {
 			return err
 		}
-		// Only this wish: a newer one, for another server, stays.
-		if _, err := tx.ExecContext(ctx, `UPDATE jobs SET payload = '{}' WHERE job_key = $1 AND payload = $2`,
-			"snapshot/"+repo.String(), string(wish)); err != nil || to == from {
+		// Only the wish that stands: it may be taken back, or be for another
+		// server by now.
+		wished, err := affected(ctx, tx, `UPDATE jobs SET payload = '{}' WHERE job_key = $1 AND payload = $2`,
+			"snapshot/"+repo.String(), string(wish))
+		if err != nil || wished == 0 || to == from {
 			return err
 		}
 		t, err := s.clock(ctx, tx) // after the wait for the lock
@@ -267,7 +269,8 @@ func (s *Store) GiveHome(ctx context.Context, repo, from format.RowID, epoch int
 			return err
 		}
 		n, err := affected(ctx, tx, `UPDATE homes SET server_id = $1, epoch = epoch + 1
-			WHERE repo_id = $2 AND EXISTS (SELECT 1 FROM servers WHERE server_id = $1 AND lease_until > $3)`,
+			WHERE repo_id = $2 AND EXISTS (SELECT 1 FROM servers me WHERE me.server_id = $1 AND me.lease_until > $3
+			  AND NOT EXISTS (SELECT 1 FROM servers n WHERE n.name = me.name AND n.started_at > me.started_at))`,
 			to[:], repo[:], t)
 		if given = n == 1; err != nil || !given {
 			return err

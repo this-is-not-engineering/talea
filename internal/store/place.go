@@ -51,11 +51,7 @@ func (s *Store) ServerList(ctx context.Context, c *access.Caller, _ ServerListIn
 		if err != nil {
 			return err
 		}
-		// SQLite has one server and never reads its lease: the newest row is it.
-		live := `lease_until > $1`
-		if !s.db.Postgres() {
-			live = `started_at = (SELECT max(started_at) FROM servers) AND $1 > 0`
-		}
+		live := s.liveRow("$1")
 		out.Servers = []ServerInfo{}
 		return each(ctx, tx, func(rows *sql.Rows) error {
 			var v ServerInfo
@@ -68,6 +64,16 @@ func (s *Store) ServerList(ctx context.Context, c *access.Caller, _ ServerListIn
 			FROM servers ORDER BY name, started_at`, t)
 	})
 	return out, err
+}
+
+// liveRow is true for the row of servers of a server that lives; now is the
+// parameter with the time. SQLite has one server and never reads its lease: the
+// newest row is it.
+func (s *Store) liveRow(now string) string {
+	if !s.db.Postgres() {
+		return `started_at = (SELECT max(started_at) FROM servers) AND ` + now + ` > 0`
+	}
+	return `lease_until > ` + now
 }
 
 // RepoPlaceInput is the input of repo_place.
@@ -136,7 +142,7 @@ func (s *Store) RepoPlace(ctx context.Context, c *access.Caller, in RepoPlaceInp
 }
 
 // wishHome writes the live server of this name into the job snapshot and makes
-// it due. The present home as the wish changes nothing.
+// it due. The present home as the wish only takes back an earlier one.
 func (s *Store) wishHome(ctx context.Context, tx *sql.Tx, repo format.RowID, name string) error {
 	t, err := s.clock(ctx, tx)
 	if err != nil {
@@ -144,12 +150,7 @@ func (s *Store) wishHome(ctx context.Context, tx *sql.Tx, repo format.RowID, nam
 	}
 	var to []byte
 	if isText(name) {
-		// SQLite never reads a lease.
-		live := ` AND lease_until > $2`
-		if !s.db.Postgres() {
-			live = ` AND $2 > 0`
-		}
-		err = tx.QueryRowContext(ctx, `SELECT server_id FROM servers WHERE name = $1`+live+`
+		err = tx.QueryRowContext(ctx, `SELECT server_id FROM servers WHERE name = $1 AND `+s.liveRow("$2")+`
 			ORDER BY started_at DESC LIMIT 1`, name, t).Scan(&to)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
@@ -158,9 +159,20 @@ func (s *Store) wishHome(ctx context.Context, tx *sql.Tx, repo format.RowID, nam
 	if to == nil {
 		return ErrNotLive
 	}
+	// The lock of GiveHome: the home is given before this, or not on an old wish.
+	if s.db.Postgres() {
+		if _, err := tx.ExecContext(ctx, `SELECT 1 FROM homes WHERE repo_id = $1 FOR NO KEY UPDATE`, repo[:]); err != nil {
+			return err
+		}
+	}
 	var here sql.NullString
 	if err := tx.QueryRowContext(ctx, `SELECT s.name FROM homes h LEFT JOIN servers s ON s.server_id = h.server_id
-		WHERE h.repo_id = $1`, repo[:]).Scan(&here); err != nil || here.String == name {
+		WHERE h.repo_id = $1`, repo[:]).Scan(&here); err != nil {
+		return err
+	}
+	key := "snapshot/" + repo.String()
+	if here.String == name {
+		_, err := tx.ExecContext(ctx, `UPDATE jobs SET payload = '{}' WHERE job_key = $1`, key)
 		return err
 	}
 	id := format.RowID(to)
@@ -168,7 +180,6 @@ func (s *Store) wishHome(ctx context.Context, tx *sql.Tx, repo format.RowID, nam
 	if err != nil {
 		return err
 	}
-	key := "snapshot/" + repo.String()
 	if err := s.AddJob(ctx, tx, key, "snapshot", repo, struct{}{}, 0); err != nil {
 		return err
 	}

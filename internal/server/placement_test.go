@@ -151,6 +151,28 @@ func TestMoveUnderPushes(t *testing.T) {
 	})
 }
 
+// The home makes a snapshot of what moved since the last one, before it gives
+// the repository away.
+func TestSnapshotBeforeAMove(t *testing.T) {
+	onCluster(t, func(t *testing.T, w world) {
+		c, root := shop(t, w)
+		move := func(to int) {
+			t.Helper()
+			if code, out := c.place(1-to, to); code != 200 {
+				t.Fatal(code, out)
+			}
+			c.until(30*time.Second, "the home moves", func() bool { return c.homesOf(to) == 1 })
+		}
+		move(1) // the first snapshot
+		c.must200(0, "ref_set", `{"repo":"ana/shop","ref":"refs/heads/next","expect":null,"to":"`+root+`"}`)
+		move(0) // far sooner than the next snapshot would be due
+		if c.count(`SELECT count(*) FROM snapshots n JOIN repos r ON r.repo_id = n.repo_id AND r.event_no = n.event_no
+			WHERE n.kind = 'copy'`) == 0 {
+			t.Error("no snapshot has the last move")
+		}
+	})
+}
+
 // The home stops after it has given the repository away and before it deletes
 // its copy: the target writes at once, and the old home drops the copy after the
 // pause.
@@ -206,6 +228,8 @@ func TestCutRunIsNotRepeated(t *testing.T) {
 		runs := 0
 		err := s.toHome(ctx, "git", repo, func() error {
 			runs++
+			// A newer home is there: only the cut stops a second run.
+			execute(t, w.cfg, `UPDATE homes SET epoch = epoch + 1`)
 			return fmt.Errorf("%w: %w", gitcopy.ErrCut, store.ErrNotHome)
 		}, nil)
 		if runs != 1 || !errors.Is(err, gitcopy.ErrCut) {

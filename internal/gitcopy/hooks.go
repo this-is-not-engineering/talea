@@ -21,6 +21,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/this-is-not-engineering/talea/internal/internalpb"
+	"github.com/this-is-not-engineering/talea/internal/store"
 )
 
 const (
@@ -223,5 +224,14 @@ func (c *Copies) preReceive(run *pushRun, in preReceiveRequest) (preReceiveRespo
 		return preReceiveResponse{Messages: append([]string{no.Line}, no.More...)}, nil
 	}
 	c.Log.Error("push", "repo", run.repo.Name, "cause", err.Error())
-	return preReceiveResponse{Messages: []string{faultText}}, nil
+	return preReceiveResponse{Messages: []string{failedPush(err)}}, nil
+}
+
+// failedPush is the line for a push that failed for no reason of its own. A home
+// that was given away in the push is as busy as one that was lost before it.
+func failedPush(err error) string {
+	if errors.Is(err, store.ErrNotHome) {
+		return busyText
+	}
+	return faultText
 }

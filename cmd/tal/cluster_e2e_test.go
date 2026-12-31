@@ -195,7 +195,8 @@ func cluster(t *testing.T, dsn string, full bool) {
 		return u.String()
 	}
 
-	var moves, pushes [repos]acks
+	var moves, pushes, lands [repos]acks
+	var listed atomic.Int64
 	stop := make(chan struct{})
 	var work sync.WaitGroup
 	// loop runs f with a pause until stop.
@@ -215,7 +216,29 @@ func cluster(t *testing.T, dsn string, full bool) {
 		loop(200*time.Millisecond, func(n int) {
 			r := mrand.IntN(repos)
 			ref := fmt.Sprintf("refs/heads/w%d-%d", w, n)
-			moves[r].add(ref, call("ref_set", `{"repo":"`+name(r)+`","ref":"`+ref+`","expect":null,"to":"`+start[r]+`"}`, nil))
+			acked := call("ref_set", `{"repo":"`+name(r)+`","ref":"`+ref+`","expect":null,"to":"`+start[r]+`"}`, nil)
+			moves[r].add(ref, acked)
+			if !acked {
+				return
+			}
+			// What is acknowledged is listed, by whichever server answers.
+			if out, err := git(home, "ls-remote", gitURL(nodes[mrand.IntN(len(nodes))], r), ref); err == nil {
+				listed.Add(1)
+				if !strings.Contains(out, ref) {
+					t.Errorf("%s of %s is acknowledged and not listed: %q", ref, name(r), out)
+				}
+			}
+		})
+		// Each land adds a file of its own, so none can conflict.
+		loop(500*time.Millisecond, func(n int) {
+			message := fmt.Sprintf("land %d-%d", w, n)
+			var made struct {
+				ID string `json:"changeset_id"`
+			}
+			if call("changeset_create", `{"repo":"`+name(w)+`","parent_id":"`+start[w]+`","message":"`+message+
+				`","changes":[{"path":"l`+strconv.Itoa(n)+`","text":"x\n"}]}`, &made) {
+				lands[w].add(message, call("land", `{"repo":"`+name(w)+`","ref":"main","source":"`+made.ID+`"}`, nil))
+			}
 		})
 		dir := t.TempDir()
 		mustGit(dir, "init", "--quiet", "-b", "pushed")
@@ -279,7 +302,7 @@ func cluster(t *testing.T, dsn string, full bool) {
 	}
 	acknowledged := func() (n int) {
 		for r := range repos {
-			n += moves[r].count() + pushes[r].count()
+			n += moves[r].count() + pushes[r].count() + lands[r].count()
 		}
 		return n
 	}
@@ -387,7 +410,7 @@ func cluster(t *testing.T, dsn string, full bool) {
 		in[string(repo)+ref]++
 	}
 	must(t, rows.Err())
-	var calls, refused, pushed, rejected int
+	var calls, refused, pushed, rejected, landed, unlanded int
 	for r := range repos {
 		var repo []byte
 		var epoch int64
@@ -396,6 +419,7 @@ func cluster(t *testing.T, dsn string, full bool) {
 			JOIN servers s ON s.server_id = h.server_id WHERE r.name = $1`, "r"+strconv.Itoa(r)).Scan(&repo, &epoch, &internal))
 		calls, refused = calls+len(moves[r].done), refused+moves[r].refused
 		pushed, rejected = pushed+len(pushes[r].done), rejected+pushes[r].refused
+		landed, unlanded = landed+len(lands[r].done), unlanded+lands[r].refused
 		for _, ref := range moves[r].done {
 			if n := in[string(repo)+ref]; n != 1 {
 				t.Error("acknowledged", ref, "of", name(r), "is in the rows", n, "times")
@@ -412,6 +436,18 @@ func cluster(t *testing.T, dsn string, full bool) {
 		for _, id := range pushes[r].done {
 			if !have[id] {
 				t.Error("an acknowledged push of", name(r), "is lost:", id)
+			}
+		}
+		// Every acknowledged land is in the history once, and no land twice.
+		times := map[string]int{}
+		for _, m := range strings.Split(mustGit(clone, "log", "--format=%s", "refs/heads/main"), "\n") {
+			if times[m]++; times[m] == 2 && m != "" {
+				t.Error(m, "of", name(r), "landed twice")
+			}
+		}
+		for _, m := range lands[r].done {
+			if times[m] == 0 {
+				t.Error("an acknowledged land of", name(r), "is lost:", m)
 			}
 		}
 		// The copy of the last home: git accepts it, and its refs are the rows.
@@ -458,11 +494,12 @@ func cluster(t *testing.T, dsn string, full bool) {
 		longest = max(longest, d)
 	}
 	t.Logf("%s: %d calls of ref_set acknowledged and %d not, %d pushes acknowledged and %d not, "+
+		"%d lands acknowledged and %d not, %d refs listed, "+
 		"%d kills, %d pauses beyond the lease and %d within it, %d moves on purpose, "+
 		"%d takeovers, the longest %s; tal verify passed on each server, git fsck --full --strict on %d copies",
-		time.Since(began).Round(time.Second), calls, refused, pushed, rejected, kills, pauses, shortPauses, placed,
+		time.Since(began).Round(time.Second), calls, refused, pushed, rejected, landed, unlanded, listed.Load(), kills, pauses, shortPauses, placed,
 		len(takeovers), longest.Round(100*time.Millisecond), repos)
-	if len(takeovers) == 0 || calls == 0 || pushed == 0 {
+	if len(takeovers) == 0 || calls == 0 || pushed == 0 || landed == 0 || listed.Load() == 0 {
 		t.Error("nothing was proven")
 	}
 }

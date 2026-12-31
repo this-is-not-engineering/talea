@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -145,7 +146,7 @@ func (c *Config) checkInternal() error {
 	if err != nil {
 		return err
 	}
-	if a, err := netip.ParseAddr(host); host == "" || err == nil && a.IsUnspecified() {
+	if !reachable(host) {
 		return errors.New("name the host or address at which the other servers reach this one")
 	}
 	// Git traffic uses the next port.
@@ -153,6 +154,22 @@ func (c *Config) checkInternal() error {
 		return errors.New("the port is a number from 1 to 65534")
 	}
 	return nil
+}
+
+var (
+	hostName = regexp.MustCompile(`^([A-Za-z0-9_-]+\.)*[A-Za-z0-9_-]+\.?$`)
+	// A name that ends in a number is read as an IPv4 address: "0" is 0.0.0.0.
+	endsInNumber = regexp.MustCompile(`(^|\.)([0-9]+|0[xX][0-9a-fA-F]*)\.?$`)
+)
+
+// reachable says whether host can name one machine for the others.
+func reachable(host string) bool {
+	a, err := netip.ParseAddr(host)
+	if err != nil {
+		return hostName.MatchString(host) && !endsInNumber.MatchString(host)
+	}
+	a = a.WithZone("").Unmap()
+	return !a.IsUnspecified() && !a.IsMulticast() && a != netip.AddrFrom4([4]byte{255, 255, 255, 255})
 }
 
 // DSN is the database as db.Open takes it.

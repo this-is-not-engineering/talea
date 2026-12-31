@@ -84,6 +84,15 @@ func TestRepoPlace(t *testing.T) {
 			t.Error("servers", list.Servers)
 		}
 
+		// The present home as the wish takes the other one back.
+		_, err = place(admin, RepoPlaceInput{Home: "a"})
+		must(t, err)
+		if ok, err := s.GiveHome(ctx, repo, a, 2, b); ok || err != nil || wish() != "{}" {
+			t.Error("given on a wish that was taken back:", ok, err, wish())
+		}
+		_, err = place(admin, RepoPlaceInput{Home: "b"})
+		must(t, err)
+
 		// GiveHome.
 		given := 0
 		fault.Hook = func(name string) {
@@ -107,9 +116,19 @@ func TestRepoPlace(t *testing.T) {
 		if wish() == "{}" {
 			t.Error("the wish for another server is gone")
 		}
+		wishFor := func(to format.RowID) {
+			t.Helper()
+			exec(t, s, `UPDATE jobs SET payload = $1 WHERE kind = 'snapshot'`, `{"to":"`+to.String()+`"}`)
+		}
+		wishFor(dead)
+		if ok, err := s.GiveHome(ctx, repo, a, 2, dead); ok || err != nil {
+			t.Error("given to a server that is gone, as wished:", ok, err)
+		}
+		wishFor(a)
 		if ok, err := s.GiveHome(ctx, repo, a, 2, a); ok || err != nil || given != 0 {
 			t.Error("given to itself:", ok, err, given)
 		}
+		wishFor(b)
 		exec(t, s, `UPDATE jobs SET attempts = 1, lease_until = $1 WHERE kind = 'snapshot'`, int64(1)<<62)
 		ok, err := s.GiveHome(ctx, repo, a, 2, b)
 		must(t, err)
@@ -118,6 +137,34 @@ func TestRepoPlace(t *testing.T) {
 		if !ok || given != 1 || h.Server != b || h.Epoch != 3 || wish() != "{}" ||
 			one[int64](t, s, `SELECT lease_until FROM jobs WHERE kind = 'snapshot'`) != 0 {
 			t.Error("given:", ok, given, h, wish())
+		}
+	})
+}
+
+// The row of a process that ended is not a home, although its lease still runs:
+// the target restarted after the wish, or the server has a new name.
+func TestPlaceAfterARestart(t *testing.T) {
+	eachStore(t, func(t *testing.T, s *Store) {
+		repo, _ := newRepo(t, s, "shop")
+		a := serverOf(t, s, "a", time.Hour, 0)
+		claimHome(t, s, repo, a, "a", 2)
+		serverAdminAccount(t, s, ana)
+		old := serverOf(t, s, "b", time.Hour, 0)
+		_, err := s.RepoPlace(ctx, ana, RepoPlaceInput{Repo: "ana/shop", Home: "b"})
+		if s.db.Postgres() {
+			must(t, err)
+		}
+		newer := serverOf(t, s, "b", time.Hour, 0)
+		exec(t, s, `UPDATE servers SET started_at = 1 WHERE server_id = $1`, newer[:])
+		if ok, err := s.GiveHome(ctx, repo, a, 2, old); ok || err != nil {
+			t.Error("given to a process that has restarted:", ok, err)
+		}
+		if s.db.Postgres() {
+			return // two names are two servers there, each with its lease
+		}
+		// b is now the one server of SQLite, under a new name.
+		if _, err := s.RepoPlace(ctx, ana, RepoPlaceInput{Repo: "ana/shop", Home: "a"}); !errors.Is(err, ErrNotLive) {
+			t.Error("the old name as the home:", err)
 		}
 	})
 }

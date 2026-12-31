@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -451,4 +452,15 @@ exec %q "$@"
 		}
 		within(t, "the directory is deleted", func() bool { return absent(e.repoDir(repo)) })
 	})
+}
+
+// A home that is given away within a push tells the client to try again, as one
+// that was lost before it.
+func TestPushOfAGivenHome(t *testing.T) {
+	c := &Copies{}
+	c.Log = slog.New(slog.DiscardHandler)
+	line, _ := c.moveRefusal(bg, &pushRun{repo: &store.Repo{}}, store.Move{Ref: "refs/heads/main"}, store.ErrNotHome, nil)
+	if line != busyText {
+		t.Errorf("a ref that did not move: %q", line)
+	}
 }
