@@ -1957,3 +1957,78 @@ func removedFrom(t *testing.T, s *Store, repo string, in RemovalCreateInput) {
 	}
 	finishRemoval(t, s, made.Blocked[0].RemovalID)
 }
+
+// ana/app masks a password of a file in the pool that its fork has got since the
+// backup, and takes the file whole in its own. An earlier removal of ana/app
+// takes the lost file along: it stays erased, though both ran in the one pool of
+// the backup.
+func TestRestoreKeepsErasedFileErasedBesideTheForkThatLeft(t *testing.T) {
+	const file = "hunter2 and swordfish and the diagnosis of eve"
+	onDiskAndBucket(t, func(t *testing.T, s *Store, dsn string) {
+		repo := appRepo(t, s)
+		serverAdminAccount(t, s, ana)
+		_, err := visibility(t, s, "ana/app", "public")
+		must(t, err)
+		head := commit(t, s, repo, "one", map[string]string{"notes": file, "x": "opensesame"})
+		move(t, s, repo, main_, head)
+		made, err := s.RepoFork(ctx, ana, format.RowID{}, RepoForkInput{Repo: "ana/app", To: "ana/copy"})
+		must(t, err)
+		backup, err := s.Backup(ctx, dsn, filepath.Join(t.TempDir(), "backups"))
+		must(t, err)
+		splitFork(t, s, made.ID)
+		app, fork := poolID(t, s, repo), poolID(t, s, made.ID)
+		onlyRow(t, s, RemovalCreateInput{Repo: "ana/app", Literals: []RemovalLiteral{{Find: "opensesame"}}}, app, true)
+		onlyRow(t, s, RemovalCreateInput{Repo: "ana/app", Literals: []RemovalLiteral{{Find: "hunter2"}}}, fork, true)
+		onlyRow(t, s, RemovalCreateInput{Repo: "ana/app", Files: []RemovalFile{{Path: "notes", Rev: head.String()}}}, app, true)
+		again := restoredStore(t, s, dsn, backup)
+		ran(t, again, repo)
+		if got := fileAt(t, again, poolID(t, again, repo), head, "notes"); !strings.HasPrefix(got, "erased ") {
+			t.Errorf("notes is %q, a removal took it whole", got)
+		}
+		noFaults(t, again)
+	})
+}
+
+// ana/app leaves the pool that it shares with a fork, and the fork ends: the old
+// pool is gone. A removal of ana/third, no fork of them, deletes its files. The
+// backup has ana/app in that pool again, and its own removal ran after the other
+// one. The files that no removal took come back from the pool it has got since.
+func TestRestoreKeepsFilesThatAPoolApartSwept(t *testing.T) {
+	quick(t)
+	files := map[string]string{"notes": "the plain notes of ana", "main.go": "package main", "x": "opensesame"}
+	eachBackup(t, func(t *testing.T, s *Store, dsn string) {
+		inBucket(t, s)
+		repo, fork, shared := forkedApp(t, s, "one")
+		head := commit(t, s, repo, "two", files, shared)
+		moveAll(t, s, callOf(repo, to("refs/heads/n", format.ID{}, head)))
+		made, err := s.RepoCreate(ctx, ana, format.RowID{}, RepoCreateInput{Repo: "ana/third"})
+		must(t, err)
+		move(t, s, made.ID, main_, commit(t, s, made.ID, "two", map[string]string{".env": "a"}))
+		backup, err := s.Backup(ctx, dsn, filepath.Join(t.TempDir(), "backups"))
+		must(t, err)
+		splitFork(t, s, fork)
+		deleteFork(t, s, fork)
+		for _, in := range []RemovalCreateInput{
+			{Repo: "ana/third", Files: []RemovalFile{{Path: ".env"}}},
+			{Repo: "ana/app", Literals: []RemovalLiteral{{Find: "opensesame"}}},
+		} {
+			made, err := s.RemovalCreate(ctx, ana, in)
+			must(t, err)
+			for _, b := range made.Blocked {
+				finishRemoval(t, s, b.RemovalID)
+			}
+		}
+		want := map[string]string{}
+		for p := range files {
+			want[p] = fileAt(t, s, poolID(t, s, repo), head, p)
+		}
+		again := restoredStore(t, s, dsn, backup)
+		ran(t, again, repo)
+		for p := range files {
+			if got := fileAt(t, again, poolID(t, again, repo), head, p); got != want[p] {
+				t.Errorf("%s is %q, the removals made %q", p, got, want[p])
+			}
+		}
+		noFaults(t, again)
+	})
+}

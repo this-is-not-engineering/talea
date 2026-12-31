@@ -367,6 +367,27 @@ func madeOf(records []RemovalRecord, id format.ID) (out []format.ID) {
 	return out
 }
 
+// erasedAs gives the new content of the first of the records that took the
+// content whole, or a form that an earlier one had made of it. madeOf can miss
+// that record: the mask of another pool leads it to other bytes.
+func erasedAs(records []RemovalRecord, id format.ID) (format.ID, bool) {
+	ids := []format.ID{id}
+	for _, f := range records {
+		var masked []format.ID
+		for _, t := range f.Targets {
+			if t.Kind != "content" || len(t.Replacement) != len(id) || !slices.Contains(ids, format.ID(t.ID)) {
+				continue
+			}
+			if slices.Contains(f.Erase, format.ID(t.ID)) {
+				return format.ID(t.Replacement), true
+			}
+			masked = append(masked, format.ID(t.Replacement))
+		}
+		ids = append(ids, masked...)
+	}
+	return format.ID{}, false
+}
+
 // formsOf gives all that the removals of the records made of a content.
 func formsOf(records []RemovalRecord, id format.ID) []format.ID {
 	ids := []format.ID{id}
@@ -547,8 +568,42 @@ func (s *Store) restoreTargets(ctx context.Context, pool format.RowID, records, 
 	if err != nil {
 		return nil, nil, err
 	}
-	// What a later removal wiped is gone for this one too, which takes it along.
-	for i, g := range later {
+	// near are the records that can tell what became of a file here: those of the
+	// request, and those that run in this pool. line are those of them that did
+	// so: the rows of the request that ran before this one, whose targets withCase
+	// may leave out, and from "from" on this removal and the later ones. apart are
+	// the other records that ran before this one.
+	var near, line, apart []RemovalRecord
+	start, from := len(records)-len(later), 0
+	for i, g := range records {
+		if i == start {
+			g, from = later[0], len(line)
+		}
+		if g.CaseID != f.CaseID {
+			if here, err := s.runsIn(ctx, pool, &g); err != nil {
+				return nil, nil, err
+			} else if !here {
+				if i < start {
+					apart = append(apart, g)
+				}
+				continue
+			}
+		}
+		near = append(near, g)
+		if i >= start || g.CaseID == f.CaseID {
+			line = append(line, g)
+		}
+	}
+	named := func(id format.ID) bool {
+		return slices.ContainsFunc(near, func(g RemovalRecord) bool {
+			return slices.Contains(g.Erase, id) ||
+				slices.ContainsFunc(g.Targets, func(t fileTarget) bool { return bytes.Equal(t.ID, id[:]) })
+		})
+	}
+	// What a later removal wiped is gone for this one too, which takes it along. So
+	// is what an earlier one of a pool apart wiped: a removal also sweeps the pools
+	// that are gone. Of that, what a record near here names is left to it.
+	for i, g := range slices.Concat(later, apart) {
 		ids := slices.Clip(g.Dropped)
 		for _, t := range g.Targets {
 			if i > 0 && (t.Kind == "content" || t.Kind == "lfs") {
@@ -560,32 +615,10 @@ func (s *Store) restoreTargets(ctx context.Context, pool format.RowID, records, 
 			}
 		}
 		for _, id := range ids {
-			if !seen[string(id)] {
+			if !seen[string(id)] && (i < len(later) || !named(format.ID(id))) {
 				seen[string(id)] = true
 				all = append(all, fileTarget{Kind: "dropped", ID: id})
 			}
-		}
-	}
-	// near are the records that can tell what became of a file here: those of the
-	// request, and those that run in this pool. line are those of them that did
-	// so: the rows of the request that ran before this one, whose targets withCase
-	// may leave out, and from "from" on this removal and the later ones.
-	var near, line []RemovalRecord
-	start, from := len(records)-len(later), 0
-	for i, g := range records {
-		if i == start {
-			g, from = later[0], len(line)
-		}
-		if g.CaseID != f.CaseID {
-			if here, err := s.runsIn(ctx, pool, &g); err != nil {
-				return nil, nil, err
-			} else if !here {
-				continue
-			}
-		}
-		near = append(near, g)
-		if i >= start || g.CaseID == f.CaseID {
-			line = append(line, g)
 		}
 	}
 	own := records[start] // f without what withCase added
@@ -608,10 +641,7 @@ func (s *Store) restoreTargets(ctx context.Context, pool format.RowID, records, 
 			}
 			// files without rev lists every dropped file of the pool, also one that no
 			// removal took: a split after the backup may have its bytes in its pool.
-			if t.Kind == "dropped" && !slices.ContainsFunc(near, func(g RemovalRecord) bool {
-				return slices.Contains(g.Erase, x.id) ||
-					slices.ContainsFunc(g.Targets, func(t fileTarget) bool { return bytes.Equal(t.ID, x.id[:]) })
-			}) {
+			if t.Kind == "dropped" && !named(x.id) {
 				c, err := s.newAgain(ctx, pool, records, []format.ID{x.id})
 				if err != nil {
 					return nil, nil, err
@@ -635,10 +665,17 @@ func (s *Store) restoreTargets(ctx context.Context, pool format.RowID, records, 
 				made := line
 				// What its own target became, it made: another row may have made
 				// something else of the same bytes elsewhere.
-				if slices.ContainsFunc(own.Targets, func(t fileTarget) bool { return t.Kind == "content" && bytes.Equal(t.ID, x.id[:]) }) {
+				mine := slices.ContainsFunc(own.Targets, func(t fileTarget) bool { return t.Kind == "content" && bytes.Equal(t.ID, x.id[:]) })
+				if mine {
 					made = line[from:]
 				}
-				c, err := s.newAgain(ctx, pool, records, madeOf(made, x.id))
+				forms := madeOf(made, x.id)
+				if !mine {
+					if whole, ok := erasedAs(made, x.id); ok {
+						forms = []format.ID{whole}
+					}
+				}
+				c, err := s.newAgain(ctx, pool, records, forms)
 				if err != nil {
 					return nil, nil, err
 				}
