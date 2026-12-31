@@ -1218,7 +1218,7 @@ func TestBucketRestoreOfLateFile(t *testing.T) {
 					made, err := s.RemovalCreate(ctx, ana, x.in)
 					must(t, err)
 					id := made.RemovalID
-					must(t, s.RemovalScan(ctx, id, nil))
+					must(t, s.RemovalScan(ctx, id))
 					startNow(t, s, id)
 					must(t, s.RemovalRewrite(ctx, id))
 					must(t, s.RemovalWriteFile(ctx, id))
@@ -1256,12 +1256,12 @@ func TestBucketRestoreOfLateFile(t *testing.T) {
 									t.Fatal("the scan passed no fault point")
 								}
 							}()
-							_ = again.RemovalScan(ctx, id, nil)
+							_ = again.RemovalScan(ctx, id)
 						}()
 					}
 					if x.crash && phase == "rewrite" {
 						// The same server goes on: a start would begin the scan anew.
-						must(t, again.RemovalScan(ctx, id, nil))
+						must(t, again.RemovalScan(ctx, id))
 						must(t, again.RemovalRewrite(ctx, id))
 						must(t, again.RemovalSwitch(ctx, id, nil))
 						ended(t, again, app, id)
