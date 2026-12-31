@@ -41,7 +41,7 @@ tal import --follow https://old.example/team/app.git team/app
 
 1. `tal` calls `repo_create` if the repository does not exist.
 2. For a URL it asks the person's own git for the credential, with `git credential fill`, and sends it in the call. It never takes a password as an argument.
-3. For a directory it runs `git bundle create` with `--branches --tags`, first sends the LFS objects of `.git/lfs/objects` (from step 5 on, [large-files.md](large-files.md)), and then the bundle. The body goes to the home as bytes, like a push.
+3. For a directory it runs `git bundle create` with `--branches --tags`, first sends the LFS objects of `.git/lfs/objects` (from step 5 on, [large-files.md](large-files.md)), and then the bundle. The body may go to any server, which passes it on to the home as bytes, like a push.
 4. It shows the progress once a second and prints the report. Ctrl-C ends only the display. `tal import --stop` ends the import.
 
 `--follow` calls `follow_start` in place of `import_start`.
