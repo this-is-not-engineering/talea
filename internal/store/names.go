@@ -227,13 +227,14 @@ func (x *mover) closeGained(ref string, cur, next *refTarget) error {
 		return err
 	}
 	for _, r := range gained {
-		if _, err := tx.ExecContext(ctx, `UPDATE changes SET landed_id=(SELECT v.changeset_id FROM change_versions v
-			JOIN changesets s ON s.pool_id=v.pool_id AND s.changeset_id=v.changeset_id
-			WHERE v.repo_id=changes.repo_id AND v.change_id=changes.change_id AND s.chain_id=$3 AND s.depth>$4 AND s.depth<=$5
+		if _, err := tx.ExecContext(ctx, `WITH s AS MATERIALIZED (SELECT pool_id, changeset_id FROM changesets
+			WHERE pool_id=$2 AND chain_id=$3 AND depth>$4 AND depth<=$5),
+			g AS MATERIALIZED (SELECT v.change_id FROM s CROSS JOIN change_versions v
+			WHERE v.pool_id=s.pool_id AND v.changeset_id=s.changeset_id AND v.repo_id=$1)
+			UPDATE changes SET landed_id=(SELECT v.changeset_id FROM change_versions v
+			WHERE v.repo_id=changes.repo_id AND v.change_id=changes.change_id AND v.changeset_id IN (SELECT changeset_id FROM s)
 			ORDER BY v.version DESC LIMIT 1)
-			WHERE repo_id=$1 AND landed_id IS NULL AND target IN ($6,$7) AND change_id IN (SELECT v.change_id FROM changesets s
-			JOIN change_versions v ON v.pool_id=s.pool_id AND v.changeset_id=s.changeset_id AND v.repo_id=$1
-			WHERE s.pool_id=$2 AND s.chain_id=$3 AND s.depth>$4 AND s.depth<=$5)`,
+			WHERE repo_id=$1 AND landed_id IS NULL AND target IN ($6,$7) AND change_id IN (SELECT change_id FROM g)`,
 			repo[:], x.pool[:], r.chain, r.low, r.high, a, b); err != nil {
 			return err
 		}

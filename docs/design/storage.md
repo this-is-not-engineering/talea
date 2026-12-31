@@ -118,10 +118,12 @@ On SQLite the order of a join must be fixed. Write these queries with `CROSS JOI
 
 ```sql
 -- parents on other chains: $1 pool, $2 chain, $3 old depth, $4 new depth
-SELECT p.chain_id, max(p.depth) FROM changesets c CROSS JOIN changeset_parents e CROSS JOIN changesets p
-WHERE c.pool_id=$1 AND c.chain_id=$2 AND c.depth>$3 AND c.depth<=$4
-  AND e.pool_id=c.pool_id AND e.changeset_id=c.changeset_id
-  AND p.pool_id=e.pool_id AND p.changeset_id=e.parent_id AND p.chain_id<>c.chain_id
+WITH span_rows AS MATERIALIZED (SELECT pool_id, changeset_id FROM changesets
+  WHERE pool_id=$1 AND chain_id=$2 AND depth>$3 AND depth<=$4),
+span_parents AS MATERIALIZED (SELECT e.pool_id, e.parent_id FROM span_rows CROSS JOIN changeset_parents e
+  WHERE e.pool_id=span_rows.pool_id AND e.changeset_id=span_rows.changeset_id)
+SELECT p.chain_id, max(p.depth) FROM span_parents CROSS JOIN changesets p
+WHERE p.pool_id=span_parents.pool_id AND p.changeset_id=span_parents.parent_id AND p.chain_id<>$2
 GROUP BY p.chain_id;
 
 -- highest depth still held: $1 pool, $2 chain, $3 depth, $4 repository
@@ -229,6 +231,8 @@ END $$;
 ```
 
 The reason: a pool that is newer than the last `ANALYZE` is not in the statistics, and PostgreSQL then expects one row for it. Every index that begins with `pool_id` looks equally good, and it reads the whole pool in a loop inside a loop. In a new pool with 200 changesets the query for "parents on other chains" took 1.6 s, and with 1,000 it did not end in 3 s. Without statistics it took 2.5 ms `[P]`.
+
+That is not enough in a database with fewer than 300 changesets. PostgreSQL takes a 200th of the rows for one pool, which is one row or less, and every index looks equally good again. A move holds the pool meanwhile. So the query for "parents on other chains", and the one that closes the changes of what a move gained, take each step in a `MATERIALIZED` CTE. A land beside 260 or 280 changesets took 4 to 8 s with plain joins and less than 1 s with these `[P]`.
 
 **One transaction helper** for both. It runs the whole operation again, up to 5 times with a short random pause, if the database reports a lost race: PostgreSQL `40001`, `40P01`, `23503`, `23505`; SQLite 5, 787, 1555, 2067. Then it answers `unavailable`. "Whole" includes the checks before the transaction, because the parent may be gone. A time limit (`55P03`, `57014`, `25P03`) or a lost connection is `unavailable` at once, without another try.
 
@@ -640,6 +644,7 @@ From memory, not read again: `CREATE INDEX CONCURRENTLY`, `syncfs`, advisory loc
 
 **Not checked:**
 
+- Other queries that join on `pool_id`, in a database with fewer than 300 changesets.
 - The commands `tal backup`, `tal restore` and `tal verify` as programs, the hard links, and names read inside an exported snapshot.
 - The split in batches, a split beside writers or a removal, `RefuseRemoved` under the lock, and the migration runner. `CONCURRENTLY` was not run here.
 - A forced push that drops very many commits. It writes one draft for each.

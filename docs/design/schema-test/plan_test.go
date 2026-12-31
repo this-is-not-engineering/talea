@@ -174,9 +174,9 @@ func queries() []query {
 	return []query{
 		{"storage: readable", readable, []any{pool, c, r, now}, ""},
 		{"storage: git id to native id", `SELECT kind, native_id FROM git_ids WHERE pool_id=$1 AND git_id=$2`, []any{pool, i20("cs", 5)}, ""},
-		{"storage: parents on other chains", `SELECT p.chain_id, max(p.depth) FROM changesets c CROSS JOIN changeset_parents e CROSS JOIN changesets p
-WHERE c.pool_id=$1 AND c.chain_id=$2 AND c.depth>$3 AND c.depth<=$4 AND e.pool_id=c.pool_id AND e.changeset_id=c.changeset_id
-  AND p.pool_id=e.pool_id AND p.changeset_id=e.parent_id AND p.chain_id<>c.chain_id GROUP BY p.chain_id`, []any{pool, 7, 40, 50}, ""},
+		{"storage: parents on other chains", `WITH span_rows AS MATERIALIZED (SELECT pool_id, changeset_id FROM changesets WHERE pool_id=$1 AND chain_id=$2 AND depth>$3 AND depth<=$4),
+span_parents AS MATERIALIZED (SELECT e.pool_id, e.parent_id FROM span_rows CROSS JOIN changeset_parents e WHERE e.pool_id=span_rows.pool_id AND e.changeset_id=span_rows.changeset_id)
+SELECT p.chain_id, max(p.depth) FROM span_parents CROSS JOIN changesets p WHERE p.pool_id=span_parents.pool_id AND p.changeset_id=span_parents.parent_id AND p.chain_id<>$2 GROUP BY p.chain_id`, []any{pool, 7, 40, 50}, ""},
 		{"storage: highest depth held", `SELECT c.depth FROM changesets c WHERE c.pool_id=$1 AND c.chain_id=$2 AND c.depth<=$3 AND (
   EXISTS (SELECT 1 FROM refs r WHERE r.pool_id=c.pool_id AND r.changeset_id=c.changeset_id AND r.repo_id=$4)
   OR EXISTS (SELECT 1 FROM changeset_parents e CROSS JOIN changesets k CROSS JOIN reached h
@@ -233,7 +233,7 @@ GROUP BY c.repo_id, r.owner, r.name ORDER BY MIN(c.requested_at)`, []any{"test",
 }
 
 // small tables, and tables that a query reads as a whole on purpose
-var scanOK = regexp.MustCompile(`(?i)\b(scan|on) (servers|s|x|t|ref_rules)\b`)
+var scanOK = regexp.MustCompile(`(?i)\b(scan|on) (servers|s|x|t|ref_rules|span_rows|span_parents)\b`)
 
 var small = regexp.MustCompile(`^(->  Seq Scan on (repos|homes|access_changes)( \w)?\n?)+$`)
 

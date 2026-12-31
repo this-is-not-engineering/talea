@@ -168,6 +168,21 @@ func TestLostHome(t *testing.T) {
 		upload.until(t, "0000")
 		receive := e.sshRun("git-receive-pack", print, 0)
 		receive.until(t, "0000")
+		// The list of refs is a run of its own. The session that waits for the
+		// commands is registered after it: the home must not be lost in between.
+		within(t, "the SSH push waits", func() bool {
+			g := e.c.copyOf(repo)
+			g.at.Lock()
+			defer g.at.Unlock()
+			pushes := 0
+			for run := range g.live {
+				if run.push {
+					pushes++
+				}
+			}
+			// The HTTPS push and this session. No list of refs runs any more.
+			return len(e.c.lists) == 0 && pushes == 2
+		})
 
 		e.elsewhere(repo)
 		e.c.Lose(repo)

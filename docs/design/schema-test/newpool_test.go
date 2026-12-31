@@ -46,10 +46,12 @@ func TestNewPool(t *testing.T) {
 	}
 }
 
-const side = `SELECT p.chain_id, max(p.depth) FROM changesets c CROSS JOIN changeset_parents e CROSS JOIN changesets p
-WHERE c.pool_id=$1 AND c.chain_id=$2 AND c.depth>$3 AND c.depth<=$4
-  AND e.pool_id=c.pool_id AND e.changeset_id=c.changeset_id
-  AND p.pool_id=e.pool_id AND p.changeset_id=e.parent_id AND p.chain_id<>c.chain_id
+const side = `WITH span_rows AS MATERIALIZED (SELECT pool_id, changeset_id FROM changesets
+  WHERE pool_id=$1 AND chain_id=$2 AND depth>$3 AND depth<=$4),
+span_parents AS MATERIALIZED (SELECT e.pool_id, e.parent_id FROM span_rows CROSS JOIN changeset_parents e
+  WHERE e.pool_id=span_rows.pool_id AND e.changeset_id=span_rows.changeset_id)
+SELECT p.chain_id, max(p.depth) FROM span_parents CROSS JOIN changesets p
+WHERE p.pool_id=span_parents.pool_id AND p.changeset_id=span_parents.parent_id AND p.chain_id<>$2
 GROUP BY p.chain_id`
 const held = `SELECT c.depth FROM changesets c WHERE c.pool_id=$1 AND c.chain_id=$2 AND c.depth<=$3 AND (
   EXISTS (SELECT 1 FROM refs r WHERE r.pool_id=c.pool_id AND r.changeset_id=c.changeset_id AND r.repo_id=$4)
