@@ -185,9 +185,8 @@ func (c *Copies) removalRun(ctx context.Context, id format.RowID) error {
 	}
 }
 
-// steps gives each repository one step at its home. It returns errSteps while
-// one is left. A repository without a row in homes gets none: the caller sets
-// its state then.
+// steps gives each repository one step at its home, which also writes the state
+// of the repository. It returns errSteps while one is left.
 func (c *Copies) steps(ctx context.Context, id format.RowID, step string, repos []format.RowID) error {
 	if err := c.Store.AddRemovalSteps(ctx, id, step, repos); err != nil {
 		return err
@@ -243,11 +242,6 @@ func (c *Copies) removalCopies(ctx context.Context, id format.RowID, st store.Re
 	if len(closed) > 0 {
 		if err := c.steps(ctx, id, "copy", closed); err != nil {
 			return err
-		}
-		for _, repo := range closed {
-			if err := c.Store.RemovalBuilt(ctx, id, repo); err != nil {
-				return err
-			}
 		}
 	}
 	if err := c.Store.RemovalHold(ctx, id); err != nil {
@@ -668,11 +662,6 @@ func (c *Copies) removalOpen(ctx context.Context, id format.RowID, st store.Remo
 	if len(shut) > 0 {
 		if err := c.steps(ctx, id, "open", shut); err != nil {
 			return err
-		}
-		for _, repo := range shut {
-			if err := c.Store.RemovalOpened(ctx, id, repo); err != nil {
-				return err
-			}
 		}
 	}
 	return c.Store.RemovalPhase(ctx, id, "open", "purge")

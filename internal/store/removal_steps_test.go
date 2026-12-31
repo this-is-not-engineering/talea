@@ -194,14 +194,13 @@ func TestRemovalBaseStays(t *testing.T) {
 	})
 }
 
-// A repository without a home gets no step. A step that nobody takes shows in
-// removal_get.
+// A step that nobody takes shows in removal_get.
 func TestRemovalStepsWait(t *testing.T) {
 	eachStore(t, func(t *testing.T, s *Store) {
 		repo, id, _ := removalOf(t, s, map[string]string{"s": "S=" + shortSecret}, theText)
 		must(t, s.RemovalScan(ctx, id))
 		startNow(t, s, id)
-		must(t, s.AddRemovalSteps(ctx, id, "copy", []format.RowID{repo, {8}}))
+		must(t, s.AddRemovalSteps(ctx, id, "copy", []format.RowID{repo}))
 		left, err := s.RemovalStepsLeft(ctx, id)
 		must(t, err)
 		if left != 1 {

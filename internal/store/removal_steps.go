@@ -20,16 +20,9 @@ import (
 func stepJobs(removal format.RowID) string { return "removal_repo " + removal.String() + " %" }
 
 // addSteps gives each of these repositories the job of one step, which its home
-// takes. One without a row in homes gets none: the caller sets its state.
+// takes.
 func (s *Store) addSteps(ctx context.Context, tx *sql.Tx, removal format.RowID, step string, repos []format.RowID) error {
 	for _, repo := range repos {
-		var homes int
-		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM homes WHERE repo_id=$1`, repo[:]).Scan(&homes); err != nil {
-			return err
-		}
-		if homes == 0 {
-			continue
-		}
 		key := "removal_repo " + removal.String() + " " + repo.String() + " " + step
 		if err := s.AddJob(ctx, tx, key, "removal_repo", repo, RemovalWork{Removal: removal, Step: step}, 0); err != nil {
 			return err
