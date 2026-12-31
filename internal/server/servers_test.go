@@ -94,15 +94,24 @@ var portsTried = func() *atomic.Uint32 {
 	return n
 }()
 
+// portsBelow is where freePorts looks, when outgoing connections take their
+// ports from low on.
+func portsBelow(low int) (from, to int) {
+	if low < 4096 { // no room below, and the ports under 1024 are for root
+		return 10000, 30000
+	}
+	return low / 2, low
+}
+
 // freePorts gives an address whose port and the next one are free: the two
 // internal ports of a server. A server that is killed and started again binds
 // them a second time, so they are below the range of outgoing connections,
 // where no connection can have taken one meanwhile.
 func freePorts(t *testing.T) string {
 	t.Helper()
-	half := outgoingFrom() / 2
+	from, to := portsBelow(outgoingFrom())
 	for range 100 {
-		port := half + int(portsTried.Add(1))*2%(half-1)
+		port := from + int(portsTried.Add(1))*2%(to-from-1)
 		first, err := net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(port))
 		if err != nil {
 			continue
@@ -120,6 +129,11 @@ func freePorts(t *testing.T) string {
 }
 
 func TestFreePortsBelowOutgoing(t *testing.T) {
+	for _, low := range []int{1024, 2048, 32768} {
+		if from, to := portsBelow(low); from < 1024 || to-from < 2 {
+			t.Error("a range from", low, "gives the ports", from, to)
+		}
+	}
 	for range 20 {
 		_, port, err := net.SplitHostPort(freePorts(t))
 		must(t, err)
