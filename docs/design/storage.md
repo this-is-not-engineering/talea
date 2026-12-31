@@ -403,7 +403,7 @@ The delete of the `collect` job is in the same transaction as its work. If the p
 
 **Why a create is safe against this.** A create inserts a row that points to a content, tree or parent. If the collector deletes it first, the insert finds no target and gets a foreign key error, and the create runs again: it writes the content again, or answers `not_found` for the parent. If the create is first, the delete gets the error and the collector runs again.
 
-**The job `purge_repo`** runs 30 days after `repo_delete`, on the home of the repository. Its `job_key` is `purge_repo/<repo id in hex>`. Its payload is `{"mode": "normal"}`, with the mode that the repository had before the deletion. Only `repo_restore` reads it (`events.md`).
+**The job `purge_repo`** runs 30 days after `repo_delete`, on any server. Its `job_key` is `purge_repo/<repo id in hex>`. Its payload is `{"mode": "normal"}`, with the mode that the repository had before the deletion. Only `repo_restore` reads it (`events.md`).
 
 1. In the first transaction, lock the repository row. If the mode is not `deleted`, or the 30 days are not over, stop. Come back later if a removal that names the repository is `blocked` or `running`, or if a job `split_pool` or `unborrow` for it exists. Set the mode to `purging`. From now on every call answers `not_found`, `repo_restore` too, so nobody gets a repository back that is half empty.
 2. Delete in batches of 10,000 rows, in this order: `events`, `checks`, `landed`, `ref_moves`. `events` and `landed` name rows of `ref_moves`. In `events` and `ref_moves` the lowest numbers go first, so the rules about gaps hold between two batches (`quality.md`).
@@ -437,9 +437,9 @@ WHERE lease_until <= $2 AND job_key = (
 RETURNING job_key, kind, repo_id, payload, attempts;      -- $1 now + 5 minutes, $2 now
 ```
 
-- `now` is the clock of the database on PostgreSQL (`servers.md`). The text is the same on both databases. The repeated `lease_until <= $2` matters: on PostgreSQL the second of two servers waits for the row and then tests it again. 16 workers took 2,000 jobs, none twice `[P]`. Kinds that need the git copy use the query in `servers.md`.
-- Five goroutines run jobs. Each looks every second, and at once after a job was added in this process. One does only short kinds, so that a long import does not stop expiry. One does only `removal_*`, so that nothing can hold up a removal.
-- **The lease is the proof.** The worker keeps the `lease_until` that it wrote. It renews every minute. Each renewal and each end has `WHERE job_key = $1 AND lease_until = $2`, with the kept value as `$2`. No row: someone else has the job, so stop and write nothing more. `attempts` is no proof, because a repeating job sets it back to 0.
+- `now` is the clock of the database on PostgreSQL (`servers.md`). The text is the same on both databases. The repeated `lease_until <= $2` matters: on PostgreSQL the second of two servers waits for the row and then tests it again. 16 workers took 2,000 jobs, none twice `[P]`. Kinds that need the git copy use the query in `servers.md`. Each change of home sets, in its transaction: `UPDATE jobs SET lease_until = 0, run_after = :now WHERE repo_id = :repo AND attempts > 0 AND kind IN (the kinds of a home)`.
+- Five goroutines run jobs. Each looks every second, and at once after a job was added in this process. One does only short kinds, so that a long import does not stop expiry. One does only `removal_*`, so that nothing can hold up a removal: `removal_scan` and `removal_run`, and when none of these is due, `removal_repo` of its homes.
+- **The lease is the proof.** The worker keeps the `lease_until` that it wrote. It renews every minute. Each renewal and each end has `WHERE job_key = $1 AND lease_until = $2`, with the kept value as `$2`. No row: someone else has the job, so stop and write nothing more. `attempts` is no proof, because a repeating job sets it back to 0. A removal's job also checks the lease at the end of each of its transactions, and writes nothing without it. On PostgreSQL the renewal goes on beside that transaction; on SQLite it waits.
 - **A job must be safe to run twice.** A lease can end while the first worker still runs.
 - Done, single job: delete the row.
 - Done, repeating job: `lease_until = 0`, `attempts = 0`, and the newer of the next time and a `run_after` that someone set meanwhile (`events.md` has the statement).
@@ -652,3 +652,5 @@ From memory, not read again: `CREATE INDEX CONCURRENTLY`, `syncfs`, advisory loc
 - More than 86,839 changesets. `rebuild` grows with the pool: a million changesets may need 10 seconds or more, with the pool locked.
 
 **Built (2026-12-29):** the split of a pool and `draft_keep` as server code. Their tests ran on both databases on one machine. Not tested: truly parallel writers during a split; erased rows and LFS rows that go through one. The text on calls that read the old pool was taken from the code; for uploads and pushes it was not run.
+
+Run on 2026-12-31 on PostgreSQL with 100,000 repositories: the statement that a change of home sets took 9 ms for one repository, without an index on `jobs.repo_id`. With 100,000 due jobs that all belong to other homes, taking a job of a home took 260 to 330 ms, for each idle runner once a second. Both are from a test program on one machine.

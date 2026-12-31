@@ -1,6 +1,6 @@
 # Running it: one server, then several
 
-This part says how `tal serve` runs: on one machine, and on several machines over one database and one object store. It covers which server may write to a repository, how git copies are saved and restored, how requests find the right server, how servers talk to each other, how git's programs are set up and limited, and how to install, upgrade and recover. `git-side.md` has the way of one git request: the handlers for HTTPS and SSH, the check of the ids in a fetch, and a push with its hooks. The main decision: **PostgreSQL decides who may write, with a number called the epoch. No correct result depends on a clock.** One server with SQLite uses the same tables and the same code.
+This part says how `tal serve` runs: on one machine, and on several machines over one database and one object store. It covers which server may write to a repository, how git copies are saved and restored, how requests find the right server, how servers talk to each other, how git's programs are set up and limited, and how to install, upgrade and recover. `git-side.md` has the way of one git request: the handlers for HTTPS and SSH, the check of the ids in a fetch, and a push with its hooks. The main decision: **PostgreSQL decides who may write, with a number called the epoch. No correct result depends on a clock, except that of a removal: there the clocks of two servers may differ by at most 120 seconds.** One server with SQLite uses the same tables and the same code.
 
 The last section says what is built. `[P]` marks what a probe showed; see the last section.
 
@@ -100,8 +100,9 @@ In shape C the whole directory can be lost, if you have a copy of `keys/`. The d
 **A to B.** Create the database with `ENCODING 'UTF8' LOCALE_PROVIDER 'libc' LOCALE 'C'` (`events.md` needs that order). Then:
 
 1. Stop `tal serve`.
-2. `tal db copy --to postgres://…` creates the schema and copies every table, in the order of the foreign keys, in one transaction with `COPY`. It refuses a target that has any row, and compares the number of rows at the end.
+2. `tal db copy --to <database>` takes a value of the setting `database`. It creates the schema and copies every table but `schema_migrations`, in the order of the foreign keys, in one transaction, with `COPY` into PostgreSQL and row by row into SQLite. It refuses a target that has any row, and a source of another schema version. On a PostgreSQL source it also refuses while a server of another `server_name` than that of this `data_dir` has a lease; the lock of `data_dir` proves that the own one is dead. It compares the number of rows of each table.
 3. Change `database` and start. The git copies stay: they are on the same disk, and `event_shown` came along.
+4. When `tal verify` passes, delete `tal.db`, `tal.db-wal` and `tal.db-shm`: no removal reaches them. After a copy in the other direction, drop the old PostgreSQL database.
 
 **B to C.**
 
@@ -109,6 +110,8 @@ In shape C the whole directory can be lost, if you have a copy of `keys/`. The d
 2. Stop the server. Run the same command again. It sends only what is new.
 3. Change `contents` and start. Then start more servers, each with its own `internal_addr`.
 4. Run `tal verify`. When it passes, delete the local `contents/`.
+
+Without a bucket, a server deletes `cache/contents/`, which a time with a bucket may have left, at its start and then once a minute.
 
 Both commands also work in the other direction, so each step can be undone. A change of the bucket is the same command. The stop lasts as long as step 2 of each list; its length on real data is not measured.
 
@@ -154,11 +157,13 @@ A wrong hash gives `unavailable`, an error in the log with the name, and the met
 
 A request to the bucket of whose body nothing moves for a minute is cut, in both directions. A reader that is slow itself is not cut.
 
-The cache never answers alone. Every read first asks the database whether this repository shows these contents. So after a removal the cached file cannot be served. Once a minute each server reads `repo_id`, `pool_id` and `removal_no` of the repositories where `removal_no > 0`. For a number that is new to it, it deletes the cached files and the cached trees of that pool.
+The cache never answers alone. Every read first asks the database whether this repository shows these contents. So after a removal the cached file cannot be served. At its start and then once a minute each server reads `repo_id`, `pool_id` and `removal_no` of the repositories where `removal_no > 0`. For a number that is new to it, it deletes the cached files of that pool and all cached trees. It does the same for a removal in state `done` that is new to it: a reader that asked before the switch can fill a cache until the purge has deleted the files.
 
 **Bucket settings** for the operator: private; versions on, and old versions deleted after 14 days (see Disaster recovery); unfinished multipart uploads deleted after 1 day.
 
-**A service without versions** answers 501 to a list of versions. Then the plain list says what is there, and a removal deletes the objects themselves. The collector waits 14 days before it deletes a file, so a backup of the last 14 days finds its files. With an older backup some can be missing; versions add 14 more days. A copy of the bucket elsewhere stands in for the versions, but no removal reaches that copy. If a service keeps versions and answers 501 to their list, turn versions off: a removal would leave the old ones.
+**A service without versions** answers 501 to a list of versions. Then the plain list says what is there, and a removal deletes the objects themselves. If a service keeps versions and answers 501 to their list, turn versions off: a removal would leave the old ones.
+
+**Files of old backups.** With every service, and with a local disk, the collector deletes a file only 14 days after its row, so a backup of the last 14 days finds its files. With an older backup some can be missing; object versions add 14 more days. Without versions a copy of the bucket elsewhere can stand in for them, but no removal reaches that copy.
 
 ## Homes
 
@@ -209,7 +214,7 @@ CREATE INDEX snapshots_by_repo ON snapshots (repo_id, kind, created_at);
 CREATE UNIQUE INDEX snapshots_base ON snapshots (pool_id) WHERE kind = 'base'; -- one for each pool
 ```
 
-`servers` and `homes` have rows from step 1, with one server. `copies` comes in step 6. `snapshots` gets rows with the kind `base` with the first fork (step 5), and with the kind `copy` with object storage (step 6). On SQLite there is one row in `servers`, its lease is never read, and all times come from the process.
+`servers` and `homes` have rows from step 1, with one server. `copies` comes in step 6. `snapshots` gets rows with the kind `base` with the first fork (step 5), and with the kind `copy` with object storage (step 6). On SQLite there is one server, which the lock of `data_dir` proves, and all times come from the process. The row of an earlier process stays until a start finds its lease more than a day old.
 
 In the SQL below, `:now` is `(extract(epoch FROM clock_timestamp()) * 1000000)::bigint`. It is the clock of the database. It is not `now()`, which keeps the time at which the transaction began and is too old after a wait for a lock.
 
@@ -219,32 +224,35 @@ In the SQL below, `:now` is `(extract(epoch FROM clock_timestamp()) * 1000000)::
 - Every 5 seconds: `UPDATE servers SET lease_until = :now + 15000000, disk_free = :free WHERE server_id = :me`.
 - The server notes its own monotonic time **before** it sends the update. When 12 seconds have passed since the last update that succeeded, it acts as if it had no lease: `/readyz` fails, git requests get 503, running pushes are stopped, no job starts.
 - If the update finds no row, the process ends. Somebody ran `tal db restored`, or removed the server.
-- When the update succeeds again, it goes on. A lease may be renewed after it ran out. The server then reads which homes still name it with the same epoch, and drops the others.
+- When the update succeeds again, it goes on. A lease may be renewed after it ran out. If the old lease had ended, the server then reads which homes still name it with the same epoch, and drops the others.
 
-A server that keeps its homes also keeps their copies: the epoch has not changed, so nobody else wrote. The last rule matters when the database is away for a minute. All leases run out, and nobody can take a home meanwhile. When the database is back, nobody should. So a server claims homes of others only after its own lease was good for 15 seconds without a break.
+A server that keeps its homes also keeps their copies: the epoch has not changed, so nobody else wrote. The last rule matters when the database is away for a minute. All leases run out, and nobody can take a home meanwhile. When the database is back, nobody should. So a server claims homes of others only after its own lease was good for 15 seconds without a break. A renewal that failed is a break.
 
 ### Taking a home
 
-A server claims a repository when a request needs its home and there is none, or when it looks for homes of dead servers. It does the second every 2 seconds, one repository at a time, those with the newest event first.
+A server claims a repository when a request needs its home and there is none, or when it looks for homes of dead servers. It does the second every 2 seconds, one repository at a time, those with the newest event first. SQLite has one server, which neither claims nor looks: it takes its homes at start.
 
 ```sql
+SELECT 1 FROM homes WHERE repo_id = :repo FOR NO KEY UPDATE;   -- then read :now
+
 UPDATE homes SET server_id = :me, epoch = epoch + 1
 WHERE repo_id = :repo AND server_id IS DISTINCT FROM :me
   AND (server_id IS NULL OR NOT EXISTS (
         SELECT 1 FROM servers s
         WHERE s.server_id = homes.server_id AND s.name <> :my_name AND s.lease_until > :now))
+  AND EXISTS (SELECT 1 FROM servers me WHERE me.server_id = :me AND me.lease_until > :now)
 RETURNING epoch;
 ```
 
-One row: this server is the home with that epoch. No row: somebody else is. In a probe 20 servers tried at once, and the epoch rose by exactly 1 `[P]`.
+One row: this server is the home with that epoch. No row: somebody else is, or this server has no good lease. The last condition matters after a jump of the database clock, or when a machine was suspended. The first statement matters for a claim that waits for the row: else it would check the servers as they were before the wait, and miss one that has just started. In a probe 20 servers tried at once with the `UPDATE`, and the epoch rose by exactly 1 `[P]`.
 
-A server that is the only one, without internal ports, takes at start every home that names no server, for example after `tal restore`. It also takes the homes of an earlier server with its own name.
+At start every server takes the homes of an earlier server with its own name. A server that is the only one, without internal ports, also takes every home that names no server, for example after `tal restore`, or a server whose row is gone or older than one day. On SQLite it takes every home.
 
 `s.name <> :my_name` makes a restart fast. The new process holds the lock on `data_dir`, so the old process with this name is dead, and there is no need to wait for its lease.
 
-If less than 10 % of the disk is free, the server does not take the home for itself. It runs the same statement with the id and the name of the live server that has the most free space, and forwards the request there. If no server has space, the answer is `unavailable`.
+If less than 10 % of the disk is free, the server does not take the home for itself. It runs the same statement with the id and the name of the live server with the most free bytes, at least 10 % of the asking server's disk, and forwards the request there. If no server has space, the answer is `unavailable`.
 
-A due job for a repository without a live home counts as a request, so the job loop claims the home too. Rows of `servers` whose lease ended more than one day ago are deleted.
+A due job for a repository without a live home counts as a request, so the job loop claims the home too. A job that a dead server holds is not due; the search finds that repository. Rows of `servers` whose lease ended more than one day ago are deleted at a start, after the homes are taken.
 
 ### Writing as the home
 
@@ -264,7 +272,7 @@ On SQLite the transaction starts with `BEGIN IMMEDIATE`; the first statement and
 
 If `server_id` or `epoch` is not what this server has in memory, roll back, drop the home, and answer "not home". The calling server looks again and sends the call to the new home.
 
-Before each git process that serves a read, the home runs the same query without the lock. The answer must name this server and this epoch. So a server that lost its role without noticing serves no old branch. Then it brings the copy up to date, as `events.md` says under "Is the copy current?": it takes `event_no` from the answer as N, calls `syncCopy(repo, N)` if `event_shown < N`, waits at most 2 seconds, and goes on when `event_shown >= N`. It also sets `HEAD` if `default_branch` has changed. `repo_set` with a new `default_branch` does that at once, so that `tal verify` finds the two equal. The start of a push uses the same rule. Asking for `event_shown = event_no` would refuse about half of all pushes at 139 moves a second, because some move is always on its way `[P]`.
+Before each git process that serves a read, the home runs the same query without the lock. The answer must name this server and this epoch. So a server that lost its role without noticing serves no old branch. Then it brings the copy up to date, as `events.md` says under "Is the copy current?": it takes `event_no` from the answer as N, calls `syncCopy(repo, N)` if `event_shown < N`, waits at most 2 seconds, and goes on when `event_shown >= N`. It also sets `HEAD` if `default_branch` has changed, before a git process and once a minute. `repo_set` at the home does that at once; a call at another server takes effect within a minute or at the next use. A copy that was not opened since the start of the server is set at its next use. The start of a push uses the same rule. Asking for `event_shown = event_no` would refuse about half of all pushes at 139 moves a second, because some move is always on its way `[P]`.
 
 A write locks both rows, that of the repository first. The order for all files is `pools`, `repos`, `homes`, then the rest. On PostgreSQL a transaction that calls `LockPool` takes its shared advisory lock before all of them (`storage.md`). So a claim waits for a write that has begun, and a write that begins later sees the new epoch. There is no third case.
 
@@ -285,13 +293,13 @@ A server never waits for anything but the database inside such a transaction: no
 |---|---|---|
 | Database | `lease_until` | A takeover comes early or late. An early one costs a restore. Nothing is lost, because the epoch decides. |
 | Monotonic clock of a server | "12 seconds without a renewal" | A machine that was suspended does not notice the time. Its writes meet the epoch check. Its git reads ask the database first and find another home. |
-| Wall clock of a server | Times in rows and commits | Wrong times are shown. `tal serve` refuses to start when it differs from the database by more than 60 seconds. |
+| Wall clock of a server | Times in rows and commits | Wrong times are shown. A removal can miss a late write if the clocks of two servers differ by more than 120 seconds. `tal serve` refuses to start when it differs from the database by more than 60 seconds; it checks only then. |
 
 ### Old git processes
 
 A git process can live longer than the server that started it, or than the role of that server. Three rules keep it harmless.
 
-- **The process of a lost home, server alive.** Every git process runs in its own process group. When a home is lost, its groups get SIGTERM, and SIGKILL after 5 seconds. The directory is deleted when no run uses it.
+- **The process of a lost home, server alive.** Every git process runs in its own process group. When a home is lost, its groups get SIGTERM, and SIGKILL after 5 seconds. Runs are clones, fetches, pushes, work on the copy and jobs of the home; archives, raw files and LFS downloads go on. The directory is deleted when no run uses it. After a start and once a minute, a server also deletes from `git/` the directories of repositories that are gone or not its own, and in its own ones the numbers of epochs other than this one and the one before.
 - **The process of a killed server.** Under systemd and in a container it ends with the server. After a start by hand it may live on, and `git update-ref` has its whole input already, so a closed pipe does not stop it. In a probe it wrote after the next server had repaired the copy, and a deleted branch came back `[P]`. The old value did not help, because "does not exist" was true again. So every program that writes refs (`update-ref`, `symbolic-ref`, `pack-refs`), and `repack`, because it deletes packs, inherits the open file `lock` of `data_dir`, through `cmd.ExtraFiles`. The lock ends only when the last of them has ended, and the next server waits for it `[P]`.
 - **A late one after a change of home.** The directory is named by the epoch. When the same machine takes its own home again, it renames the directory to the new epoch. Git gets the path with `--git-dir=<absolute path>`, so a process that still runs opens the old path and fails `[P]`. With `git -C` it would follow the rename `[P]`.
 
@@ -431,7 +439,8 @@ A load balancer spreads HTTPS and SSH connections over all servers, without stic
 | `import_start`, `import_get`, `import_stop`, `follow_*` | The server that got it. They write rows and jobs. `follow_start` also asks the source once with `git ls-remote`, which needs no git copy. |
 | `git clone`, `git fetch` | The server itself if it has a current copy, else a read copy, else the home. Forwarded as bytes. |
 | `GET /<owner>/<name>[/…]?go-get=1` | The server that got it |
-| Jobs that touch a git copy: import, follow, `follow_switch`, mirror, snapshot, repack, `base`, `unborrow`, rebuild after a removal, purge | The home. Its job loop takes them, nobody forwards them. |
+| Jobs that touch a git copy: import, follow, `follow_switch`, mirror, snapshot, repack, `base`, `unborrow`, the steps of a removal on one repository (`removal_repo`) | The home. Its job loop takes them, nobody forwards them. |
+| The other jobs, `purge_repo`, `removal_scan` and `removal_run` among them | Any server |
 
 The job loop takes a job of the last kind only where it is the home. It is the statement of `storage.md` ("Jobs") with this inner query:
 
@@ -444,7 +453,7 @@ ORDER BY j.run_after LIMIT 1
 
 **A forwarded request is never forwarded again.** If the second server is not the home, it says so. The first server reads `homes` again. So two servers with old knowledge cannot send a request in a circle.
 
-`repo_create` and `repo_fork` insert the row in `homes` in the same transaction as the repository. Both write `epoch = 1` and the server that runs the call as the home.
+`repo_create` and `repo_fork` insert the row in `homes` in the same transaction as the repository. Both write `epoch = 1` and the server that runs the call as the home, also with less than 10 % of free disk.
 
 **Go modules.** The Go command asks `https://<host>/<owner>/<name>/<package>?go-get=1` before it runs git. The answer is 200 with
 
@@ -469,9 +478,9 @@ The complete definition is [`internal.proto`](internal.proto), package `talea.in
 
 There are two services because a listener offers what is registered on it. The TCP port registers only `WriteService`. The socket registers only `GitHookService`. A hook therefore cannot land for another person, and another server cannot answer for a push.
 
-The definition and its generated code are in the source from step 1, before the first call exists, so that no other internal protocol appears. With one server, `WriteService` is a Go interface and a call is a method call. The tests run the same calls over a real connection too. Calls that are never forwarded, such as `changeset_create` and `changeset_combine`, have no method.
+The definition and its generated code are in the source, in `internal/internalpb`. `go generate` there runs buf, and a test holds the design copy and the code to the source. With one server, `WriteService` is a Go interface and a call is a method call. The tests run the same calls over a real connection too. Calls that are never forwarded, such as `changeset_create` and `changeset_combine`, have no method.
 
-**Who asked.** `Caller` carries the ids of the account and of its token or key, the interface, and the request id. It carries no rights. The home loads the token, its chain and the grants again from the database, and calls the same `May` as for a direct request. So a token that was revoked a moment ago fails there too, and a mistake in the first server gives nobody more rights.
+**Who asked.** `Caller` carries the ids of the account and of its token or key, the interface, and fields for the request id and the client's address. Only forwarded git traffic fills the address, for the limits of anonymous readers; no server fills the request id yet. It carries no rights. The home loads the token, its chain and the grants again from the database, and calls the same `May` as for a direct request. So a token that was revoked a moment ago fails there too, and a mistake in the first server gives nobody more rights.
 
 An access token of the identity provider has no row (`access.md`). For it, `Caller` carries the scopes and the client, which the first server has verified. The home makes one layer from them, which only narrows the rights of the account. A `Caller` with no token, no key, no such scopes and not marked as anonymous is refused. Without this rule a token with the scope `read` could land through another server.
 
@@ -487,16 +496,19 @@ An access token of the identity provider has no row (`access.md`). For it, `Call
 
 - A refusal such as `conflict` is a normal answer and is never repeated.
 - "Not home" is the gRPC code `FAILED_PRECONDITION`. A connection fault is `UNAVAILABLE`. Only these two are tried again. After the last try the caller gets `unavailable` with `retry: true`.
-- **A lost answer.** The connection can break after the commit. The second try must not do the work twice, and must not answer `conflict` because of the first one. So when the caller gave no `request_key`, the first server makes a random one before the first try. The home finds it in `ref_moves` and returns the first result.
+- **A lost answer.** The connection can break after the commit. The second try must not do the work twice, and must not answer `conflict` because of the first one. So when the caller gave no `request_key`, the first server makes a random one before the first try. The home finds it in `ref_moves` and returns the first result. The first server then clears `already` if the key was its own. Such an answer of `land` has no list of merged files. If the server made the key and what the first try moved was changed again before the second, the answer is `invalid` and says to call again, not to send a new key.
+- Between tries the first server waits for another home or epoch, at most 20 s. After `UNAVAILABLE` it also takes the same live home again, after 2 s and then after one lease.
 - The deadline travels with the call. The home gives the rest of it to every SQL statement.
-- A message has at most 16 MiB. A land of the largest stack stays far below. The server keeps at most 1,000 streams for each connection.
+- A message has at most 16 MiB and 64 KiB in each direction, and a call of a hook at most 32 MiB, because the commands of a push can have 16 MiB. A land of the largest stack stays far below. The server keeps at most 1,000 streams for each connection.
+- A caller sends a keepalive ping after 10 seconds of silence and closes the connection when no answer comes in 5 seconds. The other side allows a ping every 5 seconds. Calls between servers use no proxy of the environment.
+- A new connection has 5 s, and the wait between two tries to connect is at most about 2 s. A call whose connection is closed for a newer process of the same address is `UNAVAILABLE`. A panic in a call answers `INTERNAL`, which is not tried again.
 
 ### Certificates
 
 Each server makes one key pair at each start: ECDSA P-256, self-signed, valid for 10 years. The private key stays in memory. The SHA-256 of the certificate goes into `servers.cert_sha256`.
 
 - **Outgoing:** the server presents its certificate. It accepts exactly the certificate whose hash is in the row of the server that it calls.
-- **Incoming:** a client certificate is demanded. Its hash must be in a row of `servers` whose lease did not end more than 5 minutes ago. Answers are kept for 5 seconds.
+- **Incoming:** a client certificate is demanded. Its hash must be in a row of `servers` whose lease did not end more than 5 minutes ago. Answers are kept for 5 seconds. The check is made when a connection opens. An open connection stays when the row of its server goes: every server is trusted, and the home checks the rights of each call again.
 - TLS 1.3 only.
 
 In Go this is `tls.Config` with `ClientAuth: tls.RequireAnyClientCert` on one side, `InsecureSkipVerify: true` on the other, and `VerifyConnection` on both. The name of that field sounds like no check at all. It turns off the check against public authorities, and our function replaces it. A test must prove that a wrong certificate fails, because without `VerifyConnection` everything would seem to work. In the probe an unknown client, a wrong hash and a removed server were refused `[P]`.
@@ -517,6 +529,8 @@ type GitRun struct { // one git process
 	Protocol  string    // "version=2" or ""
 	In        io.Reader
 	Out       io.Writer
+	Addr      netip.Addr // of the client, for the limits of anonymous readers
+	Cut       func()     // ends a waiting read and write
 }
 type GitRunner interface {
 	Run(ctx context.Context, r GitRun) (exit int, stderr []byte, err error)
@@ -525,16 +539,20 @@ type GitRunner interface {
 
 Over SSH the first server makes one run for the list of refs and then one for each request, as HTTPS does (`git-side.md`).
 
-The remote one sends `POST /git/<repo_id>/<service>` with HTTP/2 to the port after the gRPC port, with the same certificates. The caller is the header `Tal-Caller`, a `Caller` message in base64. The body is `In`, the answer is `Out`, and both flow at the same time, which a fetch with protocol 0 over SSH needs. The trailers `Tal-Exit` and `Tal-Stderr` (at most 4 KiB) end it. In a probe a conversation in both directions and 1 GiB passed through it `[P]`.
+The remote one sends `POST /git/<repo_id>/<service>` with HTTP/2 to the port after the gRPC port, with the same certificates. The caller is the header `Tal-Caller`, a `Caller` message in base64. The body is `In`, the answer is `Out`, and both flow at the same time, which a fetch with protocol 0 over SSH needs. `Tal-Advertise`, `Tal-Session` and `Git-Protocol` say which run it is. The trailer `Tal-Exit` ends it. A broken answer resets the stream, and the home logs git's errors. In a probe a conversation in both directions and 1 GiB passed through it `[P]`.
 
 The server that runs git makes all checks: token, right, mode, ids in the request. It takes only the caller and the repository from the first server, not its decisions. The answer comes in this order:
 
 1. The second server checks that it is the home **before it reads the body**. Then it sends status 200, and only then the first server starts to read the client's body. In a probe 50 MB waited in this way, and after another status no byte had been read `[P]`.
-2. Status 421 means "not home". The first server reads `homes` again and tries the next server, at most 3 times. If the connection breaks before a status, it does the same. Then the answer is `unavailable`.
+2. Status 421 means "not home". The first server reads `homes` again and tries the next server, at most 3 times. If the connection breaks before a status, or none comes within 5 s, it does the same. Looking takes at most 2 s in all. Then the answer is `unavailable`.
 3. A refusal with the list of refs is a status with a line of text, and the first server passes it on. Every later refusal stands inside git's own answer, so it comes after status 200 (`git-side.md`).
 4. After status 200 the first server cannot try again, because the body is used up. If the connection breaks, it cuts the client off, and the client starts again.
 
-A bundle goes the same way, with `PUT /git/<repo_id>/import`. Its answer is that of the operation, as JSON.
+A bundle goes the same way, with `PUT /git/<repo_id>/import`. Its status does not wait for the home's git copy. Its answer is that of the operation, as JSON.
+
+The git port takes 64 KiB for each stream and just under 4 MiB for each connection before a body is read, so that a push that waits for a slot does not stop the others. That is room for 63 waiting streams.
+
+The home alone says when a client is too quiet, for a fetch and for a push. A fetch request that the first server cannot read gets the home's words from the first server.
 
 ## Many reads of one repository
 
@@ -695,11 +713,11 @@ The home does this as the job `repack`, under the maintenance lock of the reposi
 
 ## Start, stop and health
 
-**Start.** 1. Read the configuration. Stop if a key file is missing or others can read it. 2. Take `lock`. Wait up to 30 seconds for it, because a git program of the last server may still write; then stop with a message. 3. Empty `tmp/` and `cache/packs/`. 4. Connect to the database; compare clocks and collation; run migrations. 5. Open the hook socket and the internal ports. 6. Insert the row in `servers`. 7. Take the homes that belong to this `server_name` and, without internal ports, those that name no server, and put the new `server_id` into its rows in `copies`. If a directory in `git/` has a higher epoch than its row, the database went back in time: refuse to start and name `tal db restored`. 8. Open the public ports. 9. Start the job loop. Copies are opened when somebody needs them, first those whose events wait. A repository whose copy cannot be repaired answers git with `unavailable` and does not stop the start.
+**Start.** 1. Read the configuration. Stop if a key file is missing or others can read it. 2. Take `lock`. Wait up to 30 seconds for it, because a git program of the last server may still write; then stop with a message. 3. Empty `tmp/` and `cache/packs/`. 4. Connect to the database; compare clocks and collation. Take the internal ports. 5. Under an advisory lock (none on SQLite): refuse before anything is written (below); run migrations and note the signing key; run removals again (`removal.md`); and in one transaction insert the row in `servers`, take the homes ("Taking a home"), put the new `server_id` into its rows in `copies`, and delete rows older than a day. Jobs of the homes taken that ran or failed are due at once. 6. Open the hook socket and the public ports. 7. Start the job loop, and answer on the internal ports: a server that called meanwhile has waited. Copies are opened when somebody needs them, first those whose events wait. A repository whose copy cannot be repaired answers git with `unavailable` and does not stop the start.
 
-If a live row has the same name but another `addr`, the data directory was probably copied to a second machine. The server waits 20 seconds. If that row is still renewed, it refuses to start and says that `server_name` must be deleted on the copy.
+**What a start refuses.** If a directory in `git/` has a higher epoch than its row, the database went back in time: the server refuses at once and names `tal db restored`. On SQLite this is the only refusal of this list, because no lease is read there. On PostgreSQL the server also refuses at once while a live server of another `server_name` is two or more releases away. It waits 20 seconds, and refuses if the other row is still renewed, in three cases: a live row has its name but another `addr`, so the data directory was probably copied to a second machine, and `server_name` must be deleted on the copy; it has no `internal_addr` and a server of another name is live; it has one and a live server of another name has none. A start that waits more than 5 seconds for the start of another server logs a warning. A signal during the wait ends the start without an error.
 
-**Stop** (SIGTERM). 1. `/readyz` gives 503 for 5 seconds, and all else goes on. 2. Close the public ports. Waiting calls return at once with what they have. 3. Wait up to 60 seconds for running requests and runs. 4. SIGTERM to the git process groups, SIGKILL after 5 seconds. 5. Give running jobs back. 6. Renew the lease a last time, and exit.
+**Stop** (SIGTERM). 1. `/readyz` gives 503 for 5 seconds, and all else goes on. 2. Close the public ports. Waiting calls return at once with what they have. 3. Wait up to 60 seconds for running requests and runs, and close the internal ports last, within that time. 4. SIGTERM to the git process groups, SIGKILL after 5 seconds. 5. Give running jobs back, due from now unless a later time was set during the run. 6. Renew the lease a last time, and exit.
 
 Step 6 is right: the next start takes the same homes within seconds, and nobody else should restore them. If the machine does not come back in 15 seconds, others take over.
 
@@ -716,7 +734,7 @@ Each release has a number, 1, 2, 3 and so on. It is the middle part of the tag: 
 
 1. Change one server at a time: stop, new program, start, wait for `/readyz`. It keeps its homes. Pushes to them fail or wait for some seconds.
 2. The first server with the new release runs the migrations, under `pg_advisory_lock`. `schema_migrations.version` is the release times 100 plus a counter.
-3. A server refuses to start if a live server is two or more releases away, or if the schema comes from a release more than one above its own.
+3. A server refuses to start if a live server of another `server_name` is two or more releases away (PostgreSQL), or if the schema comes from a release more than one above its own.
 4. To go back by one release, do the same with the old program. The schema stays.
 
 **Rules for a migration**
@@ -757,7 +775,7 @@ DELETE FROM copies;
 DELETE FROM servers;
 ```
 
-The first line is from `events.md`: no event number is given twice. The second does the same for epochs. Without it, a server could find a directory with the right epoch and the wrong content. The check at start (step 7) finds some cases in which the operator forgot this command, but not all. After it, no old directory fits. A server deletes directories in `git/` that no epoch names.
+The first line is from `events.md`: no event number is given twice. The second does the same for epochs. Without it, a server could find a directory with the right epoch and the wrong content. The check at start ("Start, stop and health") finds some cases in which the operator forgot this command, but not all. After it, no old directory fits. A server deletes directories in `git/` that no epoch names.
 
 A restore also brings back what a removal deleted after the backup. At start the server reads the files in `removals/` and runs removals again by the rule in `removal.md`, "Snapshots, backups and restore". `tal backup` must copy these files too, and a restore must never delete them. The files in `keys/` are in no backup. Keep a copy apart.
 
@@ -813,7 +831,7 @@ Four commands work directly on the files and the database, and are therefore not
 | Target of a move dies before the move | The home stays where it is. If it dies after it, a takeover follows as always. |
 | Server killed while git sets refs | The next server waits for `lock` until git has ended. Then it repairs the copy. |
 | Restore finds a damaged pack | The hash is wrong. The older snapshot is used, then the rows. |
-| Disk full on a home | Below 10 % the server takes no more homes, and imports stop (`import.md`). Below 5 % it refuses uploads (`writing.md`). Below 2 % `/readyz` fails, so new pushes are refused too. |
+| Disk full on a home | Below 10 % the server takes over no more homes, and imports stop (`import.md`). Below 5 % it refuses uploads (`writing.md`). Below 2 % `/readyz` fails, so new pushes are refused too. |
 | Server dies during `ProcReceive` | Git ends with an error and the client sees a broken connection `[P]`. Each ref has moved or has not. The next push tells. |
 | Repack killed | Git leaves a temporary file. The job deletes `tmp_*` files older than a day and starts again. |
 
@@ -897,10 +915,16 @@ All on 2026-12-27, on Linux with 4 processors that other work loaded heavily (lo
 
 **From documentation, not run:** Google's S3 interface has its own header for conditional writes. Reports say that Backblaze B2 has none. Both work here, because nothing depends on it.
 
-**Not checked:** object storage in a cloud other than the one run below; a move with `repo_place`, `tal admin init`, `tal db copy` and `tal contents copy`, which are text only; read copies over HTTP; real servers on several machines; a failover of PostgreSQL; the systemd unit and the first start; `oom_score_adj` in real shortage; the memory limit with an import of ten million objects; `core.bigFileThreshold` and the memory settings; a whole land or push with real conversion, and so every number about them; the pack cache with git 2.98; the slot limits and the machine sizes, which are guesses.
+**Not checked:** object storage in a cloud other than the one run below; a move with `repo_place`, `tal admin init` and `tal contents copy`, which are text only; read copies over HTTP; real servers on several machines; a failover of PostgreSQL; the systemd unit and the first start; `oom_score_adj` in real shortage; the memory limit with an import of ten million objects; `core.bigFileThreshold` and the memory settings; a whole land or push with real conversion, and so every number about them; the pack cache with git 2.98; the slot limits and the machine sizes, which are guesses.
 
 **Built (2026-12-29):** the base of a pool and `unborrow` with git on one machine.
 
-**Built (2026-12-30):** shape C with one server, on SQLite and on PostgreSQL: `Objects` for a directory and a bucket, the read cache, the sweep, backup and restore, `tal verify`, removal, `tal contents copy`, and snapshots with their restore. The tests run against a MinIO server that each test program starts (`internal/taltest`), behind a small proxy that counts the requests and can fail on demand; MinIO checks the signatures and checksums. A file above the real limit of 5 GiB went up in parts; that test runs only with `TAL_TEST_FULL=1`. Not built: homes, leases, moves of a home, gRPC between servers, the pack cache, read copies, `tal db copy` and the snapshot that `repo_place` asks for. The read cache is cleared by the removal job itself; the look once a minute at `removal_no` comes with several servers. Of the tests above, parts of 6, 7, 19 and 20 ran. The proxy also held a body in the middle, and the request was cut.
+**Built (2026-12-30):** shape C with one server, on SQLite and on PostgreSQL: `Objects` for a directory and a bucket, the read cache, the sweep, backup and restore, `tal verify`, removal, `tal contents copy`, and snapshots with their restore. The tests run against a MinIO server that each test program starts (`internal/taltest`), behind a small proxy that counts the requests and can fail on demand; MinIO checks the signatures and checksums. A file above the real limit of 5 GiB went up in parts; that test runs only with `TAL_TEST_FULL=1`. Not built then: homes, leases, moves of a home, gRPC between servers, the pack cache, read copies, `tal db copy` and the snapshot that `repo_place` asks for. Of the tests above, parts of 6, 7, 19 and 20 ran. The proxy also held a body in the middle, and the request was cut.
 
 **Also run once (2026-12-30), by hand, against an S3 service in a cloud that keeps no versions:** upload with the condition, upload in parts with a lowered limit, partial read, a list of 1,010 names, copy, delete and a wrong secret; the removal, backup and restore tests of the store, a base that was lost, and the restore of removals through the commands, all on both databases; a server killed while it sent a snapshot. They passed after the repair for a service without versions. Tests that need faults, counts of requests or older dates did not run there. Against a second service without versions only the single calls ran, before that repair.
+
+**Built (2026-12-31):** homes and leases, the gRPC service and the certificates between servers, `land` and `ref_set` forwarded to the home, git traffic and bundles passed on to it, git copies that follow their home, the steps of a removal on the home of each repository, and `tal db copy`. `tal serve` still refuses `internal_addr`: several servers ran only in the test programs, as separate processes or instances on one machine over one PostgreSQL. Not built: a move of a home with `repo_place`, `server_list`, the pack cache and read copies.
+
+What ran for it, on both databases where SQL is involved: kills and pauses of the home around the commits of `land` and `ref_set`, with each move once and no gap; an answer lost after the commit; clones, fetches and pushes over HTTPS and SSH through a server that is not the home, also with the home stopped or killed inside them; six pushes at once through such a server; a proxy of the database that was cut and stalled, with no change of epoch; refusals of a certificate and of a forwarded caller without the right. Test 19 ran (`tal db copy` for all four pairs of databases, and A, B, C and back), and parts of 6, 7 and 20.
+
+Not checked: the real lease times with two servers; two machines, a real partition of the network and clocks that really differ; a suspended machine and a really full disk; more than 1,000 streams on one connection; the speed of a forwarded push over a real network with 64 KiB for each stream; more than 63 unread streams from one server to a home, which stall each other; `tal db copy` over TLS or with a password, and a server that starts during a copy. A copied `data_dir` with the same `server_name` can run `tal db copy` while the original runs.
