@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"time"
@@ -83,11 +84,15 @@ func (s *Store) noteWaiting(ctx context.Context, tx *sql.Tx, r *removalRow) erro
 	if err != nil {
 		return err
 	}
+	live := t // a home whose lease ends after this lives
+	if !s.db.Postgres() {
+		live = math.MinInt64 // SQLite has one server, and its lease is never read
+	}
 	// At a home that lives, a step that is due only waits for its turn.
 	var waiting int
 	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM jobs j WHERE j.job_key LIKE $1 AND j.run_after<$2 AND j.lease_until<$2
 		AND NOT EXISTS (SELECT 1 FROM homes h JOIN servers v ON v.server_id=h.server_id WHERE h.repo_id=j.repo_id AND v.lease_until>$3)`,
-		stepJobs(r.id), t-stepWait.Microseconds(), t).Scan(&waiting); err != nil {
+		stepJobs(r.id), t-stepWait.Microseconds(), live).Scan(&waiting); err != nil {
 		return err
 	}
 	if waiting > 0 {
@@ -179,6 +184,9 @@ func (s *Store) DropRemoved(ctx context.Context) error {
 				return disk(err)
 			}
 		}
+	} else if err := os.RemoveAll(filepath.Join(s.dir, "cache", "contents")); err != nil {
+		// Left by a time with a bucket, and nothing else drops it.
+		return disk(err)
 	}
 	s.removalsSeen = seen // only now: a failed pass is done again
 	return nil

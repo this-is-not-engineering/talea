@@ -222,8 +222,9 @@ func (s *Store) search(ctx context.Context, j *job, since int64) error {
 				continue
 			}
 			// Also one that came during the removal, which its record cannot name: the
-			// bytes are gone, so it goes whole.
-			late := gone && j.startedAt.Valid && c.created >= j.startedAt.Int64
+			// bytes are gone, so it goes whole. Two servers, whose clocks may differ,
+			// can have given these two times.
+			late := gone && j.startedAt.Valid && c.created >= j.startedAt.Int64-scanSlack
 			if err != nil && !late {
 				return err
 			}

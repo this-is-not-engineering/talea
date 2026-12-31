@@ -1203,11 +1203,13 @@ func TestBucketRestoreOfLateFile(t *testing.T) {
 		in     RemovalCreateInput
 		object bool
 		crash  bool // the step of the scan that runs again fails after its position, and is tried again
+		slow   bool // the late file is from a server whose clock is behind
 	}{
-		"path":             {in: RemovalCreateInput{Files: []RemovalFile{{Path: ".env"}}}},
-		"literal":          {in: RemovalCreateInput{Literals: []RemovalLiteral{{Find: shortSecret}}}},
-		"literal, LFS":     {in: RemovalCreateInput{Literals: []RemovalLiteral{{Find: shortSecret}}}, object: true},
-		"literal, a crash": {in: RemovalCreateInput{Literals: []RemovalLiteral{{Find: shortSecret}}}, crash: true},
+		"path":               {in: RemovalCreateInput{Files: []RemovalFile{{Path: ".env"}}}},
+		"literal":            {in: RemovalCreateInput{Literals: []RemovalLiteral{{Find: shortSecret}}}},
+		"literal, LFS":       {in: RemovalCreateInput{Literals: []RemovalLiteral{{Find: shortSecret}}}, object: true},
+		"literal, a crash":   {in: RemovalCreateInput{Literals: []RemovalLiteral{{Find: shortSecret}}}, crash: true},
+		"path, a slow clock": {in: RemovalCreateInput{Files: []RemovalFile{{Path: ".env"}}}, slow: true},
 	} {
 		for _, phase := range []string{"rewrite", "copies"} {
 			t.Run(name+", "+phase, func(t *testing.T) {
@@ -1227,6 +1229,12 @@ func TestBucketRestoreOfLateFile(t *testing.T) {
 					} else {
 						late := commit(t, s, copied, "late", map[string]string{".env": "key=" + shortSecret}, shared)
 						moveAll(t, s, callOf(copied, to("refs/heads/late", format.ID{}, late)))
+					}
+					if x.slow {
+						file := sha256.Sum256([]byte("key=" + shortSecret))
+						exec(t, s, `UPDATE contents SET created_at=created_at-100000000 WHERE content_id=$1`, file[:])
+						exec(t, s, `UPDATE changesets SET created_at=created_at-100000000 WHERE changeset_id IN
+							(SELECT changeset_id FROM changeset_files WHERE content_id=$1)`, file[:])
 					}
 					exec(t, s, `UPDATE removals SET phase=$1 WHERE removal_id=$2`, phase, id[:])
 					backup, err := s.Backup(ctx, dsn, filepath.Join(t.TempDir(), "backups"))

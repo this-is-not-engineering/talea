@@ -292,6 +292,69 @@ func TestRemovalStalledReader(t *testing.T) {
 	})
 }
 
+// A download that runs while its server drops the cache after a removal puts
+// nothing into it.
+func TestRemovalDownloadOverDrop(t *testing.T) {
+	eachBucket(t, func(t *testing.T, s *Store, fake *taltest.S3) {
+		repo, id, _ := removalOf(t, s, map[string]string{"s": "S=" + shortSecret}, theText)
+		other := New(s.db, t.TempDir()) // a second server
+		other.UseBucket(s.bucket)
+		held, err := s.contentsSince(ctx, poolOfRemoval(t, s, id), 0, nil, 100)
+		must(t, err)
+		atSwitch(t, s, id, func() { must(t, s.RemovalWriteFile(ctx, id)) })
+		must(t, other.DropRemoved(ctx))
+		asked := fake.Requests("GET", "contents/")
+		// The body stops in the middle, long enough for the removal to end.
+		fake.Fail(taltest.S3Fault{Method: "GET", Key: "contents/", Times: 1, Stall: 15 * time.Second})
+		done := make(chan error, 1)
+		go func() {
+			r, err := other.open(ctx, &held[0].Content)
+			if err == nil {
+				err = r.Close()
+			}
+			done <- err
+		}()
+		for start := time.Now(); fake.Requests("GET", "contents/") == asked; time.Sleep(time.Millisecond) {
+			if time.Since(start) > 10*time.Second {
+				t.Fatal("the download did not start")
+			}
+		}
+		must(t, s.RemovalOpened(ctx, id, repo))
+		must(t, s.RemovalPhase(ctx, id, "open", "purge"))
+		must(t, s.RemovalPurge(ctx, id))
+		must(t, other.DropRemoved(ctx))
+		select {
+		case err := <-done:
+			t.Fatal("the download ended before the drop:", err)
+		default:
+		}
+		must(t, <-done)
+		if n := cacheFiles(t, other); n != 0 {
+			t.Error("the cache keeps files:", n)
+		}
+	})
+}
+
+// A server that went back from a bucket to its disk drops the cache that it had:
+// no removal would look there.
+func TestRemovalCacheWithoutBucket(t *testing.T) {
+	eachBucket(t, func(t *testing.T, s *Store, _ *taltest.S3) {
+		repo, pool := newRepo(t, s, "r")
+		commit(t, s, repo, "one", map[string]string{"a": "0123456789"})
+		fillCache(t, s, pool)
+		_, err := s.CopyContents(ctx, nil, t.TempDir())
+		must(t, err)
+		if cacheFiles(t, s) == 0 {
+			t.Fatal("nothing was cached")
+		}
+		disk := New(s.db, s.dir)
+		must(t, disk.DropRemoved(ctx))
+		if n := cacheFiles(t, disk); n != 0 {
+			t.Error("the cache keeps files:", n)
+		}
+	})
+}
+
 // removal_get says that steps wait, also of a blocked removal, which no job
 // looks at. A step that a stopping home gave back and one behind others at a
 // home that lives do not wait.
@@ -330,6 +393,11 @@ func TestRemovalGetWaiting(t *testing.T) {
 		exec(t, s, `UPDATE homes SET server_id=$1 WHERE repo_id=$2`, server[:], repo[:])
 		if got := cause(); got != "" {
 			t.Error("behind others at a home that lives:", got)
+		}
+		// Only PostgreSQL reads the lease of a home.
+		exec(t, s, `UPDATE servers SET lease_until=1`)
+		if got := cause(); (got != "") != s.db.Postgres() {
+			t.Error("behind others at a home whose lease ended:", got)
 		}
 	})
 }
