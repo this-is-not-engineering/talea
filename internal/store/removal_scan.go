@@ -115,6 +115,7 @@ func idList(ctx context.Context, q querier, stmt string, args ...any) (out []for
 type storedContent struct {
 	Content
 	pointerOnly bool // only LFS names it
+	created     int64
 }
 
 // contentsSince gives the contents of the pool that were made from then on, in
@@ -127,13 +128,13 @@ func (s *Store) contentsSince(ctx context.Context, pool format.RowID, since int6
 		var id []byte
 		var c storedContent
 		var lfs, listed int
-		err := rows.Scan(&id, &c.name, &c.Size, &lfs, &listed)
+		err := rows.Scan(&id, &c.name, &c.Size, &c.created, &lfs, &listed)
 		if err == nil {
 			c.ID, c.pool, c.pointerOnly = format.ID(id), pool, lfs != 0 && listed == 0
 			out = append(out, c)
 		}
 		return err
-	}, `SELECT c.content_id, c.file_name, c.size,
+	}, `SELECT c.content_id, c.file_name, c.size, c.created_at,
 		CASE WHEN EXISTS (SELECT 1 FROM lfs_objects l WHERE l.pool_id=c.pool_id AND l.oid=c.content_id) THEN 1 ELSE 0 END,
 		CASE WHEN EXISTS (SELECT 1 FROM changeset_files f WHERE f.pool_id=c.pool_id AND f.content_id=c.content_id) THEN 1 ELSE 0 END
 		FROM contents c WHERE c.pool_id=$1 AND c.created_at>=$2 AND c.content_id>$3 ORDER BY c.content_id LIMIT $4`,
@@ -176,6 +177,7 @@ func (s *Store) search(ctx context.Context, j *job, since int64) error {
 			taken[t.id] = true
 		}
 	}
+	var lost []format.ID
 	for len(j.ns) > 0 {
 		batch, err := s.contentsSince(ctx, j.pool, since, after, scanStep)
 		if err != nil {
@@ -196,18 +198,25 @@ func (s *Store) search(ctx context.Context, j *job, since int64) error {
 		for i, c := range read {
 			found, err := at[i], errs[i]
 			// A restore of a backup: the run before this one wiped the file.
-			if errors.Is(err, fs.ErrNotExist) && taken[c.ID] {
+			gone := errors.Is(err, fs.ErrNotExist)
+			if gone && taken[c.ID] {
 				continue
 			}
-			if err != nil {
+			// Also one that came during the removal, which its record cannot name: the
+			// bytes are gone, so it goes whole.
+			late := gone && j.startedAt.Valid && c.created >= j.startedAt.Int64
+			if err != nil && !late {
 				return err
 			}
-			if found < 0 {
+			if !late && found < 0 {
 				continue
 			}
 			kind := "content"
 			if c.pointerOnly {
 				kind = "lfs"
+			} else if late {
+				lost = append(lost, c.ID)
+				continue
 			}
 			if err := add(kind, c.ID); err != nil {
 				return err
@@ -289,6 +298,7 @@ func (s *Store) search(ctx context.Context, j *job, since int64) error {
 			return err
 		}
 	}
+	whole = append(whole, lost...)
 	for _, id := range whole {
 		if err := add("content", id); err != nil {
 			return err

@@ -1160,3 +1160,88 @@ func TestRestoreTargetsOfSamePool(t *testing.T) {
 		}
 	})
 }
+
+// files without rev lists every dropped file of a pool, also the live ones of a
+// repository that a split took out of it. After a restore of a backup from
+// before the split they keep their bytes, which the other pool still has.
+func TestBucketRestoreKeepsFilesOfSplit(t *testing.T) {
+	quick(t)
+	eachBackup(t, func(t *testing.T, s *Store, dsn string) {
+		inBucket(t, s)
+		app, copied, shared := forkedApp(t, s, "one")
+		files := map[string]string{"main.go": "package main", "README": "read me"}
+		head := commit(t, s, app, "two", files, shared)
+		moveAll(t, s, callOf(app, to(main_, shared, head)))
+		backup, err := s.Backup(ctx, dsn, filepath.Join(t.TempDir(), "backups"))
+		must(t, err)
+		_, err = visibility(t, s, "ana/app", "private", copied.String())
+		must(t, err)
+		runJobs(t, s, "split_pool")
+		runJobs(t, s, "collect")
+		made, err := s.RemovalCreate(ctx, ana, RemovalCreateInput{Repo: "ana/app", Files: []RemovalFile{{Path: ".env"}}})
+		must(t, err)
+		for _, b := range made.Blocked {
+			finishRemoval(t, s, b.RemovalID)
+		}
+		again := restoredStore(t, s, dsn, backup)
+		ran(t, again, app)
+		for path, want := range files {
+			if got := fileAt(t, again, poolID(t, again, app), head, path); got != want {
+				t.Errorf("%s is %q", path, got)
+			}
+		}
+		noFaults(t, again)
+	})
+}
+
+// A file that comes to a fork while a removal copies is not in its record. Its
+// purge wipes it, and a backup from before the switch names it: the removal that
+// runs again takes it whole and ends.
+func TestBucketRestoreOfLateFile(t *testing.T) {
+	quick(t)
+	for name, x := range map[string]struct {
+		in     RemovalCreateInput
+		object bool
+	}{
+		"path":         {in: RemovalCreateInput{Files: []RemovalFile{{Path: ".env"}}}},
+		"literal":      {in: RemovalCreateInput{Literals: []RemovalLiteral{{Find: shortSecret}}}},
+		"literal, LFS": {in: RemovalCreateInput{Literals: []RemovalLiteral{{Find: shortSecret}}}, object: true},
+	} {
+		for _, phase := range []string{"rewrite", "copies"} {
+			t.Run(name+", "+phase, func(t *testing.T) {
+				eachBackup(t, func(t *testing.T, s *Store, dsn string) {
+					inBucket(t, s)
+					app, copied, shared := forkedApp(t, s, "one")
+					x.in.Repo = "ana/app"
+					made, err := s.RemovalCreate(ctx, ana, x.in)
+					must(t, err)
+					id := made.RemovalID
+					must(t, s.RemovalScan(ctx, id, nil))
+					startNow(t, s, id)
+					must(t, s.RemovalRewrite(ctx, id))
+					must(t, s.RemovalWriteFile(ctx, id))
+					if x.object {
+						put(t, s, copied, "key="+shortSecret)
+					} else {
+						late := commit(t, s, copied, "late", map[string]string{".env": "key=" + shortSecret}, shared)
+						moveAll(t, s, callOf(copied, to("refs/heads/late", format.ID{}, late)))
+					}
+					exec(t, s, `UPDATE removals SET phase=$1 WHERE removal_id=$2`, phase, id[:])
+					backup, err := s.Backup(ctx, dsn, filepath.Join(t.TempDir(), "backups"))
+					must(t, err)
+					exec(t, s, `UPDATE removals SET phase='copies' WHERE removal_id=$1`, id[:])
+					must(t, s.RemovalSwitch(ctx, id, nil))
+					ended(t, s, app, id)
+
+					again := restoredStore(t, s, dsn, backup, "content_bytes")
+					ran(t, again, app)
+					if st, err := again.RemovalStateOf(ctx, id); err != nil || st.State != "done" {
+						t.Error(st.State, err)
+					}
+					noTrace(t, again, shortSecret)
+					noFaults(t, again)
+				})
+			})
+		}
+	}
+}

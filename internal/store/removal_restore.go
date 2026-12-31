@@ -262,6 +262,11 @@ func (s *Store) restore(ctx context.Context, records []RemovalRecord, i int) err
 			if _, err := s.insertContent(ctx, tx, pool, c); err != nil {
 				return err
 			}
+			// A row that was there can name a file that is gone.
+			if err := do(`UPDATE contents SET file_name=$1, stored_size=$2 WHERE pool_id=$3 AND content_id=$4`,
+				c.name, c.stored, pool[:], c.ID[:]); err != nil {
+				return err
+			}
 		}
 		for _, t := range targets {
 			if err := insertTarget(ctx, tx, f.RemovalID, pool, t.kind, t.id); err != nil {
@@ -487,6 +492,22 @@ func (s *Store) restoreTargets(ctx context.Context, pool format.RowID, records, 
 			// A dropped file that is still there is as any other.
 			if t.Kind == "dropped" && !lost {
 				continue
+			}
+			// files without rev lists every dropped file of the pool, also one that no
+			// removal took: a split after the backup may have its bytes in its pool.
+			if t.Kind == "dropped" && !slices.ContainsFunc(records, func(g RemovalRecord) bool {
+				return slices.Contains(g.Erase, x.id) ||
+					slices.ContainsFunc(g.Targets, func(t fileTarget) bool { return bytes.Equal(t.ID, x.id[:]) })
+			}) {
+				c, err := s.newAgain(ctx, pool, records, []format.ID{x.id})
+				if err != nil {
+					return nil, nil, err
+				}
+				if c.ID == x.id {
+					contents = append(contents, c)
+					continue
+				}
+				s.discard(true, c)
 			}
 			// The bytes of an object stay one, except where the backup has them
 			// as a file that is gone: that one is replaced as any content.
