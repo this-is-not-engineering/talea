@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -412,7 +411,7 @@ func (s *Store) verifyRestored(ctx context.Context, report func(Fault)) (Summary
 	if err != nil {
 		return Summary{}, err
 	}
-	named := map[string]bool{} // content ids, in hex
+	heals := map[format.RowID]bool{} // the pools in which a removal runs
 	for _, f := range records {
 		// Also one that goes on by itself: a backup made during it names files that
 		// its purge deleted afterwards.
@@ -423,18 +422,17 @@ func (s *Store) verifyRestored(ctx context.Context, report func(Fault)) (Summary
 		if err == nil && (r.state == "done" || r.state == "cancelled") {
 			continue
 		}
-		for _, t := range f.Targets {
-			named[hex.EncodeToString(t.ID)] = true
+		pool, err := s.poolFor(ctx, &f)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return Summary{}, err
 		}
-		for _, id := range f.Dropped {
-			named[hex.EncodeToString(id)] = true
-		}
+		heals[pool], heals[f.Pool] = true, true // f.Pool can be half made
 	}
 	wiped := func(f Fault) bool {
 		var pool format.RowID
 		var id format.ID
-		if f.Rule != "content_bytes" || !named[f.Object[1]] ||
-			pool.UnmarshalText([]byte(f.Object[0])) != nil || id.UnmarshalText([]byte(f.Object[1])) != nil {
+		if f.Rule != "content_bytes" || pool.UnmarshalText([]byte(f.Object[0])) != nil || !heals[pool] ||
+			id.UnmarshalText([]byte(f.Object[1])) != nil {
 			return false
 		}
 		lost, _, err := s.lostContent(ctx, pool, id)

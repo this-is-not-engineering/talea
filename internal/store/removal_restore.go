@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -15,7 +16,6 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
-	"maps"
 	"path"
 	"slices"
 	"strings"
@@ -66,17 +66,29 @@ func (s *Store) RemovalRestore(ctx context.Context) error {
 		}
 		older = older || again
 	}
-	for i, f := range files {
-		again, err := s.runsAgain(ctx, f.RemovalID, older)
+	again := map[format.RowID][]RemovalRecord{} // by the pool in which they run
+	for _, f := range files {
+		if runs, err := s.runsAgain(ctx, f.RemovalID, older); err != nil {
+			return err
+		} else if !runs {
+			continue
+		}
+		pool, err := s.poolFor(ctx, &f)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue // nothing of it is in the backup
+		}
 		if err != nil {
 			return err
 		}
-		if !again {
-			continue
-		}
-		slog.WarnContext(ctx, "the database is from before a removal: it runs again", "removal_id", f.RemovalID.String())
-		if err := s.restore(ctx, files, i); err != nil {
-			return fmt.Errorf("run the removal %s again: %w", f.RemovalID, err)
+		again[pool] = append(again[pool], f)
+	}
+	for pool, here := range again {
+		var settled tally
+		for i, f := range here {
+			slog.WarnContext(ctx, "the database is from before a removal: it runs again", "removal_id", f.RemovalID.String())
+			if err := s.restore(ctx, pool, files, here, i, &settled); err != nil {
+				return fmt.Errorf("run the removal %s again: %w", f.RemovalID, err)
+			}
 		}
 	}
 	return nil
@@ -110,118 +122,42 @@ func (s *Store) poolFor(ctx context.Context, f *RemovalRecord) (format.RowID, er
 	return f.Pool, s.db.Read.QueryRowContext(ctx, `SELECT 1 FROM pools WHERE pool_id=$1`, f.Pool[:]).Scan(&one)
 }
 
-// runsIn tells whether a record runs again in the pool. One of another request
-// that does not made nothing of the files there.
-func (s *Store) runsIn(ctx context.Context, pool format.RowID, f *RemovalRecord) (bool, error) {
-	in, err := s.poolFor(ctx, f)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
-	return err == nil && in == pool, err
-}
-
-// held gives, by kind and id, the contents that the repositories of a pool
-// still have: by an upload or LFS object of one, or in what one of them reaches.
-func (s *Store) held(ctx context.Context, pool format.RowID) (map[string]bool, error) {
-	g, err := s.graph(ctx, pool)
-	if err != nil {
-		return nil, err
-	}
-	repos, err := rowIDs(ctx, s.db.Read, `SELECT repo_id FROM repos WHERE pool_id=$1`, pool[:])
-	if err != nil {
-		return nil, err
-	}
-	reached := map[format.ID]bool{}
-	for _, repo := range repos {
-		of, err := s.reachedBy(ctx, repo, g)
-		if err != nil {
-			return nil, err
-		}
-		maps.Copy(reached, of)
-	}
-	out := map[string]bool{}
-	if err := each(ctx, s.db.Read, func(rows *sql.Rows) error {
-		var changeset, content []byte
-		err := rows.Scan(&changeset, &content)
-		if err == nil && reached[format.ID(changeset)] {
-			out["content"+string(content)] = true
-		}
-		return err
-	}, `SELECT changeset_id, content_id FROM changeset_files WHERE pool_id=$1 AND content_id IS NOT NULL`, pool[:]); err != nil {
-		return nil, err
-	}
-	given, err := idList(ctx, s.db.Read, `SELECT content_id FROM uploads WHERE pool_id=$1
-		UNION SELECT oid FROM lfs_objects WHERE pool_id=$1`, pool[:])
-	if err != nil {
-		return nil, err
-	}
-	for _, id := range given {
-		out["content"+string(id[:])], out["lfs"+string(id[:])] = true, true
-	}
-	return out, nil
-}
-
-// withCase gives the record with the edits of every record of its request and
-// with targets of the others, its own first. After a restore of a backup from
-// before the collector of a split ran, its pool can hold what only another one
-// names. A record that runs in the same pool gives all its targets, as does one
-// without files without rev. Another one gives no content that a repository of
-// this pool has, unless this record erased it whole: the removal may have kept
-// it here, as a file that stands at another path.
-func (s *Store) withCase(ctx context.Context, pool format.RowID, records []RemovalRecord, f RemovalRecord) (RemovalRecord, error) {
+// withCase gives the record with the names, tails and tags that the others of
+// its request take, its own first. After a restore of a backup from before the
+// collector of a split ran, its pool can hold what only another one names. The
+// scan finds the contents among them, by the text or the path, and a file that
+// is named whole stands in Erase of each.
+func withCase(records []RemovalRecord, f RemovalRecord) RemovalRecord {
 	f.Targets = slices.Clone(f.Targets)
-	seen := map[string]bool{}
-	for _, t := range f.Targets {
-		seen[t.Kind+string(t.ID)] = true
-	}
-	edits := map[string][]edit{}
-	var held map[string]bool
 	for _, g := range records {
 		if g.CaseID != f.CaseID || g.RemovalID == f.RemovalID {
 			continue
 		}
-		maps.Copy(edits, g.Edits)
-		same, err := s.runsIn(ctx, pool, &g)
-		if err != nil {
-			return f, err
-		}
-		if !same && held == nil {
-			if held, err = s.held(ctx, pool); err != nil {
-				return f, err
-			}
-		}
 		for _, t := range g.Targets {
-			key := t.Kind + string(t.ID)
-			if !seen[key] && (same || len(g.Paths) == 0 || !held[key] || slices.Contains(f.Erase, format.ID(t.ID))) {
-				seen[key] = true
+			if t.Kind != "content" && t.Kind != "lfs" && !slices.ContainsFunc(f.Targets, func(x fileTarget) bool {
+				return x.Kind == t.Kind && bytes.Equal(x.ID, t.ID)
+			}) {
 				f.Targets = append(f.Targets, t)
 			}
 		}
 	}
-	maps.Copy(edits, f.Edits)
-	f.Edits = edits
-	return f, nil
+	return f
 }
 
-// restore runs the removal of records[i] again. Those after it ran after it.
-func (s *Store) restore(ctx context.Context, records []RemovalRecord, i int) error {
-	pool, err := s.poolFor(ctx, &records[i])
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil // nothing of it is in the backup
-	}
-	if err != nil {
-		return err
-	}
-	later := slices.Clone(records[i:])
-	if later[0], err = s.withCase(ctx, pool, records, records[i]); err != nil {
-		return err
-	}
-	f := &later[0]
+// tally counts, for the warnings, the files that heal gave a token because nobody
+// has their bytes, and because a removal of another repository erased them.
+type tally struct{ lost, elsewhere int }
+
+// restore runs the removal of here[i] again, one of the records that run again
+// in the pool, in their order.
+func (s *Store) restore(ctx context.Context, pool format.RowID, records, here []RemovalRecord, i int, settled *tally) error {
+	own := withCase(records, here[i])
+	f := &own
 	key, err := restoreKey(ctx, s.db.Read, pool)
 	if err != nil {
 		return err
 	}
-	req := &request{Again: true}
+	req := &request{Again: true, Erase: slices.Clone(f.Erase)}
 	for _, p := range f.Restore {
 		p.Key = key[:]
 		req.Prints = append(req.Prints, p)
@@ -233,12 +169,36 @@ func (s *Store) restore(ctx context.Context, records []RemovalRecord, i int) err
 	// What earlier removals masked of a content that goes whole holds its text
 	// too, also in files of a pool that is gone: the purge takes those that have
 	// no row.
+	earlier := records[:slices.IndexFunc(records, func(g RemovalRecord) bool { return g.RemovalID == f.RemovalID })]
 	for _, id := range f.Erase {
-		req.Erase = append(req.Erase, formsOf(records[:i], id)...)
+		req.Erase = append(req.Erase, formsOf(earlier, id)...)
 	}
-	targets, contents, err := s.restoreTargets(ctx, pool, records, later)
-	if err != nil {
-		return err
+	// Once for the pool, before anything runs there.
+	var targets []removalTarget
+	var contents []*Content
+	if i == 0 {
+		if targets, contents, err = s.heal(ctx, pool, records, here, req.needles(), key[:], settled); err != nil {
+			return err
+		}
+	}
+	// The last one has the warnings: the plan of an earlier one goes when a later
+	// one ends.
+	if i == len(here)-1 {
+		req.Lost, req.Elsewhere = settled.lost, settled.elsewhere
+	}
+	healed := map[format.ID]bool{}
+	for _, t := range targets {
+		healed[t.id] = true
+	}
+	// The rest get their new values when the removal runs.
+	for _, t := range f.Targets {
+		x := removalTarget{kind: t.Kind, id: format.ID(t.ID)}
+		if t.Kind == "name" {
+			x.replacement = t.Replacement
+		} else if (t.Kind == "content" || t.Kind == "lfs") && healed[x.id] {
+			continue
+		}
+		targets = append(targets, x)
 	}
 	stored, err := json.Marshal(req)
 	if err != nil {
@@ -353,41 +313,6 @@ func (s *Store) restore(ctx context.Context, records []RemovalRecord, i int) err
 	})
 }
 
-// madeOf gives what the removals of the records made of a content, one after the
-// other.
-func madeOf(records []RemovalRecord, id format.ID) (out []format.ID) {
-	for _, f := range records {
-		for _, t := range f.Targets {
-			if t.Kind == "content" && len(t.Replacement) == len(id) && bytes.Equal(t.ID, id[:]) {
-				id = format.ID(t.Replacement)
-				out = append(out, id)
-			}
-		}
-	}
-	return out
-}
-
-// erasedAs gives the new content of the first of the records that took the
-// content whole, or a form that an earlier one had made of it. madeOf can miss
-// that record: the mask of another pool leads it to other bytes.
-func erasedAs(records []RemovalRecord, id format.ID) (format.ID, bool) {
-	ids := []format.ID{id}
-	for _, f := range records {
-		var masked []format.ID
-		for _, t := range f.Targets {
-			if t.Kind != "content" || len(t.Replacement) != len(id) || !slices.Contains(ids, format.ID(t.ID)) {
-				continue
-			}
-			if slices.Contains(f.Erase, format.ID(t.ID)) {
-				return format.ID(t.Replacement), true
-			}
-			masked = append(masked, format.ID(t.Replacement))
-		}
-		ids = append(ids, masked...)
-	}
-	return format.ID{}, false
-}
-
 // formsOf gives all that the removals of the records made of a content.
 func formsOf(records []RemovalRecord, id format.ID) []format.ID {
 	ids := []format.ID{id}
@@ -401,114 +326,298 @@ func formsOf(records []RemovalRecord, id format.ID) []format.ID {
 	return ids[1:]
 }
 
-// erasedLater gives, by content of this pool, the new content of a later removal
-// of another pool that erased it whole. This pool may only mask it: a masked
-// form would stay, and a file that only has the bytes of such a form is not to
-// go. So what the other pool erased, and what a removal of its pool, or one that
-// runs here, had masked that from, get that new content at once, before this
-// pool masks them.
-func (s *Store) erasedLater(ctx context.Context, pool format.RowID, records []RemovalRecord, i int) (map[format.ID]*Content, error) {
-	out := map[format.ID]*Content{}
-	for j := i + 1; j < len(records); j++ {
-		g := records[j]
-		if g.Pool == records[i].Pool {
-			continue
-		}
-		if here, err := s.runsIn(ctx, pool, &g); err != nil {
-			return nil, err
-		} else if !here {
-			continue
-		}
-		for _, t := range g.Targets {
-			// An LFS object that goes whole keeps its bytes and has no edit.
-			if t.Kind != "content" || !slices.Contains(g.Erase, format.ID(t.ID)) || len(g.Edits[format.ID(t.ID).String()]) != 1 {
-				continue
-			}
-			ids := []format.ID{format.ID(t.ID)}
-			for _, h := range slices.Backward(records[:j]) {
-				// The mask of a pool apart from this one and from that of g made
-				// nothing of the files here.
-				if h.Pool != g.Pool {
-					if here, err := s.runsIn(ctx, pool, &h); err != nil {
-						return nil, err
-					} else if !here {
-						continue
-					}
-				}
-				for _, x := range h.Targets {
-					if x.Kind == "content" && len(x.Replacement) == len(format.ID{}) &&
-						slices.Contains(ids, format.ID(x.Replacement)) {
-						ids = append(ids, format.ID(x.ID))
-					}
-				}
-			}
-			token := g.Edits[format.ID(t.ID).String()][0].New
-			var c *Content
-			for _, id := range ids {
-				if out[id] != nil || slices.Contains(records[i].Erase, id) {
-					continue
-				}
-				has, err := column(ctx, s.db.Read, `SELECT content_id FROM contents WHERE pool_id=$1 AND content_id=$2`, pool[:], id[:])
-				if err != nil {
-					return nil, err
-				}
-				if len(has) == 0 {
-					continue
-				}
-				if c == nil {
-					if c, err = s.writeFile(ctx, pool, bytes.NewReader(token), int64(len(token)), nil); err != nil {
-						return nil, disk(err)
-					}
-				}
-				out[id] = c
-			}
-		}
-	}
-	return out, nil
+// erasure is a content that a removal which runs again in the pool erased whole.
+type erasure struct {
+	text  []byte         // what stands in its place
+	repos []format.RowID // those of the removals that erased it
 }
 
-// newAgain stores the new content of a target whose old bytes are gone. made is
-// what the removals made of it: the record keeps its id, and the purge only
-// takes the files that hold a text. So the first of them that is still there
-// stands in. Without one the whole content is erased.
-func (s *Store) newAgain(ctx context.Context, pool format.RowID, records []RemovalRecord, made []format.ID) (*Content, error) {
-	// A split that the backup does not know stored it under another pool.
-	pools := []format.RowID{pool}
-	for _, f := range records {
-		if !slices.Contains(pools, f.Pool) {
-			pools = append(pools, f.Pool)
+// erasedBy gives, by content, what the records of here erased whole: what they
+// replaced whole or by path, and what their masks had turned into that.
+func (s *Store) erasedBy(ctx context.Context, pool format.RowID, records, here []RemovalRecord, key []byte) (map[format.ID]*erasure, error) {
+	out := map[format.ID]*erasure{}
+	erase := func(id format.ID, e *erasure) {
+		if old := out[id]; old != nil && old != e {
+			e.repos = append(e.repos, old.repos...)
+		}
+		out[id] = e
+	}
+	for _, f := range slices.Backward(here) {
+		for _, t := range f.Targets {
+			if t.Kind == "content" && len(t.Replacement) == len(format.ID{}) {
+				if e := out[format.ID(t.Replacement)]; e != nil {
+					erase(format.ID(t.ID), e)
+				}
+			}
+		}
+		for _, id := range f.Erase {
+			e := &erasure{repos: slices.Clone(f.Repositories)}
+			// The record of another pool can have the text for it.
+			for _, g := range append([]RemovalRecord{f}, records...) {
+				if x := g.Edits[id.String()]; len(x) == 1 && slices.Contains(g.Erase, id) {
+					e.text = x[0].New
+					break
+				}
+			}
+			if e.text == nil {
+				e.text = []byte(wholeToken(newToken()))
+			}
+			erase(id, e)
 		}
 	}
-	store := func(b []byte) (*Content, error) {
-		c, err := s.writeFile(ctx, pool, bytes.NewReader(b), int64(len(b)), nil)
-		return c, disk(err)
+	// Also each version of a path that goes in every version, named or not.
+	var paths []request
+	var by [][]format.RowID
+	for _, f := range here {
+		var r request
+		for _, p := range f.Paths {
+			p.Key = key
+			r.Restored = append(r.Restored, p)
+		}
+		if len(r.Restored) > 0 {
+			paths, by = append(paths, r), append(by, f.Repositories)
+		}
 	}
-	for _, id := range made {
-		for _, in := range pools {
-			var names []string
-			prefix := "contents/" + in.String() + "/"
-			if err := s.objects().List(ctx, prefix+id.String()[:2]+"/"+id.String()+".", func(object string, _ int64, _ time.Time) error {
-				names = append(names, strings.TrimPrefix(object, prefix))
-				return nil
-			}); err != nil {
+	if len(paths) == 0 {
+		return out, nil
+	}
+	return out, each(ctx, s.db.Read, func(rows *sql.Rows) error {
+		var path, b []byte
+		if err := rows.Scan(&path, &b); err != nil {
+			return err
+		}
+		for i, r := range paths {
+			id := format.ID(b)
+			if !r.erasesPath(path) {
+				continue
+			}
+			if out[id] == nil {
+				out[id] = &erasure{text: []byte(wholeToken(newToken()))}
+			}
+			out[id].repos = append(out[id].repos, by[i]...)
+		}
+		return nil
+	}, `SELECT DISTINCT path, content_id FROM changeset_files WHERE pool_id=$1 AND content_id IS NOT NULL`, pool[:])
+}
+
+// heal settles, before the first removal runs again in a pool, what no record
+// could tell once a mask has run: a content that a removal erased gets a token,
+// and one whose file is gone gets its own bytes or what masks made of it, where
+// a pool still has them, and else a token. All of this is safe to give: it was
+// not erased here, a mask only takes text away, and each removal that runs again
+// here searches it for its literals.
+func (s *Store) heal(ctx context.Context, pool format.RowID, records, here []RemovalRecord, ns needles,
+	key []byte, settled *tally) (targets []removalTarget, contents []*Content, err error) {
+	// What another removal that goes on by itself replaces is its own.
+	taken := map[format.ID]bool{}
+	if err := each(ctx, s.db.Read, func(rows *sql.Rows) error {
+		var id, by []byte
+		err := rows.Scan(&id, &by)
+		if err == nil && !slices.ContainsFunc(here, func(f RemovalRecord) bool { return f.RemovalID == format.RowID(by) }) {
+			taken[format.ID(id)] = true
+		}
+		return err
+	}, `SELECT x.target_id, x.removal_id FROM removal_targets x JOIN removals m ON m.removal_id=x.removal_id
+		WHERE x.pool_id=$1 AND x.kind='content' AND m.state='running' AND x.replacement IS NOT NULL`, pool[:]); err != nil {
+		return nil, nil, err
+	}
+	erased, err := s.erasedBy(ctx, pool, records, here, key)
+	if err != nil {
+		return nil, nil, err
+	}
+	there := map[string]bool{}
+	prefix := "contents/" + pool.String() + "/"
+	if err := s.objects().List(ctx, prefix, func(object string, _ int64, _ time.Time) error {
+		there[strings.TrimPrefix(object, prefix)] = true
+		return nil
+	}); err != nil {
+		return nil, nil, err
+	}
+	// made are the contents that stand in place of others: their files are there
+	// again.
+	made := map[format.ID]bool{}
+	put := func(id format.ID, b []byte) error {
+		to := format.ID(sha256.Sum256(b))
+		if !made[to] {
+			c, err := s.writeFile(ctx, pool, bytes.NewReader(b), int64(len(b)), nil)
+			if err != nil {
+				return disk(err)
+			}
+			contents, made[to] = append(contents, c), true
+		}
+		if to != id {
+			targets = append(targets, removalTarget{kind: "content", id: id, replacement: to[:]})
+		}
+		return nil
+	}
+	// The erased ones first: what a lost one gets can be the same bytes.
+	whole := map[format.ID]*erasure{}
+	var lost []storedContent
+	for after := []byte(nil); ; {
+		batch, err := s.contentsSince(ctx, pool, 0, after, scanStep)
+		if err != nil {
+			return nil, nil, err
+		}
+		for _, c := range batch {
+			after = c.ID[:]
+			e := erased[c.ID]
+			switch {
+			case taken[c.ID]:
+			case e == nil:
+				if !there[c.name] {
+					lost = append(lost, c)
+				}
+			case c.pointerOnly:
+				targets, whole[c.ID] = append(targets, removalTarget{kind: "lfs", id: c.ID}), e
+			default:
+				// Its own token can have been erased since.
+				text := e.text
+				for next := erased[sha256.Sum256(text)]; next != nil && !bytes.Equal(next.text, text); next = erased[sha256.Sum256(text)] {
+					text = next.text
+				}
+				if err := put(c.ID, text); err != nil {
+					return nil, nil, err
+				}
+				whole[c.ID] = e
+			}
+		}
+		if len(batch) < scanStep {
+			break
+		}
+	}
+	if settled.elsewhere, err = s.keptElsewhere(ctx, pool, whole); err != nil {
+		return nil, nil, err
+	}
+	// Where a pool still has a lost content, or what masks made of it.
+	left := map[format.ID][]Content{}
+	for _, c := range lost {
+		for _, id := range append(formsOf(records, c.ID), c.ID) {
+			left[id] = nil
+		}
+	}
+	if len(left) > 0 {
+		if err := s.objects().List(ctx, "contents/", func(object string, _ int64, _ time.Time) error {
+			if c, ok := fileContent(object); ok {
+				if _, wanted := left[c.ID]; wanted {
+					left[c.ID] = append(left[c.ID], c)
+				}
+			}
+			return nil
+		}); err != nil {
+			return nil, nil, err
+		}
+	}
+	for _, c := range lost {
+		if made[c.ID] {
+			continue
+		}
+		b, err := s.formLeft(ctx, left, erased, slices.Concat([]format.ID{c.ID}, formsOf(here, c.ID), formsOf(records, c.ID)))
+		if err != nil {
+			return nil, nil, err
+		}
+		if n := ns.replace(b); !bytes.Equal(n, b) {
+			// A mask of another length would break a binary file.
+			if bytes.IndexByte(b, 0) >= 0 {
+				n = nil
+			}
+			b = n
+		}
+		if b != nil && erased[sha256.Sum256(b)] != nil {
+			b = nil
+		}
+		if c.pointerOnly && (b == nil || sha256.Sum256(b) != c.ID) {
+			targets = append(targets, removalTarget{kind: "lfs", id: c.ID})
+			continue
+		}
+		if b == nil || sha256.Sum256(b) != c.ID && wholeContent.Match(b) {
+			slog.WarnContext(ctx, "the file of a content is gone, and no record tells what it became: it is erased",
+				"pool_id", pool.String(), "content_id", c.ID.String())
+			settled.lost++
+			if b == nil {
+				b = []byte(wholeToken(newToken()))
+			}
+		}
+		if err := put(c.ID, b); err != nil {
+			return nil, nil, err
+		}
+	}
+	// A content that another one became has its file again.
+	return slices.DeleteFunc(targets, func(t removalTarget) bool { return made[t.id] }), contents, nil
+}
+
+// keptElsewhere counts the erased contents that a repository of the pool has
+// whose removal did not erase them: it may have kept or masked the file.
+func (s *Store) keptElsewhere(ctx context.Context, pool format.RowID, whole map[format.ID]*erasure) (int, error) {
+	if len(whole) == 0 {
+		return 0, nil
+	}
+	repos, err := rowIDs(ctx, s.db.Read, `SELECT repo_id FROM repos WHERE pool_id=$1`, pool[:])
+	if err != nil {
+		return 0, err
+	}
+	var g *graph
+	found := map[format.ID]bool{}
+	for _, repo := range repos {
+		other := map[format.ID]bool{}
+		for id, e := range whole {
+			if !slices.Contains(e.repos, repo) {
+				other[id] = true
+			}
+		}
+		if len(other) == 0 {
+			continue
+		}
+		if g == nil {
+			if g, err = s.graph(ctx, pool); err != nil {
+				return 0, err
+			}
+		}
+		reached, err := s.reachedBy(ctx, repo, g)
+		if err != nil {
+			return 0, err
+		}
+		if err := each(ctx, s.db.Read, func(rows *sql.Rows) error {
+			var changeset, content []byte
+			err := rows.Scan(&changeset, &content)
+			if err == nil && other[format.ID(content)] && reached[format.ID(changeset)] {
+				found[format.ID(content)] = true
+			}
+			return err
+		}, `SELECT changeset_id, content_id FROM changeset_files WHERE pool_id=$1 AND content_id IS NOT NULL`, pool[:]); err != nil {
+			return 0, err
+		}
+		given, err := idList(ctx, s.db.Read, `SELECT content_id FROM uploads WHERE repo_id=$1
+			UNION SELECT oid FROM lfs_objects WHERE repo_id=$1`, repo[:])
+		if err != nil {
+			return 0, err
+		}
+		for _, id := range given {
+			if other[id] {
+				found[id] = true
+			}
+		}
+	}
+	return len(found), nil
+}
+
+// formLeft reads the first of ids that is left and that no removal erased, or
+// gives nil.
+func (s *Store) formLeft(ctx context.Context, left map[format.ID][]Content, erased map[format.ID]*erasure, ids []format.ID) ([]byte, error) {
+	for _, id := range ids {
+		if erased[id] != nil {
+			continue
+		}
+		for _, c := range left[id] {
+			b, err := s.readContent(ctx, &c)
+			if err == nil && sha256.Sum256(b) == id {
+				return b, nil
+			}
+			if err != nil && !errors.Is(err, format.ErrDamaged) {
 				return nil, err
 			}
-			for _, name := range names {
-				b, err := s.readContent(ctx, &Content{pool: in, name: name})
-				if errors.Is(err, format.ErrDamaged) {
-					continue
-				}
-				if err != nil {
-					return nil, err
-				}
-				c, err := store(b)
-				if err != nil || c.ID == id {
-					return c, err
-				}
-			}
 		}
 	}
-	return store([]byte(wholeToken(newToken())))
+	return nil, nil
 }
 
 func (s *Store) readContent(ctx context.Context, c *Content) ([]byte, error) {
@@ -551,158 +660,4 @@ func (s *Store) lostContent(ctx context.Context, pool format.RowID, id format.ID
 		return true, only != 0, nil
 	}
 	return false, only != 0, disk(err)
-}
-
-// restoreTargets makes the new values of the first record of later again from
-// what the backup has, so that the commits get the same git ids. The new tails
-// wait for the run: the edits fit only what the removals before this one have
-// left.
-func (s *Store) restoreTargets(ctx context.Context, pool format.RowID, records, later []RemovalRecord) (out []removalTarget, contents []*Content, err error) {
-	f := &later[0]
-	all := slices.Clone(f.Targets)
-	seen := map[string]bool{}
-	for _, t := range all {
-		seen[string(t.ID)] = true
-	}
-	erased, err := s.erasedLater(ctx, pool, records, len(records)-len(later))
-	if err != nil {
-		return nil, nil, err
-	}
-	// near are the records that can tell what became of a file here: those of the
-	// request, and those that run in this pool. line are those of them that did
-	// so: the rows of the request that ran before this one, whose targets withCase
-	// may leave out, and from "from" on this removal and the later ones. apart are
-	// the other records that ran before this one.
-	var near, line, apart []RemovalRecord
-	start, from := len(records)-len(later), 0
-	for i, g := range records {
-		if i == start {
-			g, from = later[0], len(line)
-		}
-		if g.CaseID != f.CaseID {
-			if here, err := s.runsIn(ctx, pool, &g); err != nil {
-				return nil, nil, err
-			} else if !here {
-				if i < start {
-					apart = append(apart, g)
-				}
-				continue
-			}
-		}
-		near = append(near, g)
-		if i >= start || g.CaseID == f.CaseID {
-			line = append(line, g)
-		}
-	}
-	named := func(id format.ID) bool {
-		return slices.ContainsFunc(near, func(g RemovalRecord) bool {
-			return slices.Contains(g.Erase, id) ||
-				slices.ContainsFunc(g.Targets, func(t fileTarget) bool { return bytes.Equal(t.ID, id[:]) })
-		})
-	}
-	// What a later removal wiped is gone for this one too, which takes it along. So
-	// is what an earlier one of a pool apart wiped: a removal also sweeps the pools
-	// that are gone. Of that, what a record near here names is left to it.
-	for i, g := range slices.Concat(later, apart) {
-		ids := slices.Clip(g.Dropped)
-		for _, t := range g.Targets {
-			if i > 0 && (t.Kind == "content" || t.Kind == "lfs") {
-				ids = append(ids, t.ID)
-			}
-			// The purge also deletes a new content that nothing uses.
-			if t.Kind == "content" && t.Replacement != nil {
-				ids = append(ids, t.Replacement)
-			}
-		}
-		for _, id := range ids {
-			if !seen[string(id)] && (i < len(later) || !named(format.ID(id))) {
-				seen[string(id)] = true
-				all = append(all, fileTarget{Kind: "dropped", ID: id})
-			}
-		}
-	}
-	own := records[start] // f without what withCase added
-	for _, t := range all {
-		x := removalTarget{kind: t.Kind, id: format.ID(t.ID)}
-		switch t.Kind {
-		case "name":
-			x.replacement = t.Replacement
-		case "content", "dropped", "lfs":
-			if erased[x.id] != nil {
-				continue
-			}
-			lost, pointer, err := s.lostContent(ctx, pool, x.id)
-			if err != nil {
-				return nil, nil, err
-			}
-			// A dropped file that is still there is as any other.
-			if t.Kind == "dropped" && !lost {
-				continue
-			}
-			// files without rev lists every dropped file of the pool, also one that no
-			// removal took: a split after the backup may have its bytes in its pool.
-			if t.Kind == "dropped" && !named(x.id) {
-				c, err := s.newAgain(ctx, pool, records, []format.ID{x.id})
-				if err != nil {
-					return nil, nil, err
-				}
-				if c.ID == x.id {
-					contents = append(contents, c)
-					continue
-				}
-				s.discard(true, c)
-			}
-			// The bytes of an object stay one, except where the backup has them
-			// as a file that is gone: that one is replaced as any content.
-			if t.Kind == "lfs" && (!lost || pointer) {
-				break
-			}
-			x.kind = "content"
-			switch {
-			case pointer:
-				x.kind = "lfs"
-			case lost: // a removal wiped it
-				made := line
-				// What its own target became, it made: another row may have made
-				// something else of the same bytes elsewhere.
-				mine := slices.ContainsFunc(own.Targets, func(t fileTarget) bool { return t.Kind == "content" && bytes.Equal(t.ID, x.id[:]) })
-				if mine {
-					made = line[from:]
-				}
-				forms := madeOf(made, x.id)
-				if !mine {
-					if whole, ok := erasedAs(made, x.id); ok {
-						forms = []format.ID{whole}
-					}
-				}
-				c, err := s.newAgain(ctx, pool, records, forms)
-				if err != nil {
-					return nil, nil, err
-				}
-				contents, x.replacement = append(contents, c), c.ID[:]
-			default:
-				edits, has := f.Edits[x.id.String()]
-				old, err := s.contentBytes(ctx, pool, x.id)
-				if errors.Is(err, sql.ErrNoRows) {
-					break // made after the backup, or gone
-				}
-				if err != nil {
-					return nil, nil, err
-				}
-				if b := edited(old, edits); has && b != nil {
-					c, err := s.writeFile(ctx, pool, bytes.NewReader(b), int64(len(b)), nil)
-					if err != nil {
-						return nil, nil, disk(err)
-					}
-					contents, x.replacement = append(contents, c), c.ID[:]
-				}
-			}
-		}
-		out = append(out, x)
-	}
-	for id, c := range erased {
-		contents = append(contents, c)
-		out = append(out, removalTarget{kind: "content", id: id, replacement: c.ID[:]})
-	}
-	return out, contents, nil
 }

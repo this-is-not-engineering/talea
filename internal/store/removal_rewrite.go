@@ -211,13 +211,20 @@ func (s *Store) replacements(ctx context.Context, j *job) (targetSet, error) {
 				return nil, err
 			}
 			var b []byte
-			if whole || bytes.IndexByte(old, 0) >= 0 {
-				// A mask of another length would break a binary file.
-				b = []byte(wholeToken(newToken()))
-			} else if b = j.ns.replace(old); bytes.Equal(b, old) && !gone {
-				continue // nothing to mask: an old target of another block
-			} else if targets.removes(sha256.Sum256(b)) {
-				// The masked file would bring back a content that goes.
+			// After a restore the records have what the first run made of it.
+			for _, f := range append([]RemovalRecord{own}, others...) {
+				if e, has := f.Edits[t.id.String()]; has && b == nil && slices.Contains(f.Erase, t.id) == whole {
+					b = edited(old, e)
+				}
+			}
+			if b == nil && !whole && bytes.IndexByte(old, 0) < 0 {
+				if b = j.ns.replace(old); bytes.Equal(b, old) && !gone {
+					continue // nothing to mask: an old target of another block
+				}
+			}
+			// A mask of another length would break a binary file, and a masked file
+			// can have the bytes of a content that goes.
+			if b == nil || targets.removes(sha256.Sum256(b)) {
 				b = []byte(wholeToken(newToken()))
 			}
 			if content, err = s.writeFile(ctx, j.pool, bytes.NewReader(b), int64(len(b)), nil); err != nil {

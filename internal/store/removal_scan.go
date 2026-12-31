@@ -212,12 +212,11 @@ func (s *Store) search(ctx context.Context, j *job, since int64) error {
 				continue
 			}
 			// Also one that its record cannot name, as a file that came during the
-			// removal: the bytes are gone, so it goes whole. In a bucket a restore can
-			// meet such a file that is older than the removal.
+			// removal: the bytes are gone, so it goes whole. In a bucket also an older one
+			// that no path keeps.
 			late := gone && j.startedAt.Valid && c.created >= j.startedAt.Int64
 			if gone && !late && s.bucket != nil {
-				late = j.req.Again
-				if !late && !c.pointerOnly {
+				if !c.pointerOnly {
 					// As a version that came after the plan: only if no path keeps it.
 					goes, err := lateVersions(ctx, s.db.Read, j, []format.ID{c.ID})
 					if err != nil {
@@ -322,6 +321,11 @@ func (s *Store) search(ctx context.Context, j *job, since int64) error {
 		}
 		j.whole = true
 	}
+	if j.req.Again {
+		if whole, err = s.notErased(ctx, j.pool, whole); err != nil {
+			return err
+		}
+	}
 	// The plan has shown what the scan takes; later only some versions go.
 	if j.phase != "scan" {
 		if whole, err = lateVersions(ctx, s.db.Read, j, whole); err != nil {
@@ -338,6 +342,40 @@ func (s *Store) search(ctx context.Context, j *job, since int64) error {
 		return s.update(ctx, saveRequest)
 	}
 	return nil
+}
+
+// notErased leaves out the tokens that no record says were erased again. A
+// restore erased them before this removal got here, and a new token would give
+// new git ids also in repositories that this removal does not rebuild.
+func (s *Store) notErased(ctx context.Context, pool format.RowID, ids []format.ID) ([]format.ID, error) {
+	var records []RemovalRecord
+	var out []format.ID
+	var err error
+	for _, id := range ids {
+		var size int64
+		if err := s.db.Read.QueryRowContext(ctx, `SELECT size FROM contents WHERE pool_id=$1 AND content_id=$2`,
+			pool[:], id[:]).Scan(&size); err != nil {
+			return nil, err
+		}
+		var b []byte
+		if size == tokenSize {
+			if b, err = s.contentBytes(ctx, pool, id); err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, format.ErrDamaged) {
+				return nil, err
+			}
+		}
+		if wholeContent.Match(b) {
+			if records == nil {
+				if records, err = s.removalFiles(ctx); err != nil {
+					return nil, err
+				}
+			}
+			if !slices.ContainsFunc(records, func(f RemovalRecord) bool { return f.Edits[id.String()] != nil }) {
+				continue
+			}
+		}
+		out = append(out, id)
+	}
+	return out, nil
 }
 
 // lateVersions keeps, of the contents that came to an erased path after the
@@ -953,6 +991,12 @@ func (s *Store) removalPlan(ctx context.Context, j *job, g *graph, tags map[form
 	}
 	if len(g.order) > 20 && len(changed) > len(g.order)/2 && len(t["content"]) > int(contents)/2 {
 		p.Warnings = append(p.Warnings, "most contents and changesets match: the literal is probably too short")
+	}
+	if j.req.Lost > 0 {
+		p.Warnings = append(p.Warnings, fmt.Sprintf("after a restore %d files are erased whole: their bytes are gone, and no record tells what they became", j.req.Lost))
+	}
+	if j.req.Elsewhere > 0 {
+		p.Warnings = append(p.Warnings, fmt.Sprintf("after a restore %d files are erased whole that a removal erased in another repository of the pool", j.req.Elsewhere))
 	}
 	return p, reach, nil
 }
