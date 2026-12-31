@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -135,7 +136,6 @@ func (s *instance) gitAt(ctx context.Context, home store.Home, r gitcopy.GitRun)
 	if !r.Stateless {
 		header.Set("Tal-Session", "1")
 	}
-	gitcopy.Relayed(r)
 	res, body, err := s.send(ctx, home, http.MethodPost, "/git/"+r.Repo.String()+"/"+r.Service, header,
 		r.Caller, r.Addr, r.In, -1)
 	if err != nil {
@@ -152,9 +152,19 @@ func (s *instance) gitAt(ctx context.Context, home store.Home, r gitcopy.GitRun)
 		after, _ := strconv.Atoi(res.Header.Get("Retry-After"))
 		return 1, gitcopy.NotRun(res.StatusCode, strings.TrimSpace(string(text)), after)
 	}
+	// Not before: a home that says 421 leaves the run to this server.
+	gitcopy.Relayed(r)
 	body.start()
 	// From here on nothing is tried again: the client is cut off.
-	if _, err := io.Copy(r.Out, res.Body); err != nil {
+	if n, err := io.Copy(r.Out, res.Body); err != nil {
+		// A fetch request that the client broke off gets the words of the home,
+		// whose answer is lost with the request.
+		if r.Service == "upload-pack" && r.Stateless && !r.Advertise && n == 0 {
+			if broke := body.broke.Load(); broke != nil {
+				gitcopy.SayUnread(r.Out, *broke)
+				return 1, nil
+			}
+		}
 		return 1, fmt.Errorf("%w: %w", gitcopy.ErrCut, err)
 	}
 	exit, err := strconv.Atoi(res.Trailer.Get("Tal-Exit"))
@@ -240,6 +250,7 @@ type held struct {
 	open, shut, over chan struct{} // over: nothing reads the client any more
 	cancel           context.CancelFunc
 	once             sync.Once
+	broke            atomic.Pointer[error] // of a read of the client
 }
 
 func hold(in io.Reader) *held {
@@ -253,7 +264,7 @@ func hold(in io.Reader) *held {
 			return
 		}
 		if in != nil {
-			_, err := io.Copy(w, in)
+			_, err := io.Copy(w, noted{in, &h.broke})
 			w.CloseWithError(err) // nil: the end
 		}
 	}()
@@ -278,6 +289,20 @@ func (h *held) end() {
 func (h *held) done() {
 	h.end()
 	<-h.over
+}
+
+// noted keeps the error of a read.
+type noted struct {
+	io.Reader
+	broke *atomic.Pointer[error]
+}
+
+func (n noted) Read(p []byte) (int, error) {
+	m, err := n.Reader.Read(p)
+	if err != nil && err != io.EOF {
+		n.broke.Store(&err)
+	}
+	return m, err
 }
 
 // bundleAnswer is the answer to PUT /git/<repo_id>/import.
@@ -454,8 +479,9 @@ func (g gitHome) take(w http.ResponseWriter, r *http.Request) {
 		h := gitcopy.NewHTTPStream(w, r.Body)
 		h.Early = true
 		defer h.End()
-		out, err := g.bundle(ctx, c, repo.Name, repo.Access.ID, h, r.ContentLength)
+		// The status now, not at the first read: the copy may take long to open.
 		h.Open()
+		out, err := g.bundle(ctx, c, repo.Name, repo.Access.ID, h, r.ContentLength)
 		if err != nil {
 			refuse(err)
 			return

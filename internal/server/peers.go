@@ -264,6 +264,11 @@ func peerHTTP2() *http.HTTP2Config {
 func (p *peers) gitServer(h http.Handler, log *slog.Logger) *http.Server {
 	protocols := new(http.Protocols)
 	protocols.SetHTTP2(true)
-	return &http.Server{Handler: h, TLSConfig: p.serverTLS("h2"), Protocols: protocols, HTTP2: peerHTTP2(),
+	// All calls of one server come over one connection, and a push that waits for a
+	// slot is not read: it must take little of the window that all share.
+	// shortcut: room for 63 waiting streams; more connections if that is too few.
+	h2 := peerHTTP2()
+	h2.MaxReceiveBufferPerStream, h2.MaxReceiveBufferPerConnection = 64<<10, 4<<20-1
+	return &http.Server{Handler: h, TLSConfig: p.serverTLS("h2"), Protocols: protocols, HTTP2: h2,
 		ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute, ErrorLog: slog.NewLogLogger(log.Handler(), slog.LevelWarn)}
 }

@@ -5,6 +5,8 @@ package server
 
 import (
 	"bytes"
+	"cmp"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"database/sql"
@@ -21,8 +23,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -276,6 +280,21 @@ func TestGitThroughAnotherServer(t *testing.T) {
 			}
 		}
 
+		// A request that cannot be read gets the same text at both.
+		var said [2]string
+		for i := range said {
+			res := c.slow("POST", c.nodes[i].url+"/ana/shop.git/git-upload-pack", "no gzip",
+				"Git-Protocol", "version=2", "Content-Encoding", "gzip")
+			b, err := io.ReadAll(res.Body)
+			if err != nil {
+				t.Error("bad gzip at server", i, "was cut:", err)
+			}
+			said[i] = string(b)
+		}
+		if said[0] != pktLine("ERR the request cannot be read\n") || said[1] != said[0] {
+			t.Errorf("bad gzip:\nat the home: %q\nelsewhere: %q", said[0], said[1])
+		}
+
 		// A bundle of the wrong server goes to the home.
 		bundle := filepath.Join(t.TempDir(), "b")
 		run(work, "bundle", "create", bundle, "main", "v1")
@@ -392,7 +411,11 @@ func TestGitPortCallers(t *testing.T) {
 			b, err := proto.Marshal(c)
 			must(t, err)
 			path := "/git/" + rowOf(repo).String() + "/" + service
-			req, err := http.NewRequest("POST", "https://"+to+path, nil)
+			method := "POST"
+			if service == "import" {
+				method = "PUT"
+			}
+			req, err := http.NewRequest(method, "https://"+to+path, nil)
 			must(t, err)
 			req.Header.Set("Tal-Caller", base64.StdEncoding.EncodeToString(b))
 			req.Header.Set("Tal-Advertise", "1")
@@ -457,21 +480,59 @@ func TestGitPortCallers(t *testing.T) {
 			}
 		}
 
+		// A bundle needs the right import, not only read.
+		res, body, err := ask(member, reads, "import")
+		must(t, err)
+		if res.StatusCode != http.StatusForbidden || !strings.Contains(body, "refused") {
+			t.Error("a bundle of a token that only reads:", res.Status, body)
+		}
+
+		// The status of a bundle does not wait for the home to take it: its copy
+		// may need long to open.
+		var home []byte
+		must(t, d.Read.QueryRowContext(ctx, `SELECT server_id FROM homes`).Scan(&home))
+		release := make(chan struct{})
+		slow := member.gitServer(gitHome{s: &instance{db: d, id: rowOf(home), peers: member, store: store.New(d, w.cfg.DataDir)}, log: testLog(),
+			bundle: func(context.Context, *access.Caller, string, format.RowID, io.Reader, int64) (store.Import, error) {
+				<-release
+				return store.Import{}, nil
+			}}.handler(), testLog())
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		must(t, err)
+		go slow.ServeTLS(l, "", "")
+		t.Cleanup(func() { slow.Close() })
+		b, err := proto.Marshal(toWire(ana))
+		must(t, err)
+		within, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		put, err := http.NewRequestWithContext(within, "PUT", "https://"+l.Addr().String()+"/git/"+rowOf(repo).String()+"/import", nil)
+		must(t, err)
+		put.Header.Set("Tal-Caller", base64.StdEncoding.EncodeToString(b))
+		early, err := member.web(l.Addr().String(), member.hash()).RoundTrip(put)
+		if err != nil {
+			t.Error("no status while the home takes the bundle:", err)
+		} else {
+			defer early.Body.Close()
+		}
+		close(release)
+
 		if res, body, err := ask(stranger, toWire(ana), "upload-pack"); err == nil {
 			t.Error("a certificate that no server has:", res.Status, body)
 		}
 		other := serverRow(t, w.cfg, "b", "b.example.com:7443", db.Release, time.Hour)
 		execute(t, w.cfg, `UPDATE homes SET server_id = $1`, other[:])
-		res, body, err := ask(member, toWire(ana), "receive-pack")
-		must(t, err)
-		if res.StatusCode != http.StatusMisdirectedRequest {
-			t.Error("not the home:", res.Status, body)
+		for _, service := range []string{"receive-pack", "import"} {
+			res, body, err = ask(member, toWire(ana), service)
+			must(t, err)
+			if res.StatusCode != http.StatusMisdirectedRequest {
+				t.Error("not the home:", service, res.Status, body)
+			}
 		}
 
 		// The address of the client travels: the key of an anonymous reader's limits.
 		from := anonymous
 		from.ClientAddr = "192.0.2.7"
-		b, err := proto.Marshal(from)
+		b, err = proto.Marshal(from)
 		must(t, err)
 		req, err := http.NewRequest("POST", "/", nil)
 		must(t, err)
@@ -486,12 +547,18 @@ func TestGitPortCallers(t *testing.T) {
 	})
 }
 
-type counting struct{ left, read atomic.Int64 }
+type counting struct {
+	left, read atomic.Int64
+	patience   atomic.Int64 // what gitcopy.Relayed set
+	broken     error        // at the end, in place of io.EOF
+}
+
+func (c *counting) Patience(d time.Duration) { c.patience.Store(int64(d)) }
 
 func (c *counting) Read(p []byte) (int, error) {
 	left := c.left.Load()
 	if left == 0 {
-		return 0, io.EOF
+		return 0, cmp.Or(c.broken, io.EOF)
 	}
 	n := int(min(left, int64(len(p))))
 	c.left.Add(int64(-n))
@@ -517,17 +584,22 @@ func TestGitBodyWaitsForTheHome(t *testing.T) {
 		const size = 50 << 20
 		var status atomic.Int64
 		var early, got atomic.Int64
+		var caller atomic.Value // the last Tal-Caller
 		body := &counting{}
 		server := home.gitServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			time.Sleep(300 * time.Millisecond) // the home looks at its rows
 			early.Store(body.read.Load())
+			caller.Store(r.Header.Get("Tal-Caller"))
 			if s := status.Load(); s != http.StatusOK {
 				w.WriteHeader(int(s))
 				return
 			}
 			w.WriteHeader(http.StatusOK)
 			http.NewResponseController(w).Flush()
-			n, _ := io.Copy(io.Discard, r.Body)
+			n, err := io.Copy(io.Discard, r.Body)
+			if err != nil {
+				return
+			}
 			got.Store(n)
 			w.Header().Set(http.TrailerPrefix+"Tal-Exit", "7")
 		}), testLog())
@@ -542,7 +614,8 @@ func TestGitBodyWaitsForTheHome(t *testing.T) {
 			t.Error("calls between servers may go through a proxy")
 		}
 		run := gitcopy.GitRun{Caller: &access.Caller{Anonymous: true, Via: "git_https"}, Repo: format.RowID{1},
-			Service: "receive-pack", Stateless: true, In: body, Out: io.Discard, Cut: func() {}}
+			Service: "receive-pack", Stateless: true, In: body, Out: io.Discard, Cut: func() {},
+			Addr: netip.MustParseAddr("192.0.2.7")}
 
 		for _, code := range []int{http.StatusMisdirectedRequest, http.StatusServiceUnavailable} {
 			status.Store(int64(code))
@@ -556,6 +629,10 @@ func TestGitBodyWaitsForTheHome(t *testing.T) {
 			if n := body.read.Load(); n != 0 {
 				t.Error(code, ": bytes read:", n)
 			}
+			// A run that may still be made here keeps the limits of a client.
+			if body.patience.Load() != 0 {
+				t.Error(code, ": patient before the home took the run")
+			}
 		}
 
 		status.Store(http.StatusOK)
@@ -564,6 +641,35 @@ func TestGitBodyWaitsForTheHome(t *testing.T) {
 		if err != nil || exit != 7 || got.Load() != size || early.Load() != 0 {
 			t.Error("exit", exit, err, "sent", got.Load(), "read before the status", early.Load())
 		}
+		if body.patience.Load() != int64(time.Hour) {
+			t.Error("the home took the run, and this server is not patient")
+		}
+		// The address of the client is the key of the limits of an anonymous reader.
+		b, err := base64.StdEncoding.DecodeString(caller.Load().(string))
+		must(t, err)
+		var wire internalpb.Caller
+		must(t, proto.Unmarshal(b, &wire))
+		if wire.GetClientAddr() != "192.0.2.7" {
+			t.Error("the address of the client:", wire.GetClientAddr())
+		}
+
+		// A fetch request that the client breaks off is answered with the words
+		// of the home.
+		var said bytes.Buffer
+		broken := run
+		broken.Service, broken.Out = "upload-pack", &said
+		// Also for a fetch the home alone says when a client is too quiet: a limit
+		// here would cut its answer off.
+		body.patience.Store(0)
+		body.broken = errors.New("the client is gone")
+		body.left.Store(1 << 10)
+		if exit, err := s.gitAt(ctx, to, broken); err != nil || exit != 1 || said.String() != pktLine("ERR the request cannot be read\n") {
+			t.Errorf("a request that broke off: exit %d, %v, %q", exit, err, said.String())
+		}
+		if body.patience.Load() != int64(time.Hour) {
+			t.Error("this server limits a quiet client of a fetch itself")
+		}
+		body.broken = nil
 
 		// A home that says nothing is one that did not answer.
 		was := statusWait
@@ -578,3 +684,37 @@ func TestGitBodyWaitsForTheHome(t *testing.T) {
 }
 
 func testLog() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
+
+// Pushes that wait for a slot at the home, which does not read them meanwhile,
+// do not stop the running ones, which come over the same connection.
+func TestPushesAtOnceThroughAnotherServer(t *testing.T) {
+	onCluster(t, func(t *testing.T, w world) {
+		c := newCluster(t, w, 2, "", "")
+		c.start(0)
+		c.must200(0, "repo_create", `{"repo":"ana/shop"}`)
+		c.start(1)
+		work := t.TempDir()
+		taltest.Git(t, work, "init", "--quiet", "-b", "main")
+		data := make([]byte, 30<<20)
+		branches := make([]string, runtime.NumCPU()/2+4) // more than one repository has slots
+		for i := range branches {
+			branches[i] = "b" + strconv.Itoa(i)
+			_, err := rand.Read(data)
+			must(t, err)
+			must(t, os.WriteFile(filepath.Join(work, "big"), data, 0o600))
+			taltest.Git(t, work, "checkout", "--quiet", "--orphan", branches[i])
+			taltest.Git(t, work, "add", "big")
+			taltest.Git(t, work, "commit", "--quiet", "-m", branches[i])
+		}
+		url := c.gitURL(1, w.token, "ana/shop")
+		var all sync.WaitGroup
+		for _, branch := range branches {
+			all.Go(func() {
+				if out, err := gitAs(t, "", work, "push", "--quiet", url, branch); err != nil {
+					t.Error(branch, err, out)
+				}
+			})
+		}
+		all.Wait()
+	})
+}

@@ -112,6 +112,11 @@ func (h *HTTPStream) Drain() {
 		h.reading.Lock()
 	}
 	h.next, h.usual = 0, dropTime
+	if u, ok := h.body.(*unzipped); ok {
+		// What is dropped is not unpacked: a little gzip can cost much. Nor is a
+		// bad one a failed body: a deadline of now would end the whole connection.
+		h.body, h.failed = u.in, nil
+	}
 	if h.failed != nil {
 		// Or net/http waits for the rest of a body that has already failed.
 		h.rc.SetReadDeadline(time.Now())

@@ -418,13 +418,6 @@ func (c *Copies) hold(ctx context.Context, caller *access.Caller, r *http.Reques
 // readRequest reads the whole request into memory. large is asked before more
 // than smallRequest bytes are kept.
 func readRequest(in io.Reader, large func() *refusal) ([]byte, *refusal) {
-	bad := func(err error) *refusal {
-		var large *http.MaxBytesError
-		if errors.As(err, &large) {
-			return &refusal{text: "the request is too large", cause: err}
-		}
-		return &refusal{text: "the request cannot be read", cause: err}
-	}
 	var buf bytes.Buffer
 	_, err := buf.ReadFrom(io.LimitReader(in, smallRequest))
 	if err == nil && buf.Len() == smallRequest {
@@ -434,13 +427,28 @@ func readRequest(in io.Reader, large func() *refusal) ([]byte, *refusal) {
 		_, err = buf.ReadFrom(io.LimitReader(in, maxRequest+1-smallRequest))
 	}
 	if err != nil {
-		return nil, bad(err)
+		return nil, unread(err)
 	}
 	body := buf.Bytes()
 	if len(body) > maxRequest {
 		return nil, &refusal{text: "the request is too large"}
 	}
 	return body, nil
+}
+
+// unread is the refusal for a request of a fetch that broke off.
+func unread(err error) *refusal {
+	var large *http.MaxBytesError
+	if errors.As(err, &large) {
+		return &refusal{text: "the request is too large", cause: err}
+	}
+	return &refusal{text: "the request cannot be read", cause: err}
+}
+
+// SayUnread answers a fetch whose request this server could not read from its
+// client, as the home would have answered.
+func SayUnread(out io.Writer, err error) {
+	io.WriteString(out, pkt("ERR "+unread(err).text+"\n"))
 }
 
 // patient gives the client a new time limit for each block.
