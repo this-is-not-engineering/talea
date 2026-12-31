@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"slices"
 	"strconv"
 
@@ -192,7 +193,9 @@ func (s *Store) replacements(ctx context.Context, j *job) (targetSet, error) {
 			if errors.Is(err, sql.ErrNoRows) {
 				continue
 			}
-			if err != nil {
+			// After a restore the run before may have wiped the file. What goes whole
+			// needs no bytes.
+			if err != nil && !(whole && errors.Is(err, fs.ErrNotExist)) {
 				return nil, err
 			}
 			var b []byte

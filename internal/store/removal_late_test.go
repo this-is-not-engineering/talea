@@ -1160,3 +1160,127 @@ func TestRestoreTargetsOfSamePool(t *testing.T) {
 		}
 	})
 }
+
+// files without rev lists every dropped file of a pool, also the live ones of a
+// repository that a split took out of it. After a restore of a backup from
+// before the split they keep their bytes, which the other pool still has.
+func TestBucketRestoreKeepsFilesOfSplit(t *testing.T) {
+	quick(t)
+	eachBackup(t, func(t *testing.T, s *Store, dsn string) {
+		inBucket(t, s)
+		app, copied, shared := forkedApp(t, s, "one")
+		files := map[string]string{"main.go": "package main", "README": "read me"}
+		head := commit(t, s, app, "two", files, shared)
+		moveAll(t, s, callOf(app, to(main_, shared, head)))
+		backup, err := s.Backup(ctx, dsn, filepath.Join(t.TempDir(), "backups"))
+		must(t, err)
+		_, err = visibility(t, s, "ana/app", "private", copied.String())
+		must(t, err)
+		runJobs(t, s, "split_pool")
+		runJobs(t, s, "collect")
+		made, err := s.RemovalCreate(ctx, ana, RemovalCreateInput{Repo: "ana/app", Files: []RemovalFile{{Path: ".env"}}})
+		must(t, err)
+		for _, b := range made.Blocked {
+			finishRemoval(t, s, b.RemovalID)
+		}
+		again := restoredStore(t, s, dsn, backup)
+		ran(t, again, app)
+		for path, want := range files {
+			if got := fileAt(t, again, poolID(t, again, app), head, path); got != want {
+				t.Errorf("%s is %q", path, got)
+			}
+		}
+		noFaults(t, again)
+	})
+}
+
+// A file that comes to a fork while a removal copies is not in its record. Its
+// purge wipes it, and a backup from before the switch names it: the removal that
+// runs again takes it whole and ends.
+func TestBucketRestoreOfLateFile(t *testing.T) {
+	quick(t)
+	for name, x := range map[string]struct {
+		in     RemovalCreateInput
+		object bool
+		crash  bool // the step of the scan that runs again fails after its position, and is tried again
+	}{
+		"path":             {in: RemovalCreateInput{Files: []RemovalFile{{Path: ".env"}}}},
+		"literal":          {in: RemovalCreateInput{Literals: []RemovalLiteral{{Find: shortSecret}}}},
+		"literal, LFS":     {in: RemovalCreateInput{Literals: []RemovalLiteral{{Find: shortSecret}}}, object: true},
+		"literal, a crash": {in: RemovalCreateInput{Literals: []RemovalLiteral{{Find: shortSecret}}}, crash: true},
+	} {
+		for _, phase := range []string{"rewrite", "copies"} {
+			t.Run(name+", "+phase, func(t *testing.T) {
+				eachBackup(t, func(t *testing.T, s *Store, dsn string) {
+					inBucket(t, s)
+					app, copied, shared := forkedApp(t, s, "one")
+					x.in.Repo = "ana/app"
+					made, err := s.RemovalCreate(ctx, ana, x.in)
+					must(t, err)
+					id := made.RemovalID
+					must(t, s.RemovalScan(ctx, id, nil))
+					startNow(t, s, id)
+					must(t, s.RemovalRewrite(ctx, id))
+					must(t, s.RemovalWriteFile(ctx, id))
+					if x.object {
+						put(t, s, copied, "key="+shortSecret)
+					} else {
+						late := commit(t, s, copied, "late", map[string]string{".env": "key=" + shortSecret}, shared)
+						moveAll(t, s, callOf(copied, to("refs/heads/late", format.ID{}, late)))
+					}
+					exec(t, s, `UPDATE removals SET phase=$1 WHERE removal_id=$2`, phase, id[:])
+					backup, err := s.Backup(ctx, dsn, filepath.Join(t.TempDir(), "backups"))
+					must(t, err)
+					exec(t, s, `UPDATE removals SET phase='copies' WHERE removal_id=$1`, id[:])
+					must(t, s.RemovalSwitch(ctx, id, nil))
+					ended(t, s, app, id)
+
+					again := restoredStore(t, s, dsn, backup, "content_bytes")
+					if x.crash && phase == "rewrite" {
+						must(t, again.RemovalRestore(ctx))
+						// The late file is older than the slack of a scan, as after a real
+						// restore: no later round searches it.
+						file := sha256.Sum256([]byte("key=" + shortSecret))
+						exec(t, again, `UPDATE removals SET started_at=started_at-600000000 WHERE removal_id=$1`, id[:])
+						exec(t, again, `UPDATE contents SET created_at=(SELECT started_at+1 FROM removals WHERE removal_id=$1)
+							WHERE content_id=$2`, id[:], file[:])
+						func() {
+							fault.Hook = func(point string) {
+								if point == "removal.scan" {
+									panic(point)
+								}
+							}
+							defer func() {
+								fault.Hook = nil
+								if recover() == nil {
+									t.Fatal("the scan passed no fault point")
+								}
+							}()
+							_ = again.RemovalScan(ctx, id, nil)
+						}()
+					}
+					if x.crash && phase == "rewrite" {
+						// The same server goes on: a start would begin the scan anew.
+						must(t, again.RemovalScan(ctx, id, nil))
+						must(t, again.RemovalRewrite(ctx, id))
+						must(t, again.RemovalSwitch(ctx, id, nil))
+						ended(t, again, app, id)
+					} else {
+						ran(t, again, app)
+					}
+					if st, err := again.RemovalStateOf(ctx, id); err != nil || st.State != "done" {
+						t.Error(st.State, err)
+					}
+					// No row still names the file that is gone.
+					file := sha256.Sum256([]byte("key=" + shortSecret))
+					if n := one[int](t, again, `SELECT (SELECT count(*) FROM changeset_files WHERE content_id=$1)
+						+ (SELECT count(*) FROM lfs_objects WHERE oid=$1)`, file[:]); n != 0 {
+						t.Error(n, "rows name the lost file")
+					}
+					noTrace(t, again, shortSecret)
+					noFaults(t, again)
+				})
+			})
+		}
+	}
+}

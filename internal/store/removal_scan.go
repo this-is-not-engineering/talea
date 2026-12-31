@@ -126,6 +126,7 @@ func idList(ctx context.Context, q querier, stmt string, args ...any) (out []for
 type storedContent struct {
 	Content
 	pointerOnly bool // only LFS names it
+	created     int64
 }
 
 // contentsSince gives the contents of the pool that were made from then on, in
@@ -138,13 +139,13 @@ func (s *Store) contentsSince(ctx context.Context, pool format.RowID, since int6
 		var id []byte
 		var c storedContent
 		var lfs, listed int
-		err := rows.Scan(&id, &c.name, &c.Size, &lfs, &listed)
+		err := rows.Scan(&id, &c.name, &c.Size, &c.created, &lfs, &listed)
 		if err == nil {
 			c.ID, c.pool, c.pointerOnly = format.ID(id), pool, lfs != 0 && listed == 0
 			out = append(out, c)
 		}
 		return err
-	}, `SELECT c.content_id, c.file_name, c.size,
+	}, `SELECT c.content_id, c.file_name, c.size, c.created_at,
 		CASE WHEN EXISTS (SELECT 1 FROM lfs_objects l WHERE l.pool_id=c.pool_id AND l.oid=c.content_id) THEN 1 ELSE 0 END,
 		CASE WHEN EXISTS (SELECT 1 FROM changeset_files f WHERE f.pool_id=c.pool_id AND f.content_id=c.content_id) THEN 1 ELSE 0 END
 		FROM contents c WHERE c.pool_id=$1 AND c.created_at>=$2 AND c.content_id>$3 ORDER BY c.content_id LIMIT $4`,
@@ -186,6 +187,16 @@ func (s *Store) search(ctx context.Context, j *job, since int64) error {
 			taken[t.id] = true
 		}
 	}
+	saveRequest := func(tx *sql.Tx) error {
+		b, err := json.Marshal(j.req)
+		if err != nil {
+			return err
+		}
+		// A cancel or a from since the job was read has deleted the request.
+		_, err = tx.ExecContext(ctx, `UPDATE removals SET request=$1 WHERE removal_id=$2
+			AND state IN ('blocked','running')`, b, j.id[:])
+		return err
+	}
 	for len(j.ns) > 0 {
 		batch, err := s.contentsSince(ctx, j.pool, since, after, scanStep)
 		if err != nil {
@@ -206,18 +217,34 @@ func (s *Store) search(ctx context.Context, j *job, since int64) error {
 		for i, c := range read {
 			found, err := at[i], errs[i]
 			// A restore of a backup: the run before this one wiped the file.
-			if errors.Is(err, fs.ErrNotExist) && taken[c.ID] {
+			gone := errors.Is(err, fs.ErrNotExist)
+			if gone && taken[c.ID] {
 				continue
 			}
-			if err != nil {
+			// Also one that came during the removal, which its record cannot name: the
+			// bytes are gone, so it goes whole.
+			late := gone && j.startedAt.Valid && c.created >= j.startedAt.Int64
+			if err != nil && !late {
 				return err
 			}
-			if found < 0 {
+			if !late && found < 0 {
 				continue
 			}
 			kind := "content"
 			if c.pointerOnly {
 				kind = "lfs"
+			} else if late {
+				j.req.Erase = append(j.req.Erase, c.ID)
+				// Both at once, and before the position moves past the content.
+				if err := s.update(ctx, func(tx *sql.Tx) error {
+					if err := insertTarget(ctx, tx, j.id, j.pool, kind, c.ID); err != nil {
+						return err
+					}
+					return saveRequest(tx)
+				}); err != nil {
+					return err
+				}
+				continue
 			}
 			if err := add(kind, c.ID); err != nil {
 				return err
@@ -306,16 +333,7 @@ func (s *Store) search(ctx context.Context, j *job, since int64) error {
 	}
 	if len(whole) > 0 {
 		j.req.Erase = append(j.req.Erase, whole...)
-		b, err := json.Marshal(j.req)
-		if err != nil {
-			return err
-		}
-		return s.update(ctx, func(tx *sql.Tx) error {
-			// A cancel or a from since the job was read has deleted the request.
-			_, err := tx.ExecContext(ctx, `UPDATE removals SET request=$1 WHERE removal_id=$2
-				AND state IN ('blocked','running')`, b, j.id[:])
-			return err
-		})
+		return s.update(ctx, saveRequest)
 	}
 	return nil
 }
