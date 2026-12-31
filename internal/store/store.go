@@ -40,7 +40,7 @@ type Store struct {
 
 	events hub // the calls that wait for events
 
-	// The removal numbers that DropRemoved saw; only it uses them.
+	// The removal numbers and ends that DropRemoved saw; only it uses them.
 	removalsSeen map[format.RowID]int64
 }
 

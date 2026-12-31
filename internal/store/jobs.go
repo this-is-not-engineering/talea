@@ -248,7 +248,14 @@ func (s *Store) RunJob(ctx context.Context, j *Job, work func(context.Context, *
 		defer done()
 		j.hold(func(lease int64) error {
 			return s.update(back, func(tx *sql.Tx) error {
-				return leased(back, tx, `UPDATE jobs SET lease_until=0 WHERE job_key=$1 AND lease_until=$2`, j.Key, lease)
+				t, err := s.clock(back, tx)
+				if err != nil {
+					return err
+				}
+				// Due from now, or it looks as if it had waited for long. A
+				// run_after that someone set during the run stays.
+				return leased(back, tx, `UPDATE jobs SET lease_until=0, run_after = CASE WHEN run_after >= $1 THEN run_after ELSE $2 END
+					WHERE job_key=$3 AND lease_until=$4`, j.started, t, j.Key, lease)
 			})
 		})
 		return ctx.Err()

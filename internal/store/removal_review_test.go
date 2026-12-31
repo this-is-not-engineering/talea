@@ -364,9 +364,9 @@ func TestRemovalLateFromSlowClock(t *testing.T) {
 			before = gitOf(onOld)
 			late := commit(t, s, repo, "new text", map[string]string{"l": "x " + shortSecret}, other)
 			for _, c := range []format.ID{onOld, late} {
-				exec(t, s, `UPDATE changesets SET created_at=created_at-90000000 WHERE changeset_id=$1`, c[:])
+				exec(t, s, `UPDATE changesets SET created_at=created_at-175000000 WHERE changeset_id=$1`, c[:])
 			}
-			exec(t, s, `UPDATE contents SET created_at=created_at-90000000`)
+			exec(t, s, `UPDATE contents SET created_at=created_at-175000000`)
 		}
 		defer func() { fault.Hook = nil }()
 		must(t, s.RemovalSwitch(ctx, id, nil))

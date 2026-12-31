@@ -980,6 +980,11 @@ func (s *Store) RemovalGet(ctx context.Context, c *access.Caller, in RemovalRef)
 		if err != nil {
 			return err
 		}
+		if r.state == "blocked" || r.state == "running" {
+			if err := s.noteWaiting(ctx, tx, r); err != nil {
+				return err
+			}
+		}
 		out = RemovalGetOutput{Removal: r.shownTo(c, all)}
 		var p progress
 		if r.position != nil {
