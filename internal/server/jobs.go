@@ -99,6 +99,9 @@ func (s *instance) takeJob(ctx context.Context, home, anywhere []string) (*store
 	return nil, err
 }
 
+// lookEvery is a minute; a test sets it shorter.
+var lookEvery = time.Minute
+
 // everyMinute runs f at once and then once a minute, until stop ends.
 func (s *instance) everyMinute(stop context.Context, name string, f func(context.Context) error) {
 	for {
@@ -108,7 +111,7 @@ func (s *instance) everyMinute(stop context.Context, name string, f func(context
 		select {
 		case <-stop.Done():
 			return
-		case <-time.After(time.Minute):
+		case <-time.After(lookEvery):
 		}
 	}
 }
