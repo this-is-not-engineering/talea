@@ -164,9 +164,9 @@ func (s *instance) gitAt(ctx context.Context, home store.Home, r gitcopy.GitRun)
 	return exit, nil
 }
 
-// send asks the server of home. body is not read before start of the answered
-// held is called, which the caller does after status 200: the home has then said
-// that it is the home. errNoAnswer comes without a byte of body read.
+// send asks the server of home. in is not read before start of the body that is
+// given back is called, which the caller does after status 200: the home has then
+// said that it is the home. errNoAnswer comes without a byte of in read.
 func (s *instance) send(ctx context.Context, home store.Home, method, path string, header http.Header,
 	c *access.Caller, addr netip.Addr, in io.Reader, size int64) (*http.Response, *held, error) {
 	none := func(err error) (*http.Response, *held, error) {
@@ -191,13 +191,14 @@ func (s *instance) send(ctx context.Context, home store.Home, method, path strin
 		return nil, nil, err
 	}
 	header.Set("Tal-Caller", base64.StdEncoding.EncodeToString(b))
-	body := &held{r: in, open: make(chan struct{}), shut: make(chan struct{})}
+	body := hold(in)
 	// The deadline is for the status alone: the answer may go on for an hour.
-	ctx, cancel := context.WithCancel(ctx)
+	run, cancel := context.WithCancel(ctx)
 	wait := time.AfterFunc(statusWait, cancel)
-	req, err := http.NewRequestWithContext(ctx, method, "https://"+to+path, nil)
+	req, err := http.NewRequestWithContext(run, method, "https://"+to+path, nil)
 	if err != nil {
 		cancel()
+		body.Close()
 		return none(err)
 	}
 	req.Header = header
@@ -211,6 +212,7 @@ func (s *instance) send(ctx context.Context, home store.Home, method, path strin
 	}
 	if err != nil {
 		cancel()
+		body.Close()
 		return none(err)
 	}
 	body.cancel = cancel
@@ -230,51 +232,52 @@ func gitAddr(internal string) (string, error) {
 	return net.JoinHostPort(host, strconv.Itoa(n+1)), nil
 }
 
-// held is a request body that waits for start. Close does not close what it
-// reads from.
+// held is a request body that waits for start. A pipe stands between, so that
+// Close frees the transport also while a read of the client waits: that of an
+// SSH client may last as long as its connection.
 type held struct {
-	r          io.Reader
-	open, shut chan struct{}
-	cancel     context.CancelFunc
-	once       sync.Once
-	reading    sync.Mutex
+	*io.PipeReader
+	open, shut, over chan struct{} // over: nothing reads the client any more
+	cancel           context.CancelFunc
+	once             sync.Once
+}
+
+func hold(in io.Reader) *held {
+	r, w := io.Pipe()
+	h := &held{PipeReader: r, open: make(chan struct{}), shut: make(chan struct{}), over: make(chan struct{})}
+	go func() {
+		defer close(h.over)
+		select {
+		case <-h.open:
+		case <-h.shut:
+			return
+		}
+		if in != nil {
+			_, err := io.Copy(w, in)
+			w.CloseWithError(err) // nil: the end
+		}
+	}()
+	return h
 }
 
 func (h *held) start() { close(h.open) }
 
-func (h *held) Read(p []byte) (int, error) {
-	select {
-	case <-h.open:
-	case <-h.shut:
-	}
-	h.reading.Lock()
-	defer h.reading.Unlock()
-	select {
-	case <-h.shut:
-		return 0, io.ErrClosedPipe
-	default:
-		return h.r.Read(p)
-	}
-}
-
 // Close is called by the transport, and by the caller of send when it is done.
 func (h *held) Close() error {
 	h.once.Do(func() { close(h.shut) })
-	return nil
+	return h.PipeReader.Close()
 }
 
-// end is for the caller of send once it has the whole answer. It does not wait
-// for a read of r: that of an SSH client may last as long as its connection.
+// end is for the caller of send once it has the whole answer.
 func (h *held) end() {
 	h.Close()
 	h.cancel()
 }
 
-// done is end, and waits for a read of r that still runs.
+// done is end, and waits for a read of the client that still runs.
 func (h *held) done() {
 	h.end()
-	h.reading.Lock()
-	defer h.reading.Unlock()
+	<-h.over
 }
 
 // bundleAnswer is the answer to PUT /git/<repo_id>/import.
