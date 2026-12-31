@@ -1202,10 +1202,12 @@ func TestBucketRestoreOfLateFile(t *testing.T) {
 	for name, x := range map[string]struct {
 		in     RemovalCreateInput
 		object bool
+		crash  bool // the step of the scan that runs again fails after its position, and is tried again
 	}{
-		"path":         {in: RemovalCreateInput{Files: []RemovalFile{{Path: ".env"}}}},
-		"literal":      {in: RemovalCreateInput{Literals: []RemovalLiteral{{Find: shortSecret}}}},
-		"literal, LFS": {in: RemovalCreateInput{Literals: []RemovalLiteral{{Find: shortSecret}}}, object: true},
+		"path":             {in: RemovalCreateInput{Files: []RemovalFile{{Path: ".env"}}}},
+		"literal":          {in: RemovalCreateInput{Literals: []RemovalLiteral{{Find: shortSecret}}}},
+		"literal, LFS":     {in: RemovalCreateInput{Literals: []RemovalLiteral{{Find: shortSecret}}}, object: true},
+		"literal, a crash": {in: RemovalCreateInput{Literals: []RemovalLiteral{{Find: shortSecret}}}, crash: true},
 	} {
 		for _, phase := range []string{"rewrite", "copies"} {
 			t.Run(name+", "+phase, func(t *testing.T) {
@@ -1234,9 +1236,46 @@ func TestBucketRestoreOfLateFile(t *testing.T) {
 					ended(t, s, app, id)
 
 					again := restoredStore(t, s, dsn, backup, "content_bytes")
-					ran(t, again, app)
+					if x.crash && phase == "rewrite" {
+						must(t, again.RemovalRestore(ctx))
+						// The late file is older than the slack of a scan, as after a real
+						// restore: no later round searches it.
+						file := sha256.Sum256([]byte("key=" + shortSecret))
+						exec(t, again, `UPDATE removals SET started_at=started_at-600000000 WHERE removal_id=$1`, id[:])
+						exec(t, again, `UPDATE contents SET created_at=(SELECT started_at+1 FROM removals WHERE removal_id=$1)
+							WHERE content_id=$2`, id[:], file[:])
+						func() {
+							fault.Hook = func(point string) {
+								if point == "removal.scan" {
+									panic(point)
+								}
+							}
+							defer func() {
+								fault.Hook = nil
+								if recover() == nil {
+									t.Fatal("the scan passed no fault point")
+								}
+							}()
+							_ = again.RemovalScan(ctx, id, nil)
+						}()
+					}
+					if x.crash && phase == "rewrite" {
+						// The same server goes on: a start would begin the scan anew.
+						must(t, again.RemovalScan(ctx, id, nil))
+						must(t, again.RemovalRewrite(ctx, id))
+						must(t, again.RemovalSwitch(ctx, id, nil))
+						ended(t, again, app, id)
+					} else {
+						ran(t, again, app)
+					}
 					if st, err := again.RemovalStateOf(ctx, id); err != nil || st.State != "done" {
 						t.Error(st.State, err)
+					}
+					// No row still names the file that is gone.
+					file := sha256.Sum256([]byte("key=" + shortSecret))
+					if n := one[int](t, again, `SELECT (SELECT count(*) FROM changeset_files WHERE content_id=$1)
+						+ (SELECT count(*) FROM lfs_objects WHERE oid=$1)`, file[:]); n != 0 {
+						t.Error(n, "rows name the lost file")
 					}
 					noTrace(t, again, shortSecret)
 					noFaults(t, again)
