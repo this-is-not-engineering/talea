@@ -2,10 +2,12 @@ package gitcopy
 
 import (
 	"database/sql"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/this-is-not-engineering/talea/internal/format"
 	"github.com/this-is-not-engineering/talea/internal/store"
@@ -197,4 +199,52 @@ func TestRemovalForkFetchesBase(t *testing.T) {
 			})
 		})
 	}
+}
+
+// removal_run never works beside a step: with one left at a home it does not
+// rewrite.
+func TestRemovalRunWaitsForSteps(t *testing.T) {
+	eachServed(t, func(t *testing.T, e *served) {
+		_, fork, id := e.pooled("leaked-0123456789-abcdefgh", false)
+		// From the rewrite that pooled ran back to before it.
+		e.exec(`UPDATE removals SET phase='rewrite'`)
+		e.must(e.s.AddRemovalSteps(bg, id, "clean", []format.RowID{fork}))
+		if err := e.c.removalRun(bg, id); !errors.Is(err, errSteps) {
+			t.Error("beside a step:", err)
+		}
+		st, err := e.s.RemovalStateOf(bg, id)
+		e.must(err)
+		if st.Phase != "rewrite" {
+			t.Error("the phase is", st.Phase)
+		}
+	})
+}
+
+// The new base has no row and no name in the position while it is made:
+// dropBases, which holds the same lock, must not run meanwhile.
+func TestRemovalNewBaseHoldsBases(t *testing.T) {
+	eachServed(t, func(t *testing.T, e *served) {
+		_, _, id := e.pooled("leaked-0123456789-abcdefgh", false)
+		st, err := e.s.RemovalStateOf(bg, id)
+		e.must(err)
+		e.c.bases.Lock()
+		var built *store.NewBase
+		done := make(chan error, 1)
+		go func() {
+			var err error
+			built, err = e.c.removalNewBase(bg, id, st.Pool)
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			t.Error("the base was made beside a holder of the lock:", err)
+			e.c.bases.Unlock()
+		case <-time.After(3 * time.Second):
+			e.c.bases.Unlock()
+			e.must(<-done)
+		}
+		if built == nil && !t.Failed() {
+			t.Fatal("no new base")
+		}
+	})
 }

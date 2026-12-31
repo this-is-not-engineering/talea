@@ -724,6 +724,28 @@ func TestLostAnswer(t *testing.T) {
 			strings.Contains(s, "new key") || !strings.Contains(s, "call again") {
 			t.Error("a branch deleted between the tries:", code, undone, "cuts", p.cuts.Load()-cuts)
 		}
+
+		// The same for a land: somebody forces the branch back before the second
+		// try.
+		if code, out := c.setRef(1, "back", "", tip, ""); code != 200 {
+			t.Fatal(out)
+		}
+		cuts = p.cuts.Load()
+		forced := func() bool {
+			if rows("refs/heads/back") < 2 {
+				return false
+			}
+			has := c.ok(0, "ref_list", `{"repo":"ana/shop","prefix":"refs/heads/back"}`)["refs"].([]any)[0].(map[string]any)
+			code, _ := c.post(0, "ref_set", `{"repo":"ana/shop","ref":"refs/heads/back","expect":"`+
+				has["changeset_id"].(string)+`","to":"`+tip+`","force":true}`)
+			return code == 200
+		}
+		p.done.Store(&forced)
+		code, undone = c.land(1, "back", beside, "")
+		if s := fmt.Sprint(undone); code != 400 || p.cuts.Load() != cuts+1 || rows("refs/heads/back") != 3 ||
+			strings.Contains(s, "new key") || !strings.Contains(s, "call again") {
+			t.Error("a branch forced back between the tries:", code, undone, "cuts", p.cuts.Load()-cuts)
+		}
 	})
 }
 

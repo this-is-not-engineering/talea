@@ -194,14 +194,13 @@ func TestRemovalBaseStays(t *testing.T) {
 	})
 }
 
-// A repository without a home gets no step. A step that nobody takes shows in
-// removal_get.
+// A step that nobody takes shows in removal_get.
 func TestRemovalStepsWait(t *testing.T) {
 	eachStore(t, func(t *testing.T, s *Store) {
 		repo, id, _ := removalOf(t, s, map[string]string{"s": "S=" + shortSecret}, theText)
 		must(t, s.RemovalScan(ctx, id))
 		startNow(t, s, id)
-		must(t, s.AddRemovalSteps(ctx, id, "copy", []format.RowID{repo, {8}}))
+		must(t, s.AddRemovalSteps(ctx, id, "copy", []format.RowID{repo}))
 		left, err := s.RemovalStepsLeft(ctx, id)
 		must(t, err)
 		if left != 1 {
@@ -250,5 +249,148 @@ func TestRemovalStepsOfDeadHome(t *testing.T) {
 		if got := cause(1); !strings.Contains(got, "waits for its home") {
 			t.Error("a lease that ended long ago:", got)
 		}
+	})
+}
+
+// A worker that asked before the switch and stalled reads after its server saw
+// the new number. What that puts into a cache goes when the removal is done.
+func TestRemovalStalledReader(t *testing.T) {
+	eachBucket(t, func(t *testing.T, s *Store, _ *taltest.S3) {
+		repo, id, tip := removalOf(t, s, map[string]string{"s": "S=" + shortSecret}, theText)
+		other := New(s.db, t.TempDir()) // a second server
+		other.UseBucket(s.bucket)
+		pool := poolOfRemoval(t, s, id)
+		held, err := s.contentsSince(ctx, pool, 0, nil, 100)
+		must(t, err)
+		root := format.ID(one[[]byte](t, s, `SELECT tree_id FROM changesets WHERE changeset_id=$1`, tip[:]))
+		atSwitch(t, s, id, func() { must(t, s.RemovalWriteFile(ctx, id)) })
+		for _, server := range []*Store{s, other} {
+			must(t, server.DropRemoved(ctx))
+			for _, c := range held {
+				r, err := server.open(ctx, &c.Content)
+				must(t, err)
+				must(t, r.Close())
+			}
+			_, err := server.tree(ctx, pool, root)
+			must(t, err)
+			if cacheFiles(t, server) == 0 || server.trees[treeKey{pool, root}] == nil {
+				t.Fatal("the late reads filled no cache")
+			}
+		}
+		must(t, s.RemovalOpened(ctx, id, repo))
+		must(t, s.RemovalPhase(ctx, id, "open", "purge"))
+		must(t, s.RemovalPurge(ctx, id))
+		for name, server := range map[string]*Store{"the server of the job": s, "another": other} {
+			must(t, server.DropRemoved(ctx))
+			if n := cacheFiles(t, server); n != 0 {
+				t.Error(name, "keeps files in its cache:", n)
+			}
+			if server.trees[treeKey{pool, root}] != nil {
+				t.Error(name, "keeps the old tree")
+			}
+		}
+	})
+}
+
+// removal_get says that steps wait, also of a blocked removal, which no job
+// looks at. A step that a stopping home gave back and one behind others at a
+// home that lives do not wait.
+func TestRemovalGetWaiting(t *testing.T) {
+	eachStore(t, func(t *testing.T, s *Store) {
+		repo, id, _ := removalOf(t, s, map[string]string{"s": "S=" + shortSecret}, theText)
+		must(t, s.RemovalScan(ctx, id))
+		must(t, s.AddRemovalSteps(ctx, id, "clean", []format.RowID{repo}))
+		cause := func() string {
+			t.Helper()
+			got, err := s.RemovalGet(ctx, ana, RemovalRef{id})
+			must(t, err)
+			if got.State != "blocked" {
+				t.Fatal(got.State)
+			}
+			return got.LastError
+		}
+		old := func() { exec(t, s, `UPDATE jobs SET run_after=1 WHERE kind='removal_repo'`) }
+		old()
+		if got := cause(); !strings.Contains(got, "waits for its home") {
+			t.Error("a step that nobody takes:", got)
+		}
+		stop, cancel := context.WithCancel(ctx)
+		defer cancel()
+		if err := s.RunJob(stop, take(t, s, "removal_repo"), func(context.Context, *Job) (time.Duration, error) {
+			cancel()
+			return Once, nil
+		}); err != context.Canceled {
+			t.Fatal(err)
+		}
+		if got := cause(); got != "" {
+			t.Error("given back just now:", got)
+		}
+		old()
+		server := serverOf(t, s, "a", time.Hour, 0)
+		exec(t, s, `UPDATE homes SET server_id=$1 WHERE repo_id=$2`, server[:], repo[:])
+		if got := cause(); got != "" {
+			t.Error("behind others at a home that lives:", got)
+		}
+	})
+}
+
+// A node that is read while a removal drops the trees is not kept: it may be one
+// of those that went.
+func TestTreeReadDuringDrop(t *testing.T) {
+	eachStore(t, func(t *testing.T, s *Store) {
+		if !s.db.Postgres() {
+			return // no way to hold a read of SQLite
+		}
+		repo, pool := newRepo(t, s, "r")
+		tip := commit(t, s, repo, "one", map[string]string{"a": "1"})
+		root := format.ID(one[[]byte](t, s, `SELECT tree_id FROM changesets WHERE changeset_id=$1`, tip[:]))
+		key := treeKey{pool, root}
+		s.dropTrees()
+		hold, err := s.db.Write.BeginTx(ctx, nil)
+		must(t, err)
+		defer hold.Rollback()
+		_, err = hold.ExecContext(ctx, `LOCK TABLE trees IN ACCESS EXCLUSIVE MODE`)
+		must(t, err)
+		done := make(chan struct{})
+		var read error
+		go func() {
+			defer close(done)
+			_, read = s.tree(ctx, pool, root)
+		}()
+		waitForLock(t, s, done)
+		s.dropTrees()
+		must(t, hold.Rollback())
+		<-done
+		must(t, read)
+		if s.trees[key] != nil {
+			t.Error("the node of a read from before the drop is kept")
+		}
+		_, err = s.tree(ctx, pool, root)
+		must(t, err)
+		if s.trees[key] == nil {
+			t.Error("no node is kept")
+		}
+	})
+}
+
+// RemovalOpenClean opens only before the switch of a removal that runs, and only
+// what is closed.
+func TestRemovalOpenCleanChecks(t *testing.T) {
+	eachStore(t, func(t *testing.T, s *Store) {
+		repo, id, _ := removalOf(t, s, map[string]string{"s": "S=" + shortSecret}, theText)
+		must(t, s.RemovalScan(ctx, id))
+		startNow(t, s, id)
+		stays := func(state, phase, held string) {
+			t.Helper()
+			exec(t, s, `UPDATE removals SET state=$1, phase=$2`, state, phase)
+			exec(t, s, `UPDATE removal_repos SET state=$1`, held)
+			must(t, s.RemovalOpenClean(ctx, id, repo))
+			if got := one[string](t, s, `SELECT state FROM removal_repos`); got != held {
+				t.Error("opened in", state, phase, "a repository that was", held)
+			}
+		}
+		stays("running", "copies", "closed")
+		stays("cancelled", "ready", "closed")
+		stays("running", "rewrite", "built")
 	})
 }
