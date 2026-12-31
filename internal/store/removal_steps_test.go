@@ -334,3 +334,64 @@ func TestRemovalGetWaiting(t *testing.T) {
 		}
 	})
 }
+
+// A node that is read while a removal drops the trees is not kept: it may be one
+// of those that went.
+func TestTreeReadDuringDrop(t *testing.T) {
+	eachStore(t, func(t *testing.T, s *Store) {
+		if !s.db.Postgres() {
+			return // no way to hold a read of SQLite
+		}
+		repo, pool := newRepo(t, s, "r")
+		tip := commit(t, s, repo, "one", map[string]string{"a": "1"})
+		root := format.ID(one[[]byte](t, s, `SELECT tree_id FROM changesets WHERE changeset_id=$1`, tip[:]))
+		key := treeKey{pool, root}
+		s.dropTrees()
+		hold, err := s.db.Write.BeginTx(ctx, nil)
+		must(t, err)
+		defer hold.Rollback()
+		_, err = hold.ExecContext(ctx, `LOCK TABLE trees IN ACCESS EXCLUSIVE MODE`)
+		must(t, err)
+		done := make(chan struct{})
+		var read error
+		go func() {
+			defer close(done)
+			_, read = s.tree(ctx, pool, root)
+		}()
+		waitForLock(t, s, done)
+		s.dropTrees()
+		must(t, hold.Rollback())
+		<-done
+		must(t, read)
+		if s.trees[key] != nil {
+			t.Error("the node of a read from before the drop is kept")
+		}
+		_, err = s.tree(ctx, pool, root)
+		must(t, err)
+		if s.trees[key] == nil {
+			t.Error("no node is kept")
+		}
+	})
+}
+
+// RemovalOpenClean opens only before the switch of a removal that runs, and only
+// what is closed.
+func TestRemovalOpenCleanChecks(t *testing.T) {
+	eachStore(t, func(t *testing.T, s *Store) {
+		repo, id, _ := removalOf(t, s, map[string]string{"s": "S=" + shortSecret}, theText)
+		must(t, s.RemovalScan(ctx, id))
+		startNow(t, s, id)
+		stays := func(state, phase, held string) {
+			t.Helper()
+			exec(t, s, `UPDATE removals SET state=$1, phase=$2`, state, phase)
+			exec(t, s, `UPDATE removal_repos SET state=$1`, held)
+			must(t, s.RemovalOpenClean(ctx, id, repo))
+			if got := one[string](t, s, `SELECT state FROM removal_repos`); got != held {
+				t.Error("opened in", state, phase, "a repository that was", held)
+			}
+		}
+		stays("running", "copies", "closed")
+		stays("cancelled", "ready", "closed")
+		stays("running", "rewrite", "built")
+	})
+}
