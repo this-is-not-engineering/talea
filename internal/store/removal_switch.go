@@ -385,9 +385,18 @@ func (s *Store) RemovalWriteFile(ctx context.Context, id format.RowID) error {
 			continue
 		}
 		var old, new []byte
+		var size int // of the old content
 		switch t.kind {
 		case "content":
-			if old, err = s.contentBytes(ctx, j.pool, t.id); err == nil {
+			if slices.Contains(j.req.Erase, t.id) {
+				// It goes whole, and its bytes may be gone: the edit needs
+				// only their length.
+				err = s.db.Read.QueryRowContext(ctx, `SELECT size FROM contents WHERE pool_id=$1 AND content_id=$2`,
+					j.pool[:], t.id[:]).Scan(&size)
+			} else {
+				old, err = s.contentBytes(ctx, j.pool, t.id)
+			}
+			if err == nil {
 				new, err = s.contentBytes(ctx, j.pool, format.ID(t.replacement))
 			}
 		case "tail":
@@ -403,6 +412,8 @@ func (s *Store) RemovalWriteFile(ctx context.Context, id format.RowID) error {
 			return err
 		}
 		switch {
+		case t.kind == "content" && slices.Contains(j.req.Erase, t.id):
+			f.Edits[t.id.String()] = []edit{{Len: size, New: new}}
 		case t.kind == "content":
 			f.Edits[t.id.String()] = lineEdits(j.ns, old, new)
 		case !bytes.Equal(old, new):
@@ -1088,6 +1099,9 @@ func (v *RemovalView) Tag(ctx context.Context, id format.ID) (*GitTag, format.ID
 }
 
 // RemovedContents gives the git ids of the contents that no new copy may have.
+// A target that the mask of another target makes is not one: the new copy has
+// it as that new form. After a restore a removal can have such a pair, and its
+// copy would never pass.
 func (s *Store) RemovedContents(ctx context.Context, removal format.RowID) (out []format.GitID, err error) {
 	err = each(ctx, s.db.Read, func(rows *sql.Rows) error {
 		var git []byte
@@ -1097,7 +1111,8 @@ func (s *Store) RemovedContents(ctx context.Context, removal format.RowID) (out 
 		}
 		return err
 	}, `SELECT c.git_id FROM removal_targets t JOIN contents c ON c.pool_id=t.pool_id AND c.content_id=t.target_id
-		WHERE t.removal_id=$1 AND t.kind IN ('content','lfs')`, removal[:])
+		WHERE t.removal_id=$1 AND t.kind IN ('content','lfs') AND t.target_id NOT IN (SELECT replacement
+		FROM removal_targets WHERE removal_id=$1 AND kind='content' AND replacement IS NOT NULL AND replacement<>target_id)`, removal[:])
 	return out, err
 }
 
