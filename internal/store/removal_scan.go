@@ -177,7 +177,16 @@ func (s *Store) search(ctx context.Context, j *job, since int64) error {
 			taken[t.id] = true
 		}
 	}
-	var lost []format.ID
+	saveRequest := func(tx *sql.Tx) error {
+		b, err := json.Marshal(j.req)
+		if err != nil {
+			return err
+		}
+		// A cancel or a from since the job was read has deleted the request.
+		_, err = tx.ExecContext(ctx, `UPDATE removals SET request=$1 WHERE removal_id=$2
+			AND state IN ('blocked','running')`, b, j.id[:])
+		return err
+	}
 	for len(j.ns) > 0 {
 		batch, err := s.contentsSince(ctx, j.pool, since, after, scanStep)
 		if err != nil {
@@ -215,7 +224,16 @@ func (s *Store) search(ctx context.Context, j *job, since int64) error {
 			if c.pointerOnly {
 				kind = "lfs"
 			} else if late {
-				lost = append(lost, c.ID)
+				j.req.Erase = append(j.req.Erase, c.ID)
+				// Both at once, and before the position moves past the content.
+				if err := s.update(ctx, func(tx *sql.Tx) error {
+					if err := insertTarget(ctx, tx, j.id, j.pool, kind, c.ID); err != nil {
+						return err
+					}
+					return saveRequest(tx)
+				}); err != nil {
+					return err
+				}
 				continue
 			}
 			if err := add(kind, c.ID); err != nil {
@@ -298,7 +316,6 @@ func (s *Store) search(ctx context.Context, j *job, since int64) error {
 			return err
 		}
 	}
-	whole = append(whole, lost...)
 	for _, id := range whole {
 		if err := add("content", id); err != nil {
 			return err
@@ -306,16 +323,7 @@ func (s *Store) search(ctx context.Context, j *job, since int64) error {
 	}
 	if len(whole) > 0 {
 		j.req.Erase = append(j.req.Erase, whole...)
-		b, err := json.Marshal(j.req)
-		if err != nil {
-			return err
-		}
-		return s.update(ctx, func(tx *sql.Tx) error {
-			// A cancel or a from since the job was read has deleted the request.
-			_, err := tx.ExecContext(ctx, `UPDATE removals SET request=$1 WHERE removal_id=$2
-				AND state IN ('blocked','running')`, b, j.id[:])
-			return err
-		})
+		return s.update(ctx, saveRequest)
 	}
 	return nil
 }
