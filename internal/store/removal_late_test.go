@@ -1636,6 +1636,72 @@ func TestRestoreOfFileMaskedInThePoolThatAppLeft(t *testing.T) {
 	})
 }
 
+// ana/app, its fork ana/copy and ana/third have the same old .env. ana/third is
+// in a pool of its own since before the backup, as a split fork or as no fork.
+// Its mask, and that of the newer .env of ana/app, make the same bytes, which
+// ana/app takes whole. The old file of ana/app stays.
+func TestRestoreKeepsFileThatOnlyAPoolApartMasked(t *testing.T) {
+	for _, third := range []string{"an earlier fork", "no fork"} {
+		t.Run(third, func(t *testing.T) {
+			onDiskAndBucket(t, func(t *testing.T, s *Store, dsn string) {
+				repo := appRepo(t, s)
+				serverAdminAccount(t, s, ana)
+				_, err := visibility(t, s, "ana/app", "public")
+				must(t, err)
+				old := commit(t, s, repo, "one", map[string]string{".env": "PASSWORD=olddev"})
+				move(t, s, repo, main_, old)
+				fork := func(name string) format.RowID {
+					made, err := s.RepoFork(ctx, ana, format.RowID{}, RepoForkInput{Repo: "ana/app", To: name})
+					must(t, err)
+					return made.ID
+				}
+				// The fork leaves the pool by becoming private itself.
+				leave := func(name string) {
+					_, err := visibility(t, s, name, "private", repo.String())
+					must(t, err)
+					runJobs(t, s, "split_pool")
+					runJobs(t, s, "collect")
+				}
+				var apart format.RowID
+				if third == "an earlier fork" {
+					apart = fork("ana/third")
+					leave("ana/third")
+				} else {
+					made, err := s.RepoCreate(ctx, ana, format.RowID{}, RepoCreateInput{Repo: "ana/third"})
+					must(t, err)
+					apart = made.ID
+					move(t, s, apart, main_, commit(t, s, apart, "other", map[string]string{".env": "PASSWORD=olddev"}))
+				}
+				copied := fork("ana/copy")
+				head := commit(t, s, repo, "two", map[string]string{".env": "PASSWORD=swordfish"}, old)
+				moveAll(t, s, callOf(repo, to(main_, old, head)))
+				own := commit(t, s, copied, "own", map[string]string{"x": "opensesame"}, old)
+				moveAll(t, s, callOf(copied, to(main_, old, own)))
+				backup, err := s.Backup(ctx, dsn, filepath.Join(t.TempDir(), "backups"))
+				must(t, err)
+				leave("ana/copy")
+				for _, x := range []struct {
+					repo, find string
+					id         format.RowID
+				}{{"ana/copy", "opensesame", copied}, {"ana/third", "olddev", apart}, {"ana/app", "swordfish", repo}} {
+					onlyRow(t, s, RemovalCreateInput{Repo: x.repo, Literals: []RemovalLiteral{{Find: x.find}}}, poolID(t, s, x.id), true)
+				}
+				onlyRow(t, s, RemovalCreateInput{Repo: "ana/app", Files: []RemovalFile{{Path: ".env", Rev: head.String()}}},
+					poolID(t, s, repo), true)
+				again := restoredStore(t, s, dsn, backup)
+				ran(t, again, repo)
+				if got := fileAt(t, again, poolID(t, again, repo), old, ".env"); got != "PASSWORD=olddev" {
+					t.Errorf("the old .env is %q, and no removal of its repositories took it", got)
+				}
+				if got := fileAt(t, again, poolID(t, again, repo), head, ".env"); !strings.HasPrefix(got, "erased ") {
+					t.Errorf(".env is %q, the removals took it whole", got)
+				}
+				noFaults(t, again)
+			})
+		})
+	}
+}
+
 // The mask makes of the file the bytes of an ordinary file, which no removal
 // erased. It stays.
 func TestRestoreKeepsFileWithBytesOfMask(t *testing.T) {
