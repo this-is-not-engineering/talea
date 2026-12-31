@@ -33,11 +33,13 @@ const (
 func (s *instance) runJobs(stop context.Context, imports, removals work, copies map[string]work) {
 	var wait sync.WaitGroup
 	wait.Go(func() { s.search(stop) })
+	// The caches of this server follow a removal that another one ran.
+	wait.Go(func() { s.everyMinute(stop, "drop what a removal took", s.store.DropRemoved) })
 	for i := range jobRunners + 1 + importRunners + repackRunners {
 		kinds, run := store.StoreJobs, work(s.store.Work)
 		switch {
 		case i == jobRunners+importRunners+repackRunners:
-			kinds, run = gitcopy.RemovalKinds, removals
+			kinds, run = slices.Concat(gitcopy.RemovalKinds, gitcopy.HomeRemovalKinds), removals
 		case i >= jobRunners+importRunners:
 			kinds, run = slices.Sorted(maps.Keys(copies)), byKind(copies)
 		case i >= jobRunners:
@@ -97,6 +99,9 @@ func (s *instance) takeJob(ctx context.Context, home, anywhere []string) (*store
 	return nil, err
 }
 
+// lookEvery is a minute; a test sets it shorter.
+var lookEvery = time.Minute
+
 // everyMinute runs f at once and then once a minute, until stop ends.
 func (s *instance) everyMinute(stop context.Context, name string, f func(context.Context) error) {
 	for {
@@ -106,7 +111,7 @@ func (s *instance) everyMinute(stop context.Context, name string, f func(context
 		select {
 		case <-stop.Done():
 			return
-		case <-time.After(time.Minute):
+		case <-time.After(lookEvery):
 		}
 	}
 }

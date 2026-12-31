@@ -230,7 +230,7 @@ func TestRemovalOfHalfMadePoolThatGoes(t *testing.T) {
 					}
 				}
 				defer func() { fault.Hook = nil }()
-				must(t, s.RemovalScan(ctx, id, nil))
+				must(t, s.RemovalScan(ctx, id))
 				startNow(t, s, id)
 				// As the job does: it stops at an error and begins again.
 				for try := 0; try < 3; try++ {
@@ -504,7 +504,7 @@ func TestRestoreBeforeCollect(t *testing.T) {
 					again := restoredStore(t, s, dsn, backup)
 					if x.restart {
 						must(t, again.RemovalRestore(ctx))
-						must(t, again.RemovalScan(ctx, ids[0], nil))
+						must(t, again.RemovalScan(ctx, ids[0]))
 						must(t, again.RemovalRewrite(ctx, ids[0]))
 						must(t, again.RemovalSwitch(ctx, ids[0], nil))
 						ended(t, again, repo, ids[0])
@@ -865,7 +865,7 @@ func TestRestoreOfBackupDuringCopiesThenAnother(t *testing.T) {
 					}
 					repo, id, head := removalOf(t, s, map[string]string{"a": bucketSecret, "b": secondSecret},
 						RemovalCreateInput{Literals: []RemovalLiteral{{Find: bucketSecret}}})
-					must(t, s.RemovalScan(ctx, id, nil))
+					must(t, s.RemovalScan(ctx, id))
 					startNow(t, s, id)
 					must(t, s.RemovalRewrite(ctx, id))
 					must(t, s.RemovalWriteFile(ctx, id))
@@ -1036,7 +1036,7 @@ func TestBucketRestoreOfPurgedNewContent(t *testing.T) {
 					Literals: []RemovalLiteral{{Find: bucketSecret}}})
 				must(t, err)
 				id := made.RemovalID
-				must(t, s.RemovalScan(ctx, id, nil))
+				must(t, s.RemovalScan(ctx, id))
 				startNow(t, s, id)
 				must(t, s.RemovalRewrite(ctx, id))
 				must(t, s.RemovalWriteFile(ctx, id))

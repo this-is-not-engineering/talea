@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -23,16 +24,59 @@ import (
 	"github.com/this-is-not-engineering/talea/internal/store"
 )
 
-// removalJobs runs the jobs of removals that are due.
-func (e *served) removalJobs() {
+// removalJob takes the next job of a removal as the runner of this server does:
+// a step of a repository whose home it is, or another one. nil: none is due.
+func (e *served) removalJob() *store.Job {
 	e.t.Helper()
-	for {
-		j, err := e.s.TakeJob(bg, RemovalKinds...)
+	j, err := e.s.TakeHomeJob(bg, e.server, HomeRemovalKinds...)
+	e.must(err)
+	if j == nil {
+		j, err = e.s.TakeJob(bg, RemovalKinds...)
 		e.must(err)
-		if j == nil {
+	}
+	return j
+}
+
+// atHomes runs a phase of removal_run, and the steps that it waits for.
+func (e *served) atHomes(id format.RowID, phase func(context.Context, format.RowID, store.RemovalState) error) {
+	e.t.Helper()
+	for range 10 {
+		st, err := e.s.RemovalStateOf(bg, id)
+		e.must(err)
+		err = phase(bg, id, st)
+		if !errors.Is(err, errSteps) {
+			e.must(err)
 			return
 		}
+		for {
+			j, err := e.s.TakeHomeJob(bg, e.server, HomeRemovalKinds...)
+			e.must(err)
+			if j == nil {
+				break
+			}
+			e.must(e.s.RunJob(bg, j, e.c.Removal))
+		}
+	}
+	e.t.Fatal("the steps are not done")
+}
+
+// removalJobs runs the jobs of removals that are due. A job that waited for
+// steps that are done runs at once.
+func (e *served) removalJobs() {
+	e.t.Helper()
+	stepped := false
+	for {
+		j := e.removalJob()
+		if j == nil {
+			if !stepped {
+				return
+			}
+			stepped = false
+			e.exec(`UPDATE jobs SET run_after=0 WHERE kind='removal_run' AND attempts=0`)
+			continue
+		}
 		e.must(e.s.RunJob(bg, j, e.c.Removal))
+		stepped = stepped || j.Kind == "removal_repo"
 	}
 }
 
@@ -418,12 +462,8 @@ func TestRemovalDamagedOldCopy(t *testing.T) {
 		e.startRemoval(id)
 		// A clone works before the purge too.
 		e.must(e.s.RemovalRewrite(bg, id))
-		st, err := e.s.RemovalStateOf(bg, id)
-		e.must(err)
-		e.must(e.c.removalCopies(bg, id, st))
-		st, err = e.s.RemovalStateOf(bg, id)
-		e.must(err)
-		e.must(e.c.removalOpen(bg, id, st))
+		e.atHomes(id, e.c.removalCopies)
+		e.atHomes(id, e.c.removalOpen)
 		trimmed(t, t.TempDir(), "clone", "--quiet", e.url("ana/app"), "before-purge")
 		e.removalJobs()
 		e.removalDone(id)

@@ -17,7 +17,7 @@ import (
 // toSwitch runs the removal up to the switch, with f at its fault points.
 func toSwitch(t *testing.T, s *Store, id format.RowID, f func(point string)) {
 	t.Helper()
-	must(t, s.RemovalScan(ctx, id, nil))
+	must(t, s.RemovalScan(ctx, id))
 	startNow(t, s, id)
 	must(t, s.RemovalRewrite(ctx, id))
 	fault.Hook = f
@@ -138,12 +138,8 @@ func TestRemovalWriterToOpenFork(t *testing.T) {
 				made, err := s.RemovalCreate(ctx, ana, in)
 				must(t, err)
 				id := made.RemovalID
-				must(t, s.RemovalScan(ctx, id, func(open []format.RowID, _ []format.GitID) error {
-					for _, repo := range open {
-						must(t, s.RemovalOpenClean(ctx, id, repo))
-					}
-					return nil
-				}))
+				must(t, s.RemovalScan(ctx, id))
+				openClean(t, s, id)
 				startNow(t, s, id)
 				must(t, s.RemovalRewrite(ctx, id))
 
@@ -288,7 +284,7 @@ func TestBucketRemovalReadsAtOnce(t *testing.T) {
 				t.Error(what, "took", took)
 			}
 		}
-		within("the scan", 15*time.Second, func() { must(t, s.RemovalScan(ctx, id, nil)) })
+		within("the scan", 15*time.Second, func() { must(t, s.RemovalScan(ctx, id)) })
 		if n := fake.Requests("GET", "contents/"); n < many {
 			t.Fatal("the scan read from the bucket", n, "times")
 		}

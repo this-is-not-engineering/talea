@@ -32,12 +32,16 @@ type Store struct {
 
 	durable sync.Map // directories whose own entry is on disk
 
-	mu        sync.Mutex // guards the two below
+	mu        sync.Mutex // guards the three below, and sending
 	trees     map[treeKey]*format.Node
 	treeBytes int
+	treeDrops int               // how often the trees were emptied
 	sending   map[*serving]bool // guarded by mu
 
 	events hub // the calls that wait for events
+
+	// The removal numbers that DropRemoved saw; only it uses them.
+	removalsSeen map[format.RowID]int64
 }
 
 // New gives the store of a migrated database. Content files go below dataDir,

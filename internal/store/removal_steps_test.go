@@ -1,0 +1,228 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/this-is-not-engineering/talea/internal/fault"
+	"github.com/this-is-not-engineering/talea/internal/format"
+	"github.com/this-is-not-engineering/talea/internal/taltest"
+)
+
+// cacheFiles counts the files of the content cache.
+func cacheFiles(t *testing.T, s *Store) (n int) {
+	t.Helper()
+	filepath.WalkDir(filepath.Join(s.dir, "cache", "contents"), func(_ string, e fs.DirEntry, err error) error {
+		if err == nil && !e.IsDir() {
+			n++
+		}
+		return nil
+	})
+	return n
+}
+
+// fillCache reads each content of the pool.
+func fillCache(t *testing.T, s *Store, pool format.RowID) {
+	t.Helper()
+	list, err := s.contentsSince(ctx, pool, 0, nil, 100)
+	must(t, err)
+	for _, c := range list {
+		r, err := s.open(ctx, &c.Content)
+		must(t, err)
+		must(t, r.Close())
+	}
+}
+
+func poolOfRemoval(t *testing.T, s *Store, id format.RowID) format.RowID {
+	t.Helper()
+	return format.RowID(one[[]byte](t, s, `SELECT pool_id FROM removals WHERE removal_id=$1`, id[:]))
+}
+
+// The scan reads past the cache, and a server drops what a removal that another
+// one ran has taken: by the new removal number of a repository.
+func TestRemovalDropRemoved(t *testing.T) {
+	eachBucket(t, func(t *testing.T, s *Store, _ *taltest.S3) {
+		repo, id, _ := removalOf(t, s, map[string]string{"s": "S=" + shortSecret, "clean": "clean"}, theText)
+		pool := poolOfRemoval(t, s, id)
+		before := cacheFiles(t, s)
+		must(t, s.RemovalScan(ctx, id))
+		if n := cacheFiles(t, s); n != before {
+			t.Error("the scan filled the cache:", before, n)
+		}
+		fillCache(t, s, pool)
+		gone := filepath.Join(s.dir, "cache", "contents", format.RowID{7}.String())
+		must(t, os.MkdirAll(gone, 0o700))
+		full := cacheFiles(t, s)
+		must(t, s.DropRemoved(ctx))
+		if n := cacheFiles(t, s); n != full || full == 0 {
+			t.Error("without a removal:", full, n)
+		}
+		if _, err := os.Stat(gone); !os.IsNotExist(err) {
+			t.Error("the files of a pool that is gone stay")
+		}
+		for no := range 2 {
+			fillCache(t, s, pool)
+			exec(t, s, `UPDATE repos SET removal_no=$1 WHERE repo_id=$2`, no+1, repo[:])
+			must(t, s.DropRemoved(ctx))
+			if n := cacheFiles(t, s); n != 0 {
+				t.Error("after removal", no+1, n, "files stay")
+			}
+			fillCache(t, s, pool)
+			must(t, s.DropRemoved(ctx))
+			if cacheFiles(t, s) == 0 {
+				t.Error("a number that was seen empties the cache again")
+			}
+		}
+	})
+}
+
+// A repository that opens before the switch loses the snapshots of its copy,
+// which can hold what a repack has pruned since.
+func TestRemovalCleanDropsSnapshots(t *testing.T) {
+	eachBucket(t, func(t *testing.T, s *Store, _ *taltest.S3) {
+		f := newForks(t, s)
+		serverAdminAccount(t, s, ana)
+		made, err := s.RemovalCreate(ctx, ana, RemovalCreateInput{Repo: "ana/app",
+			Literals: []RemovalLiteral{{Find: "leaked-and-in-no-content-at-all"}}})
+		must(t, err)
+		id := made.RemovalID
+		for i, repo := range []format.RowID{f.app, f.copy} {
+			snapshot := format.RowID{byte(i + 1)}
+			exec(t, s, `INSERT INTO snapshots (snapshot_id, repo_id, pool_id, kind, epoch, event_no, removal_no, files, bytes, created_at)
+				SELECT $1, repo_id, pool_id, 'copy', 1, 0, 0, '{"files":[],"tips":[]}', 0, 0 FROM repos WHERE repo_id=$2`,
+				snapshot[:], repo[:])
+		}
+		exec(t, s, `DELETE FROM jobs WHERE kind='snapshot'`)
+		must(t, s.RemovalScan(ctx, id))
+		must(t, s.RemovalOpenClean(ctx, id, f.app))
+		if n := one[int](t, s, `SELECT count(*) FROM snapshots WHERE repo_id=$1`, f.app[:]); n != 0 {
+			t.Error(n, "snapshots of the opened one stay")
+		}
+		if n := one[int](t, s, `SELECT count(*) FROM snapshots WHERE repo_id=$1`, f.copy[:]); n != 1 {
+			t.Error("the closed one has", n)
+		}
+		if n := one[int](t, s, `SELECT count(*) FROM jobs WHERE kind='snapshot' AND repo_id=$1`, f.app[:]); n != 1 {
+			t.Error("jobs snapshot:", n)
+		}
+	})
+}
+
+// A worker that lost its job while it searched writes no row of the removal.
+func TestRemovalRewriteWithoutLease(t *testing.T) {
+	eachStore(t, func(t *testing.T, s *Store) {
+		_, id, _ := removalOf(t, s, map[string]string{"s": "S=" + shortSecret}, theText)
+		must(t, s.RemovalScan(ctx, id))
+		startNow(t, s, id)
+		position := one[[]byte](t, s, `SELECT position FROM removals WHERE removal_id=$1`, id[:])
+		fault.Hook = func(point string) {
+			if point == "removal.searched" {
+				exec(t, s, `UPDATE jobs SET lease_until=0 WHERE kind='removal_run'`)
+			}
+		}
+		defer func() { fault.Hook = nil }()
+		var got error
+		must(t, s.RunJob(ctx, take(t, s, "removal_run"), func(working context.Context, _ *Job) (time.Duration, error) {
+			got = s.RemovalRewrite(working, id)
+			return Once, nil
+		}))
+		if got == nil || !strings.Contains(got.Error(), errLease.Error()) {
+			t.Error("rewrite:", got)
+		}
+		if n := one[int](t, s, `SELECT count(*) FROM removal_rewrites`); n != 0 {
+			t.Error(n, "rows were written")
+		}
+		if now := one[[]byte](t, s, `SELECT position FROM removals WHERE removal_id=$1`, id[:]); string(now) != string(position) {
+			t.Errorf("the position moved: %s", now)
+		}
+		if phase := one[string](t, s, `SELECT phase FROM removals WHERE removal_id=$1`, id[:]); phase != "rewrite" {
+			t.Error("phase", phase)
+		}
+	})
+}
+
+// The view from the rows writes nothing: what came after the last round and has
+// no new form is not in it.
+func TestRemovalViewOf(t *testing.T) {
+	eachStore(t, func(t *testing.T, s *Store) {
+		repo, id, tip := removalOf(t, s, map[string]string{"s": "S=" + shortSecret}, theText)
+		must(t, s.RemovalScan(ctx, id))
+		startNow(t, s, id)
+		must(t, s.RemovalRewrite(ctx, id))
+		later := commit(t, s, repo, "later", map[string]string{"t": "1"}, tip)
+		gitOf := func(c format.ID) format.GitID {
+			return format.GitID(one[[]byte](t, s, `SELECT git_id FROM changesets WHERE changeset_id=$1`, c[:]))
+		}
+		rows := one[int](t, s, `SELECT count(*) FROM removal_rewrites`)
+		view, err := s.RemovalViewOf(ctx, id)
+		must(t, err)
+		if to, ok := view.Map(gitOf(tip)); !ok || to == gitOf(tip) {
+			t.Error("the rewritten one:", to, ok)
+		}
+		if _, ok := view.Map(gitOf(later)); ok {
+			t.Error("the view knows what was not searched")
+		}
+		if n := one[int](t, s, `SELECT count(*) FROM removal_rewrites`); n != rows {
+			t.Error("the view wrote:", n-rows)
+		}
+	})
+}
+
+// The new base of a running removal stays without a row.
+func TestRemovalBaseStays(t *testing.T) {
+	eachStore(t, func(t *testing.T, s *Store) {
+		_, id, _ := removalOf(t, s, map[string]string{"s": "S=" + shortSecret}, theText)
+		must(t, s.RemovalScan(ctx, id))
+		startNow(t, s, id)
+		base := format.RowID{6}
+		_, err := s.RemovalBase(ctx, id, &NewBase{ID: base})
+		must(t, err)
+		bases, err := s.Bases(ctx)
+		must(t, err)
+		if !bases[base] {
+			t.Error("the base of a running removal is not kept")
+		}
+		exec(t, s, `UPDATE removals SET state='done'`)
+		if bases, err = s.Bases(ctx); err != nil || bases[base] {
+			t.Error("after the removal:", bases[base], err)
+		}
+	})
+}
+
+// A repository without a home gets no step. A step that nobody takes shows in
+// removal_get.
+func TestRemovalStepsWait(t *testing.T) {
+	eachStore(t, func(t *testing.T, s *Store) {
+		repo, id, _ := removalOf(t, s, map[string]string{"s": "S=" + shortSecret}, theText)
+		must(t, s.RemovalScan(ctx, id))
+		startNow(t, s, id)
+		must(t, s.AddRemovalSteps(ctx, id, "copy", []format.RowID{repo, {8}}))
+		left, err := s.RemovalStepsLeft(ctx, id)
+		must(t, err)
+		if left != 1 {
+			t.Fatal("steps:", left)
+		}
+		got, err := s.RemovalGet(ctx, ana, RemovalRef{id})
+		must(t, err)
+		if got.LastError != "" {
+			t.Error("at once:", got.LastError)
+		}
+		exec(t, s, `UPDATE jobs SET run_after=1 WHERE kind='removal_repo'`)
+		_, err = s.RemovalStepsLeft(ctx, id)
+		must(t, err)
+		got, err = s.RemovalGet(ctx, ana, RemovalRef{id})
+		must(t, err)
+		if !strings.Contains(got.LastError, "no server has taken") {
+			t.Error("after long:", got.LastError)
+		}
+		must(t, s.inTx(func(tx *sql.Tx) error { return dropSteps(ctx, tx, id) }))
+		if left, err = s.RemovalStepsLeft(ctx, id); err != nil || left != 0 {
+			t.Error("left:", left, err)
+		}
+	})
+}

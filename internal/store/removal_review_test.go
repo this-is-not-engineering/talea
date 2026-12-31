@@ -2,6 +2,7 @@ package store
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
@@ -63,15 +64,23 @@ func TestRemovalScanAgain(t *testing.T) {
 			must(t, json.Unmarshal(one[[]byte](t, s, `SELECT position FROM removals WHERE removal_id=$1`, id[:]), &p))
 			return p.Since
 		}
-		crash := errors.New("crash")
-		if err := s.RemovalScan(ctx, id, func([]format.RowID, []format.GitID) error { return crash }); !errors.Is(err, crash) {
+		// The job dies after its first batch.
+		dies, die := context.WithCancel(ctx)
+		fault.Hook = func(point string) {
+			if point == "removal.scan" {
+				die()
+			}
+		}
+		defer func() { fault.Hook = nil }()
+		if err := s.RemovalScan(dies, id); !errors.Is(err, context.Canceled) {
 			t.Fatal(err)
 		}
+		fault.Hook = nil
 		first := since()
 		for i := range 8 {
 			commit(t, s, repo, fmt.Sprint("later ", i), map[string]string{"s": fmt.Sprint(i, " ", shortSecret)})
 		}
-		must(t, s.RemovalScan(ctx, id, nil))
+		must(t, s.RemovalScan(ctx, id))
 		if n := one[int](t, s, `SELECT count(*) FROM removal_targets WHERE removal_id=$1 AND kind='content'`, id[:]); n != 9 {
 			t.Errorf("%d of 9 contents are targets", n)
 		}
@@ -96,7 +105,7 @@ func TestRemovalCancelDuringScan(t *testing.T) {
 			}
 		}
 		defer func() { fault.Hook = nil }()
-		must(t, s.RemovalScan(ctx, id, nil))
+		must(t, s.RemovalScan(ctx, id))
 		if !done {
 			t.Fatal("the point was not reached")
 		}
@@ -163,7 +172,7 @@ func TestRemovalLateContent(t *testing.T) {
 	eachStore(t, func(t *testing.T, s *Store) {
 		repo, id, _ := removalOf(t, s, map[string]string{"s": "S=" + shortSecret}, theText)
 		other := commit(t, s, repo, "not affected", map[string]string{"o": "o"})
-		must(t, s.RemovalScan(ctx, id, nil))
+		must(t, s.RemovalScan(ctx, id))
 		startNow(t, s, id)
 		must(t, s.RemovalRewrite(ctx, id))
 		done := false
@@ -194,7 +203,7 @@ func TestRemovalLatePathAcrossNames(t *testing.T) {
 		repo, id, _ := removalOf(t, s, map[string]string{"s": "S=" + across},
 			RemovalCreateInput{Literals: []RemovalLiteral{{Find: across}}})
 		other := commit(t, s, repo, "not affected", map[string]string{"o": "o"})
-		must(t, s.RemovalScan(ctx, id, nil))
+		must(t, s.RemovalScan(ctx, id))
 		startNow(t, s, id)
 		must(t, s.RemovalRewrite(ctx, id))
 		done := false
@@ -222,12 +231,8 @@ func TestRemovalEndsFollowOfOpenFork(t *testing.T) {
 		exec(t, s, `UPDATE repos SET mode='following' WHERE repo_id=$1`, f.copy[:])
 		made, err := s.RemovalCreate(ctx, ana, RemovalCreateInput{Repo: "ana/app", Literals: theText.Literals})
 		must(t, err)
-		must(t, s.RemovalScan(ctx, made.RemovalID, func(clean []format.RowID, _ []format.GitID) error {
-			for _, repo := range clean {
-				must(t, s.RemovalOpenClean(ctx, made.RemovalID, repo))
-			}
-			return nil
-		}))
+		must(t, s.RemovalScan(ctx, made.RemovalID))
+		openClean(t, s, made.RemovalID)
 		startNow(t, s, made.RemovalID)
 		if mode := one[string](t, s, `SELECT mode FROM repos WHERE repo_id=$1`, f.copy[:]); mode != "normal" {
 			t.Error("mode", mode)
@@ -337,7 +342,7 @@ func TestRemovalSearchBeforeTransaction(t *testing.T) {
 // atSwitch runs the removal up to the switch. late runs after its last round.
 func atSwitch(t *testing.T, s *Store, id format.RowID, late func()) {
 	t.Helper()
-	must(t, s.RemovalScan(ctx, id, nil))
+	must(t, s.RemovalScan(ctx, id))
 	startNow(t, s, id)
 	must(t, s.RemovalRewrite(ctx, id))
 	done := false
@@ -419,7 +424,7 @@ func TestRemovalLateVersionOfPath(t *testing.T) {
 func TestRemovalWarnsOfEmptyContent(t *testing.T) {
 	eachStore(t, func(t *testing.T, s *Store) {
 		_, id, _ := removalOf(t, s, map[string]string{"env": ""}, RemovalCreateInput{Files: []RemovalFile{{Path: "env"}}})
-		must(t, s.RemovalScan(ctx, id, nil))
+		must(t, s.RemovalScan(ctx, id))
 		got, err := s.RemovalGet(ctx, ana, RemovalRef{id})
 		must(t, err)
 		if got.Plan == nil || !slices.ContainsFunc(got.Plan.Warnings, func(w string) bool { return strings.Contains(w, "empty") }) {
@@ -454,7 +459,7 @@ func TestRemovalDraftAtErasedPath(t *testing.T) {
 	eachStore(t, func(t *testing.T, s *Store) {
 		repo, id, tip := removalOf(t, s, map[string]string{"env": "K=1", "LICENSE": "MIT"},
 			RemovalCreateInput{Files: []RemovalFile{{Path: "env"}}})
-		must(t, s.RemovalScan(ctx, id, nil))
+		must(t, s.RemovalScan(ctx, id))
 		commit(t, s, repo, "copy", map[string]string{"env": "MIT"}, tip)
 		commit(t, s, repo, "emptied", map[string]string{"env": ""}, tip)
 		startNow(t, s, id)
@@ -473,7 +478,7 @@ func TestRemovalMaskEqualsErased(t *testing.T) {
 		in := theText
 		in.Files = []RemovalFile{{Path: "env"}}
 		_, id, _ := removalOf(t, s, map[string]string{"env": "K=***REMOVED***", "s": "K=" + shortSecret}, in)
-		must(t, s.RemovalScan(ctx, id, nil))
+		must(t, s.RemovalScan(ctx, id))
 		startNow(t, s, id)
 		must(t, s.RemovalRewrite(ctx, id))
 		must(t, s.RemovalSwitch(ctx, id, nil))
@@ -507,7 +512,7 @@ func TestRemovalViewLeavesUnsearched(t *testing.T) {
 	eachStore(t, func(t *testing.T, s *Store) {
 		repo, id, _ := removalOf(t, s, map[string]string{"s": "S=" + shortSecret}, theText)
 		other := commit(t, s, repo, "not affected", map[string]string{"o": "o"})
-		must(t, s.RemovalScan(ctx, id, nil))
+		must(t, s.RemovalScan(ctx, id))
 		startNow(t, s, id)
 		must(t, s.RemovalRewrite(ctx, id))
 		var late format.ID
@@ -567,7 +572,7 @@ func TestRemovalKeepsDrafts(t *testing.T) {
 	eachStore(t, func(t *testing.T, s *Store) {
 		repo, id, _ := removalOf(t, s, map[string]string{"s": "S=" + shortSecret}, theText)
 		draft := commit(t, s, repo, "draft", map[string]string{"d": "d " + shortSecret})
-		must(t, s.RemovalScan(ctx, id, nil))
+		must(t, s.RemovalScan(ctx, id))
 		drafts := func() int {
 			t.Helper()
 			return one[int](t, s, `SELECT count(*) FROM drafts WHERE changeset_id=$1`, draft[:])

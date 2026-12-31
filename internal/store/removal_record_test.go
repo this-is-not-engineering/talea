@@ -287,7 +287,7 @@ func TestRestoreStoppedInScan(t *testing.T) {
 		}, `SELECT request FROM removals WHERE state='running'`))
 		ids, err := rowIDs(ctx, again.db.Read, `SELECT removal_id FROM removals WHERE state='running' ORDER BY started_at, removal_id`)
 		must(t, err)
-		must(t, again.RemovalScan(ctx, ids[0], nil))
+		must(t, again.RemovalScan(ctx, ids[0]))
 		must(t, again.RemovalRewrite(ctx, ids[0]))
 		must(t, again.RemovalSwitch(ctx, ids[0], nil))
 		ended(t, again, repo, ids[0])
@@ -302,7 +302,7 @@ func TestRestoreStoppedInScan(t *testing.T) {
 				fault.Hook = nil
 				stopped = recover() != nil
 			}()
-			_ = again.RemovalScan(ctx, ids[1], nil)
+			_ = again.RemovalScan(ctx, ids[1])
 		}()
 		if !stopped {
 			t.Fatal("the scan passed no fault point")
@@ -323,7 +323,7 @@ func TestRestoreOfBackupDuringCopies(t *testing.T) {
 		inBucket(t, s)
 		repo, id, head := removalOf(t, s, map[string]string{"a": bucketSecret}, RemovalCreateInput{
 			Literals: []RemovalLiteral{{Find: bucketSecret}}})
-		must(t, s.RemovalScan(ctx, id, nil))
+		must(t, s.RemovalScan(ctx, id))
 		startNow(t, s, id)
 		must(t, s.RemovalRewrite(ctx, id))
 		must(t, s.RemovalWriteFile(ctx, id))
