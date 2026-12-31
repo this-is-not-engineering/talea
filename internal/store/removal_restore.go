@@ -356,6 +356,9 @@ func (s *Store) restore(ctx context.Context, records []RemovalRecord, i int) err
 			"removal_run "+f.RemovalID.String()); err != nil {
 			return err
 		}
+		if err := dropSteps(ctx, tx, f.RemovalID); err != nil {
+			return err
+		}
 		return s.addRemovalJob(ctx, tx, "removal_scan", f.RemovalID, 0)
 	})
 }

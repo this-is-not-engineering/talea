@@ -247,11 +247,12 @@ func (s *Store) DropBase(ctx context.Context, id format.RowID) error {
 	})
 }
 
-// Bases lists the bases that have a row.
+// Bases lists the bases that stay: those with a row, and the new one of each
+// running removal, which gets its row at the switch.
 func (s *Store) Bases(ctx context.Context) (out map[format.RowID]bool, err error) {
 	err = s.view(ctx, func(tx *sql.Tx) error {
 		out = map[format.RowID]bool{}
-		return each(ctx, tx, func(rows *sql.Rows) error {
+		err := each(ctx, tx, func(rows *sql.Rows) error {
 			var id []byte
 			err := rows.Scan(&id)
 			if err == nil {
@@ -259,6 +260,21 @@ func (s *Store) Bases(ctx context.Context) (out map[format.RowID]bool, err error
 			}
 			return err
 		}, `SELECT snapshot_id FROM snapshots WHERE kind='base'`)
+		if err != nil {
+			return err
+		}
+		return each(ctx, tx, func(rows *sql.Rows) error {
+			var position []byte
+			var p progress
+			err := rows.Scan(&position)
+			if err == nil {
+				err = json.Unmarshal(position, &p)
+			}
+			if err == nil && p.Base != nil {
+				out[p.Base.ID] = true
+			}
+			return err
+		}, `SELECT position FROM removals WHERE state='running' AND position IS NOT NULL`)
 	})
 	return out, err
 }

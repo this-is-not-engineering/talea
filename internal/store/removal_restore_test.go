@@ -54,11 +54,11 @@ func ran(t *testing.T, s *Store, repo format.RowID) {
 	ids, err := rowIDs(ctx, s.db.Read, `SELECT removal_id FROM removals WHERE state='running' ORDER BY started_at, removal_id`)
 	must(t, err)
 	for i, id := range ids {
-		must(t, s.RemovalScan(ctx, id, nil))
+		must(t, s.RemovalScan(ctx, id))
 		// The next one of the pool waits, also after the scan has started this one.
 		if i+1 < len(ids) && one[bool](t, s, `SELECT a.pool_id=b.pool_id FROM removals a, removals b
 			WHERE a.removal_id=$1 AND b.removal_id=$2`, id[:], ids[i+1][:]) {
-			if err := s.RemovalScan(ctx, ids[i+1], nil); !errors.Is(err, ErrEarlier) {
+			if err := s.RemovalScan(ctx, ids[i+1]); !errors.Is(err, ErrEarlier) {
 				t.Fatal("the later removal does not wait:", err)
 			}
 		}

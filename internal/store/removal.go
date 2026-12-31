@@ -814,10 +814,11 @@ func (s *Store) removalEvent(ctx context.Context, tx *sql.Tx, repo format.RowID,
 // RemovalWork is the payload of the jobs removal_scan and removal_run.
 type RemovalWork struct {
 	Removal format.RowID `json:"removal_id"`
+	Step    string       `json:"step,omitempty"` // of a job removal_repo
 }
 
 func (s *Store) addRemovalJob(ctx context.Context, tx *sql.Tx, kind string, removal format.RowID, after int64) error {
-	return s.AddJob(ctx, tx, kind+" "+removal.String(), kind, format.RowID{}, RemovalWork{removal}, time.Duration(after)*time.Microsecond)
+	return s.AddJob(ctx, tx, kind+" "+removal.String(), kind, format.RowID{}, RemovalWork{Removal: removal}, time.Duration(after)*time.Microsecond)
 }
 
 // cancel gives back the modes and forgets the block list.

@@ -558,9 +558,8 @@ func (e *served) removed(name, text string, during ...func()) {
 			if out.State == until || out.Phase == until {
 				return out
 			}
-			e.exec(`UPDATE jobs SET run_after=0, lease_until=0 WHERE kind IN ('removal_scan','removal_run')`)
-			j, err := e.s.TakeJob(bg, RemovalKinds...)
-			e.must(err)
+			e.exec(`UPDATE jobs SET run_after=0, lease_until=0 WHERE kind IN ('removal_scan','removal_run','removal_repo')`)
+			j := e.removalJob()
 			if j == nil {
 				e.t.Fatalf("no job of a removal: %+v", out.Removal)
 			}

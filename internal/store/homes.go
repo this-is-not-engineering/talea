@@ -21,7 +21,7 @@ var ErrNotHome = fmt.Errorf("%w: this server is not the home of the repository",
 
 // HomeJobs are the kinds of job that touch a git copy: only the home of their
 // repository takes them.
-var HomeJobs = []string{"import", "follow", "follow_switch", "mirror", "snapshot", "repack", "base", "git_copy", "unborrow"}
+var HomeJobs = []string{"import", "follow", "follow_switch", "mirror", "snapshot", "repack", "base", "git_copy", "unborrow", "removal_repo"}
 
 // Home is the home of a repository, as the rows say.
 type Home struct {

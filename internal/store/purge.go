@@ -146,7 +146,7 @@ func (s *Store) purgeLast(ctx context.Context, tx *sql.Tx, repo, pool format.Row
 	// for ever.
 	for _, del := range []string{
 		`DELETE FROM jobs WHERE repo_id=$1 AND kind IN ('import','follow','follow_switch','mirror','snapshot',
-			'repack','base','unborrow','git_copy','purge_repo')`,
+			'repack','base','unborrow','git_copy','purge_repo','removal_repo')`,
 		`DELETE FROM refs WHERE repo_id=$1`,
 		`DELETE FROM reached WHERE repo_id=$1`,
 		`DELETE FROM drafts WHERE repo_id=$1`,
