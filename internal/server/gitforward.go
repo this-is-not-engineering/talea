@@ -75,7 +75,9 @@ func (s *instance) toHome(ctx context.Context, call string, repo format.RowID,
 			err = here()
 		}
 		broken := errors.Is(err, errNoAnswer)
-		if !broken && !errors.Is(err, store.ErrNotHome) {
+		// A run that was cut as the home was lost has read the client, and may
+		// have moved refs: once more it would answer for its own move.
+		if !broken && (!errors.Is(err, store.ErrNotHome) || errors.Is(err, gitcopy.ErrCut)) {
 			return err
 		}
 		if try < tries {

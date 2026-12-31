@@ -7,6 +7,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -166,5 +169,57 @@ func TestPanicInAHookCall(t *testing.T) {
 			t.Error("the push did not fail:", done.Load(), string(out))
 		}
 		taltest.Git(t, work, "push", "--quiet", e.url("ana/shop"), "HEAD:refs/heads/main")
+	})
+}
+
+// again sends each push twice and answers with the second, as libcurl does when
+// the first connection ends before an answer.
+type again struct{}
+
+func (again) RoundTrip(r *http.Request) (*http.Response, error) {
+	if !strings.HasSuffix(r.URL.Path, "/git-receive-pack") {
+		return http.DefaultTransport.RoundTrip(r)
+	}
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		return nil, err
+	}
+	for i := 0; ; i++ {
+		send := r.Clone(r.Context())
+		send.Body = io.NopCloser(bytes.NewReader(body))
+		res, err := http.DefaultTransport.RoundTrip(send)
+		if err != nil || i == 1 {
+			return res, err
+		}
+		_, err = io.Copy(io.Discard, res.Body)
+		res.Body.Close()
+		if err != nil {
+			return nil, err
+		}
+	}
+}
+
+func TestPushSentAgain(t *testing.T) {
+	eachServed(t, func(t *testing.T, e *served) {
+		e.must(e.c.Hooks())
+		e.repo("ana/shop")
+		web, err := url.Parse(e.web.URL)
+		e.must(err)
+		proxy := httputil.NewSingleHostReverseProxy(web)
+		proxy.Transport = again{}
+		twice := httptest.NewServer(proxy)
+		defer twice.Close()
+		to := strings.Replace(e.url("ana/shop"), web.Host, strings.TrimPrefix(twice.URL, "http://"), 1)
+		work := t.TempDir()
+		taltest.Git(t, work, "init", "--quiet", "-b", "main")
+		taltest.Git(t, work, "commit", "--quiet", "--allow-empty", "-m", "one")
+		taltest.Git(t, work, "push", "--quiet", to, "main", "main:refs/heads/side")
+		taltest.Git(t, work, "commit", "--quiet", "--allow-empty", "-m", "two")
+		taltest.Git(t, work, "push", "--quiet", "--atomic", to, "main", ":refs/heads/side")
+		var moves int
+		e.must(e.d.Read.QueryRowContext(bg, `SELECT count(*) FROM ref_moves`).Scan(&moves))
+		if moves != 4 {
+			t.Error("moves", moves)
+		}
 	})
 }

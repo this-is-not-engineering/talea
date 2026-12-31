@@ -119,6 +119,12 @@ func (c *Copies) movePushed(ctx context.Context, run *pushRun, atomic bool, refs
 			continue
 		}
 		cur, ok := now[p.Ref]
+		// The push may be a second one of the same: libcurl sends a request again
+		// if the connection ends before an answer, also after the refs moved, as
+		// when this server or another lost the home. What is done stays done.
+		if isZero(p.New) && !ok || ok && cur.Git.String() == p.New {
+			continue
+		}
 		if isZero(p.Old) == ok || ok && cur.Git.String() != p.Old {
 			p.result.Refusal = "fetch first"
 			continue

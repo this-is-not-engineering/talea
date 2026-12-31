@@ -55,8 +55,6 @@ func serveChild(config string) {
 	}
 	cfg, err := Load(config)
 	if err == nil {
-		// Load refuses it until several servers are complete.
-		cfg.InternalAddr = os.Getenv("TAL_TEST_INTERNAL")
 		err = Run(context.Background(), cfg, log, nil)
 	}
 	log.Error("the server ended", "cause", err)
@@ -169,9 +167,10 @@ func newCluster(t *testing.T, w world, n int, database, more string) *cluster {
 				return os.WriteFile(filepath.Join(dir, path), b, 0o600)
 			}))
 		}
+		internal := freePorts(t)
 		public := freePorts(t)
 		b, err := json.Marshal(map[string]any{"data_dir": dir, "public_url": "https://tal.example", "http_addr": public,
-			"metrics_addr": "", "database": database, "contents": json.RawMessage(bucket)})
+			"metrics_addr": "", "database": database, "internal_addr": internal, "contents": json.RawMessage(bucket)})
 		must(t, err)
 		if more != "" {
 			b = []byte("{" + more + "," + string(b[1:]))
@@ -180,7 +179,7 @@ func newCluster(t *testing.T, w world, n int, database, more string) *cluster {
 		must(t, os.WriteFile(config, b, 0o600))
 		log, err := os.Create(filepath.Join(t.TempDir(), "server.log"))
 		must(t, err)
-		c.nodes = append(c.nodes, &node{config: config, url: "http://" + public, internal: freePorts(t), dir: dir, log: log})
+		c.nodes = append(c.nodes, &node{config: config, url: "http://" + public, internal: internal, dir: dir, log: log})
 	}
 	t.Cleanup(func() {
 		for i, n := range c.nodes {
@@ -199,7 +198,7 @@ func (c *cluster) start(i int) {
 	c.t.Helper()
 	n := c.nodes[i]
 	n.cmd = exec.Command(os.Args[0])
-	n.cmd.Env = append(append(os.Environ(), "TAL_TEST_SERVE="+n.config, "TAL_TEST_INTERNAL="+n.internal), n.env...)
+	n.cmd.Env = append(append(os.Environ(), "TAL_TEST_SERVE="+n.config), n.env...)
 	n.cmd.Stdout, n.cmd.Stderr = n.log, n.log
 	_, err := n.cmd.StdinPipe()
 	must(c.t, err)
