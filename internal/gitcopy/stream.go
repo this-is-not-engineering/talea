@@ -107,9 +107,15 @@ func (h *HTTPStream) Read(p []byte) (int, error) {
 // Drain reads and drops what is left of the body, so that the client gets the
 // answer and not a broken pipe.
 func (h *HTTPStream) Drain() {
-	h.rc.SetReadDeadline(time.Now().Add(dropTime)) // a read that waits ends too
-	h.reading.Lock()
+	if !h.reading.TryLock() {
+		h.rc.SetReadDeadline(time.Now().Add(dropTime)) // the read that waits ends too
+		h.reading.Lock()
+	}
 	h.next, h.usual = 0, dropTime
+	if h.failed != nil {
+		// Or net/http waits for the rest of a body that has already failed.
+		h.rc.SetReadDeadline(time.Now())
+	}
 	h.reading.Unlock()
 	var buf [32 << 10]byte
 	for until := time.Now().Add(dropTime); time.Now().Before(until); {
