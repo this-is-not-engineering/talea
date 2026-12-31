@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io/fs"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -1199,22 +1200,44 @@ func TestBucketRestoreKeepsFilesOfSplit(t *testing.T) {
 // runs again takes it whole and ends.
 func TestBucketRestoreOfLateFile(t *testing.T) {
 	quick(t)
+	both := RemovalCreateInput{Literals: []RemovalLiteral{{Find: shortSecret}}, Files: []RemovalFile{{Path: ".env"}}}
 	for name, x := range map[string]struct {
 		in     RemovalCreateInput
 		object bool
 		crash  bool // the step of the scan that runs again fails after its position, and is tried again
+		early  bool // the bytes came before the removal, and only its path takes the file
+		after  bool // the file comes after the backup
+		draft  bool // a draft also has the bytes, until after the backup
 	}{
-		"path":             {in: RemovalCreateInput{Files: []RemovalFile{{Path: ".env"}}}},
-		"literal":          {in: RemovalCreateInput{Literals: []RemovalLiteral{{Find: shortSecret}}}},
-		"literal, LFS":     {in: RemovalCreateInput{Literals: []RemovalLiteral{{Find: shortSecret}}}, object: true},
-		"literal, a crash": {in: RemovalCreateInput{Literals: []RemovalLiteral{{Find: shortSecret}}}, crash: true},
+		"path":                              {in: RemovalCreateInput{Files: []RemovalFile{{Path: ".env"}}}},
+		"literal":                           {in: RemovalCreateInput{Literals: []RemovalLiteral{{Find: shortSecret}}}},
+		"literal, LFS":                      {in: RemovalCreateInput{Literals: []RemovalLiteral{{Find: shortSecret}}}, object: true},
+		"literal, a crash":                  {in: RemovalCreateInput{Literals: []RemovalLiteral{{Find: shortSecret}}}, crash: true},
+		"an older upload":                   {in: both, early: true},
+		"an older upload, after the backup": {in: both, early: true, after: true},
+		"an older upload, also in a draft":  {in: both, early: true, after: true, draft: true},
 	} {
 		for _, phase := range []string{"rewrite", "copies"} {
+			// The job collect waits for a running removal, so only one that runs again
+			// meets this.
+			if x.draft && phase == "copies" {
+				continue
+			}
 			t.Run(name+", "+phase, func(t *testing.T) {
 				eachBackup(t, func(t *testing.T, s *Store, dsn string) {
 					inBucket(t, s)
 					app, copied, shared := forkedApp(t, s, "one")
 					x.in.Repo = "ana/app"
+					bytes := "key=" + shortSecret
+					if x.early {
+						bytes = "a template"
+					}
+					if x.early && !x.draft {
+						uploaded(t, s, copied, bytes)
+					}
+					if x.draft {
+						commit(t, s, copied, "draft", map[string]string{"notes": bytes}, shared)
+					}
 					made, err := s.RemovalCreate(ctx, ana, x.in)
 					must(t, err)
 					id := made.RemovalID
@@ -1222,16 +1245,29 @@ func TestBucketRestoreOfLateFile(t *testing.T) {
 					startNow(t, s, id)
 					must(t, s.RemovalRewrite(ctx, id))
 					must(t, s.RemovalWriteFile(ctx, id))
-					if x.object {
-						put(t, s, copied, "key="+shortSecret)
-					} else {
-						late := commit(t, s, copied, "late", map[string]string{".env": "key=" + shortSecret}, shared)
+					comes := func() {
+						if x.object {
+							put(t, s, copied, bytes)
+							return
+						}
+						late := commit(t, s, copied, "late", map[string]string{".env": bytes}, shared)
 						moveAll(t, s, callOf(copied, to("refs/heads/late", format.ID{}, late)))
+					}
+					if !x.after {
+						comes()
 					}
 					exec(t, s, `UPDATE removals SET phase=$1 WHERE removal_id=$2`, phase, id[:])
 					backup, err := s.Backup(ctx, dsn, filepath.Join(t.TempDir(), "backups"))
 					must(t, err)
 					exec(t, s, `UPDATE removals SET phase='copies' WHERE removal_id=$1`, id[:])
+					if x.draft {
+						// As if it had expired and been collected.
+						file := sha256.Sum256([]byte(bytes))
+						exec(t, s, `DELETE FROM changeset_files WHERE content_id=$1`, file[:])
+					}
+					if x.after {
+						comes()
+					}
 					must(t, s.RemovalSwitch(ctx, id, nil))
 					ended(t, s, app, id)
 
@@ -1240,7 +1276,7 @@ func TestBucketRestoreOfLateFile(t *testing.T) {
 						must(t, again.RemovalRestore(ctx))
 						// The late file is older than the slack of a scan, as after a real
 						// restore: no later round searches it.
-						file := sha256.Sum256([]byte("key=" + shortSecret))
+						file := sha256.Sum256([]byte(bytes))
 						exec(t, again, `UPDATE removals SET started_at=started_at-600000000 WHERE removal_id=$1`, id[:])
 						exec(t, again, `UPDATE contents SET created_at=(SELECT started_at+1 FROM removals WHERE removal_id=$1)
 							WHERE content_id=$2`, id[:], file[:])
@@ -1272,13 +1308,56 @@ func TestBucketRestoreOfLateFile(t *testing.T) {
 						t.Error(st.State, err)
 					}
 					// No row still names the file that is gone.
-					file := sha256.Sum256([]byte("key=" + shortSecret))
+					file := sha256.Sum256([]byte(bytes))
 					if n := one[int](t, again, `SELECT (SELECT count(*) FROM changeset_files WHERE content_id=$1)
 						+ (SELECT count(*) FROM lfs_objects WHERE oid=$1)`, file[:]); n != 0 {
 						t.Error(n, "rows name the lost file")
 					}
 					noTrace(t, again, shortSecret)
 					noFaults(t, again)
+				})
+			})
+		}
+	}
+}
+
+// A file that is lost by accident stops a removal that goes on by itself, also
+// one in a bucket: somebody may still need the bytes, which the bucket can give
+// back.
+func TestRemovalStopsAtLostFile(t *testing.T) {
+	quick(t)
+	for _, place := range []string{"disk", "bucket"} {
+		for _, use := range []string{"a path that stays", "LFS", "nothing"} {
+			// What nothing uses is lost for good in a bucket: see the scan.
+			if use == "nothing" && place == "bucket" {
+				continue
+			}
+			t.Run(place+", "+use, func(t *testing.T) {
+				eachStore(t, func(t *testing.T, s *Store) {
+					if place == "bucket" {
+						inBucket(t, s)
+					}
+					repo := appRepo(t, s)
+					lost := format.ID(sha256.Sum256([]byte("a template")))
+					switch use {
+					case "nothing":
+						uploaded(t, s, repo, "a template")
+					case "LFS":
+						put(t, s, repo, "a template")
+					default:
+						head := commit(t, s, repo, "one", map[string]string{".env": "a template", "notes": "a template"})
+						move(t, s, repo, "refs/heads/main", head)
+					}
+					pool := poolID(t, s, repo)
+					c := Content{pool: pool, ID: lost, name: one[string](t, s,
+						`SELECT file_name FROM contents WHERE pool_id=$1 AND content_id=$2`, pool[:], lost[:])}
+					made, err := s.RemovalCreate(ctx, ana, RemovalCreateInput{Repo: "ana/app",
+						Literals: []RemovalLiteral{{Find: shortSecret}}, Files: []RemovalFile{{Path: ".env"}}})
+					must(t, err)
+					must(t, s.objects().Delete(ctx, c.object(), true))
+					if err := s.RemovalScan(ctx, made.RemovalID, nil); !errors.Is(err, fs.ErrNotExist) {
+						t.Error("the scan goes on:", err)
+					}
 				})
 			})
 		}

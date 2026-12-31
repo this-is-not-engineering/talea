@@ -211,9 +211,21 @@ func (s *Store) search(ctx context.Context, j *job, since int64) error {
 			if gone && taken[c.ID] {
 				continue
 			}
-			// Also one that came during the removal, which its record cannot name: the
-			// bytes are gone, so it goes whole.
+			// Also one that its record cannot name, as a file that came during the
+			// removal: the bytes are gone, so it goes whole. In a bucket a restore can
+			// meet such a file that is older than the removal.
 			late := gone && j.startedAt.Valid && c.created >= j.startedAt.Int64
+			if gone && !late && s.bucket != nil {
+				late = j.req.Again
+				if !late && !c.pointerOnly {
+					// As a version that came after the plan: only if no path keeps it.
+					goes, err := lateVersions(ctx, s.db.Read, j, []format.ID{c.ID})
+					if err != nil {
+						return err
+					}
+					late = len(goes) > 0
+				}
+			}
 			if err != nil && !late {
 				return err
 			}
