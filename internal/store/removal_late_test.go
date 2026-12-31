@@ -1205,11 +1205,11 @@ func TestBucketRestoreOfLateFile(t *testing.T) {
 		crash  bool // the step of the scan that runs again fails after its position, and is tried again
 		slow   bool // the late file is from a server whose clock is behind
 	}{
-		"path":               {in: RemovalCreateInput{Files: []RemovalFile{{Path: ".env"}}}},
-		"literal":            {in: RemovalCreateInput{Literals: []RemovalLiteral{{Find: shortSecret}}}},
-		"literal, LFS":       {in: RemovalCreateInput{Literals: []RemovalLiteral{{Find: shortSecret}}}, object: true},
-		"literal, a crash":   {in: RemovalCreateInput{Literals: []RemovalLiteral{{Find: shortSecret}}}, crash: true},
-		"path, a slow clock": {in: RemovalCreateInput{Files: []RemovalFile{{Path: ".env"}}}, slow: true},
+		"path":                  {in: RemovalCreateInput{Files: []RemovalFile{{Path: ".env"}}}},
+		"literal":               {in: RemovalCreateInput{Literals: []RemovalLiteral{{Find: shortSecret}}}},
+		"literal, LFS":          {in: RemovalCreateInput{Literals: []RemovalLiteral{{Find: shortSecret}}}, object: true},
+		"literal, a crash":      {in: RemovalCreateInput{Literals: []RemovalLiteral{{Find: shortSecret}}}, crash: true},
+		"literal, a slow clock": {in: RemovalCreateInput{Literals: []RemovalLiteral{{Find: shortSecret}}}, slow: true},
 	} {
 		for _, phase := range []string{"rewrite", "copies"} {
 			t.Run(name+", "+phase, func(t *testing.T) {
