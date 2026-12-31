@@ -223,10 +223,11 @@ func (s *Store) RunJob(ctx context.Context, j *Job, work func(context.Context, *
 			}
 		}
 	}()
+	writing := working // the renewal reads working: it stays as it is
 	if slices.Contains(fencedKinds, j.Kind) {
-		working = context.WithValue(working, fence{}, j)
+		writing = context.WithValue(working, fence{}, j)
 	}
-	again, failed := work(working, j)
+	again, failed := work(writing, j)
 	stop()
 	<-stopped
 	if ctx.Err() != nil {
