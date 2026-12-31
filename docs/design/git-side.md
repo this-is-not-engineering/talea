@@ -190,7 +190,7 @@ Without a `pre-receive` file git goes on in silence. The state check in step 6 c
 
 **Why step 4.2.** A client can send a difference against an object that it does not have. Git then takes that object from the shared store and completes the pack. In a probe a push copied a private file in this way, and the copy could then be read. With the count from step 2 it was refused, and normal pushes with differences passed `[P]`.
 
-**Two clients push one branch.** One wins the compare-and-swap in step 7. The other gets `fetch first` `[P]`.
+**Two clients push one branch.** One wins the compare-and-swap in step 7. The other gets `fetch first` `[P]`. A ref that already stands at the pushed value is answered `ok`: a push can arrive twice.
 
 ### Atomic pushes
 
@@ -263,6 +263,8 @@ With the list of refs:
 | Removal | 503, `Retry-After: 600` | `data is being removed from this repository; try again in 10 minutes` |
 | Copy behind, no slot, no home | 503, `Retry-After: 10` | `the server is busy; try again in a moment` |
 | `git_at_once`, too many calls | 429 with `Retry-After` | `too many git operations at once for this account` |
+
+If the server stops between its first 401 and the second request of git, git says `Authentication failed`, although no server refused the token. The user tries again. `[P]`
 
 A push without a login to a public repository gets 401, because git asks for a password only then. A key that no account has gets OpenSSH's own `Permission denied (publickey)`.
 

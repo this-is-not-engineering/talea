@@ -59,8 +59,8 @@ One JSON file, `tal serve --config /etc/talea/tal.json`, read with `encoding/jso
 - With `tls` empty, a proxy in front ends TLS. The server then accepts connections only from `trusted_proxies`, so a token never comes in clear from elsewhere. The caller's address comes from `X-Forwarded-For` only when the connection comes from `trusted_proxies`; the last address there that is not itself a trusted proxy counts.
 - `outgoing_hosts` lists the internal `host:port` that an import, a follow, a mirror or its LFS part may reach, for example `["git.internal:8443"]`. Public hosts on port 443 need no entry (`import.md`).
 - `ssh_addr` is for example `:22`. Empty means no git over SSH. `metrics_addr` is explained in `events.md`, `anonymous_read` and `issuers` in `access.md`.
-- `internal_addr` is the `host:port` at which the other servers reach this one, for example `10.0.0.5:7443`. The gRPC service uses this port. Forwarded git traffic uses the next one.
-- There is no setting for caches, leases, timers or git limits. They are fixed here or computed from the machine.
+- `internal_addr` is the `host:port` at which the other servers reach this one, for example `10.0.0.5:7443`. The gRPC service uses this port. Forwarded git traffic uses the next one. It must name one machine: no wildcard, multicast or broadcast address, and no name that ends in a number.
+- There is no setting for caches, leases, timers or git limits. They are fixed here or computed from the machine. A server sets no cap on database connections, because calls nest. The tests use `max_connections=300` in PostgreSQL.
 
 **Key files** have fixed names in `data_dir/keys/`, mode 0600: `signing_key` (`access.md`), `credential_key` (`events.md`) and `ssh_host_ed25519_key`. They must be the same on all servers. `tal admin init` makes those that are missing, but no new `signing_key` when the database already knows one (`access.md`). `tal serve` never makes a key: it stops and names the missing file. So a second server cannot invent its own.
 
@@ -340,18 +340,21 @@ A fork that leaves the pool (`split_pool` in `storage.md`) must not need the bas
 
 A release does not need it: a restart on the same disk takes seconds. A move is for load. `repo_place` with `home` writes the id of the target into the payload of the job `snapshot` and makes the job due. The home then does this:
 
-1. It makes a snapshot (below). Lands and pushes go on.
+1. It makes a snapshot (below). Lands and pushes go on. If nothing moved since the last snapshot, none is made.
 2. In one transaction that begins as every write of the home does:
 
 ```sql
 UPDATE homes SET server_id = :target, epoch = epoch + 1
 WHERE repo_id = :repo AND EXISTS (
-  SELECT 1 FROM servers WHERE server_id = :target AND lease_until > :now);
+  SELECT 1 FROM servers me WHERE me.server_id = :target AND me.lease_until > :now
+    AND NOT EXISTS (SELECT 1 FROM servers n WHERE n.name = me.name AND n.started_at > me.started_at));
 ```
 
-3. If no row changed, the target is not live. The home stays, and `repo_place` shows it. Otherwise it treats the repository as lost: it stops the runs and deletes its copy.
+3. If no row changed, the target is not live. A process whose name has a newer row is not live. On SQLite only the newest row is. The home stays, and `repo_place` shows it. Otherwise it treats the repository as lost: it stops the runs and deletes its copy.
 
 The next request for the copy goes to the target. The target opens it as after a takeover. Moves that came after the snapshot are derived from the rows. Git waits for this time, and a running push must be sent again. Reads through the tool API do not stop.
+
+To name the present home takes back an earlier wish that still waits.
 
 **To take a machine away, stop it.** Its snapshots are at most one hour old, so the others open its repositories as after a crash. Who wants a shorter pause for a large repository calls `repo_place` for it first.
 
@@ -874,13 +877,13 @@ Four commands work directly on the files and the database, and are therefore not
 5. **Restart.** Kill a server and start it on the same directory. Its homes serve within 5 seconds, and nothing is downloaded. Hold back `git update-ref` with a wrapper before the kill: the new server waits, and all refs are those of the rows.
 6. **Snapshot.** Import a public repository, push 100 times with snapshots between, delete the directory. The restored copy has the same refs, and `git fsck` passes. Damage one byte of a stored pack: the restore uses the older snapshot.
 7. **Removal.** Start a snapshot, remove a secret while it uploads. The snapshot is not registered. After the second deletion the prefix is empty, old versions included.
-8. **Move.** Push in a loop, move the home 20 times with `repo_place`. No push that was acknowledged is lost. The others fail with a message to try again. A move to a server that is not live changes nothing.
+8. **Move.** Push in a loop, move the home 20 times with `repo_place`. No push that was acknowledged is lost. The others fail with a message to try again, or with a cut connection. A move to a server that is not live changes nothing.
 9. **Lost answer.** A proxy between two servers cuts the connection after the commit of `Land` and of `MoveRef`. The caller sees one success, and there is one move.
 10. **Certificates.** Unknown client, wrong hash, removed server, TLS 1.2: all refused.
 11. **Forwarded rights.** An OAuth token with only the scope `read` calls `land` at a server that is not the home: `denied`. A `Caller` with no credential: refused. A token revoked between the two servers: `denied`.
 12. **Pack cache.** 16 equal shallow clones start one `pack-objects`. Kill the first client: the others finish. Fill the disk: clones still work. A caller without `read` gets nothing from a warm cache.
 13. **Read copy.** Land, then fetch from each server at once: each shows the new commit. Do it 1,000 times. Fetch `refs/changes/<id>/1` over HTTPS with each request to another server: it works.
-14. **Two releases.** Run the whole test suite with one server of the last release and one of the new, over one database.
+14. **Two releases.** Run the whole test suite with one server of the last release and one of the new, over one database. It waits for release 2. Until then rows of other releases test the rules.
 15. **Restore.** Backup, more pushes, restore, `tal db restored`, start on the old directories. No old copy is served, and no event number repeats.
 16. **Busy repository.** 28 callers create drafts without a pause, and others land and push on many branches. No land waits longer than 1 second for the lock, and no push is refused because the copy is behind.
 17. **Hostile packs.** The repository with the slow attribute pattern clones and repacks in under a second. The pack of 16 KB is refused, and no git process passes 1.1 GB. A pack of 106 KB with 4 GB in it passes, and one with more than 8 GB is refused before a row is written.
@@ -915,7 +918,7 @@ All on 2026-12-27, on Linux with 4 processors that other work loaded heavily (lo
 
 **From documentation, not run:** Google's S3 interface has its own header for conditional writes. Reports say that Backblaze B2 has none. Both work here, because nothing depends on it.
 
-**Not checked:** object storage in a cloud other than the one run below; a move with `repo_place`, `tal admin init` and `tal contents copy`, which are text only; read copies over HTTP; real servers on several machines; a failover of PostgreSQL; the systemd unit and the first start; `oom_score_adj` in real shortage; the memory limit with an import of ten million objects; `core.bigFileThreshold` and the memory settings; a whole land or push with real conversion, and so every number about them; the pack cache with git 2.98; the slot limits and the machine sizes, which are guesses.
+**Not checked:** object storage in a cloud other than the one run below; `tal admin init` and `tal contents copy`, which are text only; read copies over HTTP; real servers on several machines; a failover of PostgreSQL; the systemd unit and the first start; `oom_score_adj` in real shortage; the memory limit with an import of ten million objects; `core.bigFileThreshold` and the memory settings; a whole land or push with real conversion, and so every number about them; the pack cache with git 2.98; the slot limits and the machine sizes, which are guesses.
 
 **Built (2026-12-29):** the base of a pool and `unborrow` with git on one machine.
 
@@ -923,8 +926,8 @@ All on 2026-12-27, on Linux with 4 processors that other work loaded heavily (lo
 
 **Also run once (2026-12-30), by hand, against an S3 service in a cloud that keeps no versions:** upload with the condition, upload in parts with a lowered limit, partial read, a list of 1,010 names, copy, delete and a wrong secret; the removal, backup and restore tests of the store, a base that was lost, and the restore of removals through the commands, all on both databases; a server killed while it sent a snapshot. They passed after the repair for a service without versions. Tests that need faults, counts of requests or older dates did not run there. Against a second service without versions only the single calls ran, before that repair.
 
-**Built (2026-12-31):** homes and leases, the gRPC service and the certificates between servers, `land` and `ref_set` forwarded to the home, git traffic and bundles passed on to it, git copies that follow their home, the steps of a removal on the home of each repository, and `tal db copy`. `tal serve` still refuses `internal_addr`: several servers ran only in the test programs, as separate processes or instances on one machine over one PostgreSQL. Not built: a move of a home with `repo_place`, `server_list`, the pack cache and read copies.
+**Built (2026-12-31):** homes and leases, the gRPC service and the certificates between servers, `land` and `ref_set` forwarded to the home, git traffic and bundles passed on to it, git copies that follow their home, the steps of a removal on the home of each repository, and `tal db copy`. `tal serve` takes `internal_addr`, and `repo_place` and `server_list` are built. Several servers ran only on one machine, over one PostgreSQL. `tal verify` sees the disk of one server: run it on each. Not built: the pack cache and read copies. `read_copies` is stored, and `copies[]` is empty.
 
-What ran for it, on both databases where SQL is involved: kills and pauses of the home around the commits of `land` and `ref_set`, with each move once and no gap; an answer lost after the commit; clones, fetches and pushes over HTTPS and SSH through a server that is not the home, also with the home stopped or killed inside them; six pushes at once through such a server; a proxy of the database that was cut and stalled, with no change of epoch; refusals of a certificate and of a forwarded caller without the right. Test 19 ran (`tal db copy` for all four pairs of databases, and A, B, C and back), and parts of 6, 7 and 20.
+What ran for it, on both databases where SQL is involved: kills and pauses of the home around the commits of `land` and `ref_set`, with each move once and no gap; an answer lost after the commit; clones, fetches and pushes over HTTPS and SSH through a server that is not the home, also with the home stopped or killed inside them; six pushes at once through such a server; a proxy of the database that was cut and stalled, with no change of epoch; refusals of a certificate and of a forwarded caller without the right. Three real servers ran for one hour over three repositories, with random kills, pauses and moves: 97 kills, 23 moves, 200 takeovers, the longest 16.3 seconds. No acknowledged `ref_set` or push was lost, and `tal verify` and `git fsck` found nothing. A review ran three servers with the real lease for 7 minutes, with `land` too: nothing was lost or landed twice. Test 19 ran (`tal db copy` for all four pairs of databases, and A, B, C and back), and parts of 6, 7 and 20.
 
-Not checked: the real lease times with two servers; two machines, a real partition of the network and clocks that really differ; a suspended machine and a really full disk; more than 1,000 streams on one connection; the speed of a forwarded push over a real network with 64 KiB for each stream; more than 63 unread streams from one server to a home, which stall each other; `tal db copy` over TLS or with a password, and a server that starts during a copy. A copied `data_dir` with the same `server_name` can run `tal db copy` while the original runs.
+Not checked: two machines, a real partition of the network and clocks that really differ; a suspended machine and a really full disk; more than 1,000 streams on one connection; the speed of a forwarded push over a real network with 64 KiB for each stream; more than 63 unread streams from one server to a home, which stall each other; `tal db copy` over TLS or with a password, and a server that starts during a copy. A copied `data_dir` with the same `server_name` can run `tal db copy` while the original runs.
