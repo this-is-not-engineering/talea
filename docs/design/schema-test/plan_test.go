@@ -181,10 +181,10 @@ SELECT p.chain_id, max(p.depth) FROM span_parents CROSS JOIN changesets p WHERE 
   EXISTS (SELECT 1 FROM refs r WHERE r.pool_id=c.pool_id AND r.changeset_id=c.changeset_id AND r.repo_id=$4)
   OR EXISTS (WITH kids AS MATERIALIZED (SELECT pool_id, changeset_id FROM changeset_parents
       WHERE pool_id=c.pool_id AND parent_id=c.changeset_id),
-    k AS MATERIALIZED (SELECT k.chain_id, k.depth FROM kids CROSS JOIN changesets k
+    kid_rows AS MATERIALIZED (SELECT k.chain_id, k.depth FROM kids CROSS JOIN changesets k
       WHERE k.pool_id=kids.pool_id AND k.changeset_id=kids.changeset_id)
-    SELECT 1 FROM k CROSS JOIN reached h
-    WHERE k.chain_id<>c.chain_id AND h.repo_id=$4 AND h.chain_id=k.chain_id AND h.depth>=k.depth)) ORDER BY c.depth DESC LIMIT 1`, []any{pool, 7, 60, r}, ""},
+    SELECT 1 FROM kid_rows CROSS JOIN reached h
+    WHERE kid_rows.chain_id<>c.chain_id AND h.repo_id=$4 AND h.chain_id=kid_rows.chain_id AND h.depth>=kid_rows.depth)) ORDER BY c.depth DESC LIMIT 1`, []any{pool, 7, 60, r}, ""},
 		{"storage: directory with bases", `WITH RECURSIVE t(base_id, git_id, data, n) AS (
   SELECT base_id, git_id, data, 0 FROM trees WHERE pool_id=$1 AND tree_id=$2
   UNION ALL SELECT b.base_id, b.git_id, b.data, t.n+1 FROM t CROSS JOIN trees b WHERE b.pool_id=$1 AND b.tree_id=t.base_id)
@@ -236,7 +236,7 @@ GROUP BY c.repo_id, r.owner, r.name ORDER BY MIN(c.requested_at)`, []any{"test",
 }
 
 // small tables, and tables that a query reads as a whole on purpose
-var scanOK = regexp.MustCompile(`(?i)\b(scan|on) (servers|s|x|t|ref_rules|span_rows|span_parents|kids|k)\b`)
+var scanOK = regexp.MustCompile(`(?i)\b(scan|on) (servers|s|x|t|ref_rules|span_rows|span_parents|kids|kid_rows)\b`)
 
 var small = regexp.MustCompile(`^(->  Seq Scan on (repos|homes|access_changes)( \w)?\n?)+$`)
 

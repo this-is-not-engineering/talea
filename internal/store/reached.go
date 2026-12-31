@@ -35,10 +35,10 @@ const highestHeld = `SELECT c.depth FROM changesets c WHERE c.pool_id=$1 AND c.c
   EXISTS (SELECT 1 FROM refs r WHERE r.pool_id=c.pool_id AND r.changeset_id=c.changeset_id AND r.repo_id=$4)
   OR EXISTS (WITH kids AS MATERIALIZED (SELECT pool_id, changeset_id FROM changeset_parents
       WHERE pool_id=c.pool_id AND parent_id=c.changeset_id),
-    k AS MATERIALIZED (SELECT k.chain_id, k.depth FROM kids CROSS JOIN changesets k
+    kid_rows AS MATERIALIZED (SELECT k.chain_id, k.depth FROM kids CROSS JOIN changesets k
       WHERE k.pool_id=kids.pool_id AND k.changeset_id=kids.changeset_id)
-    SELECT 1 FROM k CROSS JOIN reached h
-    WHERE k.chain_id<>c.chain_id AND h.repo_id=$4 AND h.chain_id=k.chain_id AND h.depth>=k.depth))
+    SELECT 1 FROM kid_rows CROSS JOIN reached h
+    WHERE kid_rows.chain_id<>c.chain_id AND h.repo_id=$4 AND h.chain_id=kid_rows.chain_id AND h.depth>=kid_rows.depth))
 ORDER BY c.depth DESC LIMIT 1`
 
 const setReached = `INSERT INTO reached (repo_id, chain_id, depth) VALUES ($1,$2,$3)

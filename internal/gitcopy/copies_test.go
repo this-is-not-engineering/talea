@@ -1292,3 +1292,34 @@ func TestCopyForkBorrows(t *testing.T) {
 		}
 	})
 }
+
+// A move that comes after a request has asked does not hold it back
+// (events.md, "Is the copy current?"): under load such moves never stop.
+func TestReadyLeavesLaterMoves(t *testing.T) {
+	eachServed(t, func(t *testing.T, e *served) {
+		repo := e.repo("ana/shop")
+		first := e.commit(repo, "one", map[string]string{"a": "1\n"})
+		e.set(repo, "refs/heads/main", format.ID{}, first)
+		info, err := e.c.info(bg, repo)
+		e.must(err)
+		want := e.refs(repo, nil, move("refs/heads/old", format.ID{}, first))
+		g := e.c.copyOf(repo)
+		g.mu.Lock()
+		ready := make(chan error, 1)
+		go func() { _, err := e.c.ready(bg, info); ready <- err }()
+		// The run is registered after ready has read what it waits for.
+		for queued := false; !queued; time.Sleep(time.Millisecond) {
+			g.at.Lock()
+			queued = len(g.live) > 0
+			g.at.Unlock()
+		}
+		// What a call ahead in the queue does: it shows the move that ready wants.
+		e.must(e.c.sync(bg, g, repo, want))
+		e.refs(repo, nil, move("refs/heads/later", format.ID{}, first))
+		g.mu.Unlock()
+		e.must(<-ready)
+		if _, shown, _, err := e.s.Hidden(bg, repo); err != nil || shown != want {
+			t.Error("shown", shown, "want", want, err)
+		}
+	})
+}

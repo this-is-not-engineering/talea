@@ -886,7 +886,7 @@ Four commands work directly on the files and the database, and are therefore not
 13. **Read copy.** Land, then fetch from each server at once: each shows the new commit. Do it 1,000 times. Fetch `refs/changes/<id>/1` over HTTPS with each request to another server: it works.
 14. **Two releases.** Run the whole test suite with one server of the last release and one of the new, over one database. It waits for release 2. Until then rows of other releases test the rules.
 15. **Restore.** Backup, more pushes, restore, `tal db restored`, start on the old directories. No old copy is served, and no event number repeats.
-16. **Busy repository.** 28 callers create drafts without a pause, and others land and push on many branches. No land waits longer than 1 second for the lock, and no push is refused because the copy is behind.
+16. **Busy repository.** 28 callers create drafts without a pause, and others land and push on many branches. No land waits longer than 1 second for the lock, and no push is refused because the copy is behind. The 1 s is checked without `-race`. With it, on a machine short of processors, waits up to 2.5 s were seen, because a move makes many short round trips while it holds the lock.
 17. **Hostile packs.** The repository with the slow attribute pattern clones and repacks in under a second. The pack of 16 KB is refused, and no git process passes 1.1 GB. A pack of 106 KB with 4 GB in it passes, and one with more than 8 GB is refused before a row is written.
 18. **First start.** On an empty machine, the five steps of "First start" end with a clone. Without one of the key files `tal serve` stops and names it.
 19. **Shapes.** Fill A, move to B, then to C, then back. `tal verify` passes each time, and all ids are the same.

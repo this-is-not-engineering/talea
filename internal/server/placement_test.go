@@ -255,7 +255,7 @@ func (c *cluster) call(i int, op, body string) (int, map[string]any) {
 
 // servers.md, test 16: 28 callers create drafts without a pause while others land
 // and push on branches of their own. No statement waits longer than 1 second for
-// a lock, and no push is refused.
+// a lock (busyLockWait: 4 with the race detector), and no push is refused.
 func TestBusyRepository(t *testing.T) {
 	onCluster(t, func(t *testing.T, w world) {
 		c, root := shop(t, w)
@@ -352,14 +352,14 @@ func TestBusyRepository(t *testing.T) {
 		for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(100 * time.Millisecond) {
 			var n int
 			must(t, d.Read.QueryRowContext(ctx, `SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()
-				AND wait_event_type = 'Lock' AND clock_timestamp() - query_start > interval '1 second'`).Scan(&n))
+				AND wait_event_type = 'Lock' AND clock_timestamp() - query_start > $1 * interval '1 second'`, busyLockWait.Seconds()).Scan(&n))
 			waited = max(waited, n)
 		}
 		close(stop)
 		all.Wait()
 		t.Log(drafts.Load(), "drafts,", lands.Load(), "lands,", pushes.Load(), "pushes")
 		if waited != 0 {
-			t.Error(waited, "statements waited longer than 1 second for a lock")
+			t.Error(waited, "statements waited for a lock longer than", busyLockWait)
 		}
 		if lands.Load() < branches || pushes.Load() < branches {
 			t.Error("too few lands or pushes")

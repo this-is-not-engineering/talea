@@ -23,6 +23,8 @@ Found while the code was written, from 2026-12-29 on. Each line is a place where
 | `storage.md`, "The storage part of a new changeset", step 9 | A parent draft can expire 24 hours before its child. | Open |
 | `storage.md`, "Backup and restore" | On PostgreSQL steps 3 and 4 are two transactions. After a crash between them, drop the database and restore again. | As the design says |
 | `storage.md`, "Backup and restore", step 5 | A restore over old `contents/` reports harmless files as faults. | Open |
+| `storage.md`, "Database settings", a move in a database that was never analyzed | Closing 10,000 changes that a move gains over 30,000 changesets took 25 s, and 11 s with the statement before. After `ANALYZE` it takes 0.14 s. Run once. | Open, low |
+| `storage.md`, "Database settings", joins on `pool_id` outside a move | The merge walk, the join of chains, reads, a split and a removal were not measured in a database with fewer than 300 changesets, where PostgreSQL may read a whole pool in loops. | Open, low |
 | `access.md`, `reading.md` | Nothing about `Origin`, JSON-RPC batches or a client that reads nothing. | Foreign origins without a token and all batches are refused. An answer without progress ends after 60 s. |
 | `events.md`, `reading.md` | No default `limit` for `repo_list` and `dir_list`, no text form for `changeset_get` and `dir_list`. | 100, at most 1,000. A short text form. |
 | `access.md`, "Records" | Unclear whether `repo_create` writes to `access_changes`. | It does not |

@@ -240,8 +240,8 @@ func (c *Copies) touch(ctx context.Context, token format.RowID) {
 	}
 }
 
-// ready is step 6 of the door: the copy has every move so far, and HEAD names
-// the default branch. It waits at most 2 seconds.
+// ready is step 6 of the door: the copy has every move made before the request,
+// and HEAD names the default branch. It waits at most 2 seconds.
 func (c *Copies) ready(ctx context.Context, repo *store.Repo) (string, error) {
 	if c.Leased != nil && !c.Leased() {
 		return "", busy("the lease of this server has ended")
@@ -249,11 +249,16 @@ func (c *Copies) ready(ctx context.Context, repo *store.Repo) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, copyWait)
 	defer cancel()
 	id, branch := repo.Access.ID, repo.DefaultBranch
-	err := c.with(ctx, id, func(ctx context.Context, g *gitCopy) error {
+	// N of events.md: a move that comes after the request must not hold it back.
+	want, _, _, err := c.Store.Hidden(ctx, id)
+	if err != nil {
+		return "", err
+	}
+	err = c.with(ctx, id, func(ctx context.Context, g *gitCopy) error {
 		if err := c.open(ctx, g, id); err != nil {
 			return err
 		}
-		if err := c.sync(ctx, g, id, math.MaxInt64); err != nil {
+		if err := c.sync(ctx, g, id, want); err != nil {
 			return err
 		}
 		return c.setHead(ctx, g, branch)
