@@ -339,6 +339,46 @@ func TestRemovalSearchBeforeTransaction(t *testing.T) {
 	})
 }
 
+// Times in rows come from the clock of the server that wrote them. Two clocks
+// can differ by 120 s, and the transaction can take 60 s: what a slow server
+// writes after the last search is still seen.
+func TestRemovalLateFromSlowClock(t *testing.T) {
+	eachStore(t, func(t *testing.T, s *Store) {
+		repo, id, tip := removalOf(t, s, map[string]string{"s": "S=" + shortSecret}, theText)
+		other := commit(t, s, repo, "not affected", map[string]string{"o": "o"})
+		must(t, s.RemovalScan(ctx, id))
+		startNow(t, s, id)
+		must(t, s.RemovalRewrite(ctx, id))
+		gitOf := func(c format.ID) string {
+			return string(one[[]byte](t, s, `SELECT git_id FROM changesets WHERE changeset_id=$1`, c[:]))
+		}
+		var onOld format.ID
+		var before string
+		done := false
+		fault.Hook = func(point string) {
+			if point != "removal.switch_searched" || done {
+				return
+			}
+			done = true
+			onOld = commit(t, s, repo, "on the old tip", map[string]string{"t": "1"}, tip)
+			before = gitOf(onOld)
+			late := commit(t, s, repo, "new text", map[string]string{"l": "x " + shortSecret}, other)
+			for _, c := range []format.ID{onOld, late} {
+				exec(t, s, `UPDATE changesets SET created_at=created_at-90000000 WHERE changeset_id=$1`, c[:])
+			}
+			exec(t, s, `UPDATE contents SET created_at=created_at-90000000`)
+		}
+		defer func() { fault.Hook = nil }()
+		must(t, s.RemovalSwitch(ctx, id, nil))
+		if gitOf(onOld) == before {
+			t.Error("a child of a rewritten changeset keeps its git id")
+		}
+		if n := one[int](t, s, `SELECT count(*) FROM removal_targets WHERE removal_id=$1 AND kind='content'`, id[:]); n != 2 {
+			t.Errorf("%d of 2 contents with the text are targets", n)
+		}
+	})
+}
+
 // atSwitch runs the removal up to the switch. late runs after its last round.
 func atSwitch(t *testing.T, s *Store, id format.RowID, late func()) {
 	t.Helper()
@@ -630,6 +670,35 @@ func TestRemovalLeavesNoRequestInTheFile(t *testing.T) {
 					t.Error(filepath.Base(file), "still holds the text")
 				}
 			}
+		}
+	})
+}
+
+// A scan that runs again takes back the steps of the one before: a repository
+// that was clean then may not be now, and the old step would open it.
+func TestRemovalScanAgainDropsSteps(t *testing.T) {
+	eachStore(t, func(t *testing.T, s *Store) {
+		f := newForks(t, s)
+		serverAdminAccount(t, s, ana)
+		secret := commit(t, s, f.app, "secret", map[string]string{"s": shortSecret}, f.tagged)
+		move(t, s, f.app, main_, secret)
+		made, err := s.RemovalCreate(ctx, ana, RemovalCreateInput{Repo: "ana/app", Literals: theText.Literals})
+		must(t, err)
+		id := made.RemovalID
+		must(t, s.RemovalScan(ctx, id))
+		steps := func() int {
+			return one[int](t, s, `SELECT count(*) FROM jobs WHERE job_key LIKE $1 AND repo_id=$2`, stepJobs(id), f.copy[:])
+		}
+		if steps() != 1 {
+			t.Fatal("no step for the clean fork")
+		}
+		// As after the purge of an earlier removal, and meanwhile the fork got the
+		// secret.
+		exec(t, s, `UPDATE removals SET phase='scan', plan_id=NULL, position=NULL WHERE removal_id=$1`, id[:])
+		exec(t, s, `UPDATE refs SET changeset_id=$1 WHERE repo_id=$2`, secret[:], f.copy[:])
+		must(t, s.RemovalScan(ctx, id))
+		if n := steps(); n != 0 {
+			t.Error(n, "steps would open the fork")
 		}
 	})
 }

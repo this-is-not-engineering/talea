@@ -20,10 +20,11 @@ import (
 // loop: it takes a job, runs it and repeats. The lease is the proof of who has a
 // job, and a job must be safe to run twice.
 
-const leaseLife = 5 * time.Minute
-
-// Only the tests change it.
-var renewEvery = time.Minute
+// Only the tests change them.
+var (
+	leaseLife  = 5 * time.Minute
+	renewEvery = time.Minute
+)
 
 // Once is the answer of a job that runs one time and then goes away.
 const Once time.Duration = -1
@@ -77,19 +78,29 @@ func (s *Store) update(ctx context.Context, f func(tx *sql.Tx) error) error {
 	if j == nil {
 		return s.db.Retry(ctx, func() error { return s.db.Tx(ctx, f) })
 	}
-	// The job before the transaction: renew has it too while it waits for the
-	// one writer of SQLite.
-	// shortcut: the lease is not renewed while f runs, as on SQLite before; a
-	// transaction near leaseLife would need a renewal of its own.
-	return j.hold(func(lease int64) error {
+	fenced := func(hold func(func(lease int64) error) error) error {
 		return s.db.Retry(ctx, func() error {
 			return s.db.Tx(ctx, func(tx *sql.Tx) error {
 				if err := f(tx); err != nil {
 					return err
 				}
-				return leased(ctx, tx, `UPDATE jobs SET lease_until=lease_until WHERE job_key=$1 AND lease_until=$2`, j.Key, lease)
+				return hold(func(lease int64) error {
+					return leased(ctx, tx, `UPDATE jobs SET lease_until=lease_until WHERE job_key=$1 AND lease_until=$2`, j.Key, lease)
+				})
 			})
 		})
+	}
+	// Only for the last statement: the renewal goes on beside a long f, or the
+	// next server would take the job and do no better.
+	if s.db.Postgres() {
+		return fenced(j.hold)
+	}
+	// The job before the transaction: renew has it too while it waits for the
+	// one writer of SQLite.
+	// shortcut: on SQLite the lease is not renewed while f runs; only the one
+	// server that uses the file can take the job then.
+	return j.hold(func(lease int64) error {
+		return fenced(func(g func(int64) error) error { return g(lease) })
 	})
 }
 

@@ -73,3 +73,31 @@ func TestRemovalFenceBesideRenew(t *testing.T) {
 		}
 	})
 }
+
+// A transaction of a removal that is longer than the job lease keeps the job on
+// PostgreSQL: the renewal runs beside it. Else the next server takes the job,
+// and no server ever ends it.
+func TestRemovalFenceLongTransaction(t *testing.T) {
+	life, every := leaseLife, renewEvery
+	leaseLife, renewEvery = 2*time.Second, 200*time.Millisecond
+	defer func() { leaseLife, renewEvery = life, every }()
+	eachStore(t, func(t *testing.T, s *Store) {
+		if !s.db.Postgres() {
+			return // the one writer of SQLite keeps the renewal and all others out
+		}
+		add(t, s, "a", "removal_run", 0)
+		j := take(t, s, "removal_run")
+		must(t, s.RunJob(ctx, j, func(working context.Context, _ *Job) (time.Duration, error) {
+			return Once, s.update(working, func(tx *sql.Tx) error {
+				time.Sleep(leaseLife + time.Second)
+				if other, err := s.TakeJob(ctx, "removal_run"); err != nil || other != nil {
+					t.Error("another server takes the job:", err)
+				}
+				return s.AddJob(working, tx, "b", "probe", format.RowID{}, struct{}{}, 0)
+			})
+		}))
+		if n := one[int](t, s, `SELECT count(*) FROM jobs WHERE kind='probe'`); n != 1 {
+			t.Error("rows:", n)
+		}
+	})
+}

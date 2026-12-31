@@ -217,12 +217,38 @@ func TestRemovalStepsWait(t *testing.T) {
 		must(t, err)
 		got, err = s.RemovalGet(ctx, ana, RemovalRef{id})
 		must(t, err)
-		if !strings.Contains(got.LastError, "no server has taken") {
+		if !strings.Contains(got.LastError, "waits for its home") {
 			t.Error("after long:", got.LastError)
 		}
 		must(t, s.inTx(func(tx *sql.Tx) error { return dropSteps(ctx, tx, id) }))
 		if left, err = s.RemovalStepsLeft(ctx, id); err != nil || left != 0 {
 			t.Error("left:", left, err)
+		}
+	})
+}
+
+// A step that a dead home took and that nobody takes again waits too; one that a
+// server works on does not.
+func TestRemovalStepsOfDeadHome(t *testing.T) {
+	eachStore(t, func(t *testing.T, s *Store) {
+		repo, id, _ := removalOf(t, s, map[string]string{"s": "S=" + shortSecret}, theText)
+		must(t, s.RemovalScan(ctx, id))
+		startNow(t, s, id)
+		must(t, s.AddRemovalSteps(ctx, id, "copy", []format.RowID{repo}))
+		cause := func(lease int64) string {
+			t.Helper()
+			exec(t, s, `UPDATE jobs SET attempts=1, run_after=1, lease_until=$1 WHERE kind='removal_repo'`, lease)
+			_, err := s.RemovalStepsLeft(ctx, id)
+			must(t, err)
+			got, err := s.RemovalGet(ctx, ana, RemovalRef{id})
+			must(t, err)
+			return got.LastError
+		}
+		if got := cause(now() + time.Minute.Microseconds()); got != "" {
+			t.Error("a step that runs:", got)
+		}
+		if got := cause(1); !strings.Contains(got, "waits for its home") {
+			t.Error("a lease that ended long ago:", got)
 		}
 	})
 }

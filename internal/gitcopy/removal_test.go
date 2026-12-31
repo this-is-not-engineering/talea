@@ -796,3 +796,25 @@ func TestRemovalForkWithoutABaseTip(t *testing.T) {
 		}
 	})
 }
+
+// A repository that the removal does not change stays closed while its copy
+// holds one of the old objects, whatever brought it there.
+func TestRemovalCleanKeepsOldObjectsClosed(t *testing.T) {
+	eachServed(t, func(t *testing.T, e *served) {
+		const secret = "leaked-0123456789-abcdefgh"
+		app, fork, _ := e.forkOfClean(secret)
+		trimmed(t, e.copyDir(fork), "fetch", "--quiet", "--no-tags", e.copyDir(app), "refs/heads/main")
+		id := e.block(secret)
+		if mode := e.repoNow("ana/fork").Mode; mode != "removing" {
+			t.Error("the fork with the old objects is", mode)
+		}
+		e.startRemoval(id)
+		e.removalJobs()
+		e.removalDone(id)
+		now := t.TempDir()
+		trimmed(t, now, "clone", "--quiet", e.url("ana/fork"), "now")
+		if found := holding(t, filepath.Join(e.data, "git", fork.String()), secret); len(found) > 0 {
+			t.Error("the fork still has the text in", found)
+		}
+	})
+}

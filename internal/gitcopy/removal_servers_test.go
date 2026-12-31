@@ -147,3 +147,54 @@ func TestRemovalTwoHomesOfOnePool(t *testing.T) {
 		}
 	})
 }
+
+// A fork whose home is another server borrows in its new copy from a base that
+// this server does not have: the new one of the pool, or the old one if the pool
+// keeps it and the copy here does not need it.
+func TestRemovalForkFetchesBase(t *testing.T) {
+	for _, when := range []string{"new base", "old base"} {
+		t.Run(when, func(t *testing.T) {
+			eachServed(t, func(t *testing.T, e *served) {
+				const secret = "leaked-0123456789-abcdefgh"
+				other, _ := pair(t, e)
+				app := e.repo("ana/app")
+				clean := e.commit(app, "clean", map[string]string{"f": "1\n"})
+				e.set(app, "refs/heads/main", format.ID{}, clean)
+				text := func(at *served, repo format.RowID) {
+					at.set(repo, "refs/heads/main", clean, at.commit(repo, "secret", map[string]string{"s.env": "S=" + secret}, clean))
+				}
+				if when == "new base" {
+					text(e, app)
+				}
+				made, err := e.s.RepoFork(bg, e.ana, e.server, store.RepoForkInput{Repo: "ana/app", To: "ana/fork"})
+				e.must(err)
+				e.forkJobs("base", "git_copy")
+				e.exec(`UPDATE homes SET server_id = $1, epoch = epoch + 1 WHERE repo_id = $2`, other.server[:], made.ID[:])
+				dir := other.copyDir(made.ID)
+				if when == "old base" {
+					text(other, made.ID)
+					// Old rows: the view knows the tips of the base, so the base stays.
+					e.exec(`UPDATE changesets SET created_at = 1`)
+					// A copy that is complete by itself, so the base may be gone here.
+					trimmed(t, dir, "repack", "-a", "-d", "-q")
+					e.must(os.Remove(filepath.Join(dir, "objects", "info", "alternates")))
+					e.must(os.RemoveAll(filepath.Join(other.data, "git", "base")))
+				}
+				id := e.block(secret)
+				e.startRemoval(id)
+				for range 10 {
+					e.exec(`UPDATE jobs SET run_after=0 WHERE kind LIKE 'removal%' AND attempts=0`)
+					e.removalJobs()
+					other.removalJobs()
+				}
+				e.removalDone(id)
+				now := t.TempDir()
+				trimmed(t, now, "clone", "--quiet", "--mirror", other.url("ana/fork"), "now")
+				trimmed(t, now+"/now", "fsck", "--full")
+				if log := trimmed(t, now+"/now", "log", "--all", "-p"); strings.Contains(log, secret) || !strings.Contains(log, "clean") {
+					t.Error("the clone:", log)
+				}
+			})
+		})
+	}
+}

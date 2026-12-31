@@ -21,8 +21,10 @@ import (
 )
 
 const (
-	scanStep  = 200        // contents between two stored positions
-	scanSlack = 60_000_000 // µs: a transaction can commit this long after it took its time
+	scanStep = 200 // contents between two stored positions
+	// µs: a row can commit 60 s after it took its time, and its time is from the
+	// clock of one server, which can be 120 s behind that of another.
+	scanSlack = 180_000_000
 )
 
 // progress is removals.position.

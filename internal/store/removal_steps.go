@@ -73,26 +73,26 @@ func (s *Store) AddRemovalSteps(ctx context.Context, id format.RowID, step strin
 	})
 }
 
-// stepWait is how long a step may be due before removal_get says that nobody
-// takes it: longer than the takeover of a dead home.
+// stepWait is how long a step may be due, and without a worker, before
+// removal_get says that it waits: longer than the takeover of a dead home.
 const stepWait = 2 * time.Minute
 
 // RemovalStepsLeft counts the steps of a removal that are not done. If one has
-// been due for long and no server took it, removal_get says so.
+// been due for long and no server works on it, removal_get says so.
 func (s *Store) RemovalStepsLeft(ctx context.Context, id format.RowID) (int, error) {
 	t, err := s.clock(ctx, s.db.Read)
 	if err != nil {
 		return 0, err
 	}
 	var left, waiting int
-	if err := s.db.Read.QueryRowContext(ctx, `SELECT count(*), coalesce(sum(CASE WHEN attempts=0 AND run_after<$1 THEN 1 ELSE 0 END), 0)
+	if err := s.db.Read.QueryRowContext(ctx, `SELECT count(*), coalesce(sum(CASE WHEN run_after<$1 AND lease_until<$1 THEN 1 ELSE 0 END), 0)
 		FROM jobs WHERE job_key LIKE $2`, t-stepWait.Microseconds(), stepJobs(id)).Scan(&left, &waiting); err != nil {
 		return 0, err
 	}
 	if waiting == 0 {
 		return left, nil
 	}
-	cause := fmt.Sprintf("no server has taken the work on %d repositories: is a server with free disk space running?", waiting)
+	cause := fmt.Sprintf("the work on %d repositories waits for its home: is a server with free disk space running?", waiting)
 	return left, s.update(ctx, func(tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx, `UPDATE removals SET last_error=$1 WHERE removal_id=$2 AND state IN ('blocked','running')`,
 			cause, id[:])
