@@ -1591,6 +1591,51 @@ func TestRestoreOfErasedFileThatWasMaskedInAGonePool(t *testing.T) {
 	})
 }
 
+// The mask of the pool of ana/app was made while ana/two was in it, and ana/app
+// then left that pool and took the file whole. After a restore from before all
+// this, the masked form does not come back.
+func TestRestoreOfFileMaskedInThePoolThatAppLeft(t *testing.T) {
+	onDiskAndBucket(t, func(t *testing.T, s *Store, dsn string) {
+		repo := appRepo(t, s)
+		serverAdminAccount(t, s, ana)
+		_, err := visibility(t, s, "ana/app", "public")
+		must(t, err)
+		head := commit(t, s, repo, "one", map[string]string{"notes": "hunter2 and swordfish and the diagnosis of eve"})
+		move(t, s, repo, main_, head)
+		var forks []format.RowID
+		for _, to := range []string{"ana/copy", "ana/two"} {
+			made, err := s.RepoFork(ctx, ana, format.RowID{}, RepoForkInput{Repo: "ana/app", To: to})
+			must(t, err)
+			forks = append(forks, made.ID)
+		}
+		backup, err := s.Backup(ctx, dsn, filepath.Join(t.TempDir(), "backups"))
+		must(t, err)
+		leave := func(name string, confirm ...string) {
+			_, err := visibility(t, s, name, "private", confirm...)
+			must(t, err)
+			runJobs(t, s, "split_pool")
+			runJobs(t, s, "collect")
+		}
+		leave("ana/copy", repo.String(), forks[1].String())
+		for _, x := range []struct {
+			repo, find string
+			id         format.RowID
+		}{{"ana/copy", "hunter2", forks[0]}, {"ana/app", "swordfish", repo}} {
+			onlyRow(t, s, RemovalCreateInput{Repo: x.repo, Literals: []RemovalLiteral{{Find: x.find}}}, poolID(t, s, x.id), true)
+		}
+		leave("ana/app", forks[1].String())
+		onlyRow(t, s, RemovalCreateInput{Repo: "ana/app", Files: []RemovalFile{{Path: "notes", Rev: tipOf(t, s, repo, main_).String()}}},
+			poolID(t, s, repo), true)
+		again := restoredStore(t, s, dsn, backup)
+		ran(t, again, repo)
+		if got := fileAt(t, again, poolID(t, again, repo), head, "notes"); !strings.HasPrefix(got, "erased ") {
+			t.Errorf("notes is %q, the removals took it whole", got)
+		}
+		noTrace(t, again, "the diagnosis of eve")
+		noFaults(t, again)
+	})
+}
+
 // The mask makes of the file the bytes of an ordinary file, which no removal
 // erased. It stays.
 func TestRestoreKeepsFileWithBytesOfMask(t *testing.T) {

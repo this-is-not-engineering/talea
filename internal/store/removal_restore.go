@@ -374,8 +374,8 @@ func formsOf(records []RemovalRecord, id format.ID) []format.ID {
 // erasedLater gives, by content of this pool, the new content of a later removal
 // of another pool that erased it whole. This pool may only mask it: a masked
 // form would stay, and a file that only has the bytes of such a form is not to
-// go. So what the other pool erased, and what it had masked that from, get that
-// new content at once, before this pool masks them.
+// go. So what the other pool erased, and what a removal of any pool had masked
+// that from, get that new content at once, before this pool masks them.
 func (s *Store) erasedLater(ctx context.Context, pool format.RowID, records []RemovalRecord, i int) (map[format.ID]*Content, error) {
 	out := map[format.ID]*Content{}
 	for j := i + 1; j < len(records); j++ {
@@ -398,7 +398,7 @@ func (s *Store) erasedLater(ctx context.Context, pool format.RowID, records []Re
 			ids := []format.ID{format.ID(t.ID)}
 			for _, h := range slices.Backward(records[:j]) {
 				for _, x := range h.Targets {
-					if h.Pool == g.Pool && x.Kind == "content" && len(x.Replacement) == len(format.ID{}) &&
+					if x.Kind == "content" && len(x.Replacement) == len(format.ID{}) &&
 						slices.Contains(ids, format.ID(x.Replacement)) {
 						ids = append(ids, format.ID(x.ID))
 					}
