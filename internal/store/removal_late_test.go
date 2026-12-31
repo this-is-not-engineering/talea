@@ -2060,6 +2060,32 @@ func TestRestoreMaskedFileStaysBesideTheForkThatLeft(t *testing.T) {
 	})
 }
 
+// A fork with its own pool masks a text and ends, and a removal of ana/app takes
+// along its file. The backup from before brings the fork back: its file is
+// masked, not erased.
+func TestRestoreFileOfGoneForkStaysMasked(t *testing.T) {
+	quick(t)
+	const file = "hunter2 and swordfish and the diagnosis of eve"
+	eachBackup(t, func(t *testing.T, s *Store, dsn string) {
+		inBucket(t, s)
+		repo, fork, shared := forkedApp(t, s, "one")
+		moveAll(t, s, callOf(repo, to("refs/heads/n", format.ID{}, commit(t, s, repo, "two", map[string]string{"notes": file}, shared))))
+		own := commit(t, s, fork, "own", map[string]string{"notes": file, "x": "opensesame"}, shared)
+		moveAll(t, s, callOf(fork, to("refs/heads/own", format.ID{}, own)))
+		splitFork(t, s, fork)
+		backup, err := s.Backup(ctx, dsn, filepath.Join(t.TempDir(), "backups"))
+		must(t, err)
+		onlyRow(t, s, RemovalCreateInput{Repo: "ana/copy", Literals: []RemovalLiteral{{Find: "opensesame"}}}, poolID(t, s, fork), true)
+		deleteFork(t, s, fork)
+		onlyRow(t, s, masks("hunter2"), poolID(t, s, repo), true)
+		again := restoredStore(t, s, dsn, backup)
+		ran(t, again, repo)
+		if got := fileAt(t, again, poolID(t, again, fork), own, "notes"); got != defaultMask+" and swordfish and the diagnosis of eve" {
+			t.Errorf("notes of the fork is %q", got)
+		}
+	})
+}
+
 // With all_pools and files without rev, the row of another repository takes the
 // files of a gone pool. Those of ana/app come back from the pool it has got.
 func TestRestoreKeepsFilesThatAnotherRowSwept(t *testing.T) {
