@@ -18,6 +18,8 @@ import (
 	"fmt"
 	"log/slog"
 	"math/big"
+	"net"
+	"net/http"
 	"runtime/debug"
 	"sync"
 	"time"
@@ -49,6 +51,7 @@ type peers struct {
 	mu    sync.Mutex
 	known map[[32]byte]knownCert
 	conns map[string]peerConn // by address
+	webs  map[string]peerWeb  // for git, by address
 }
 
 type knownCert struct {
@@ -74,7 +77,7 @@ func newPeers(d *db.DB) (*peers, error) {
 		return nil, err
 	}
 	return &peers{db: d, cert: tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key},
-		known: map[[32]byte]knownCert{}, conns: map[string]peerConn{}}, nil
+		known: map[[32]byte]knownCert{}, conns: map[string]peerConn{}, webs: map[string]peerWeb{}}, nil
 }
 
 // close closes the connections to other servers.
@@ -83,6 +86,9 @@ func (p *peers) close() {
 	defer p.mu.Unlock()
 	for _, c := range p.conns {
 		c.Close()
+	}
+	for _, w := range p.webs {
+		w.CloseIdleConnections()
 	}
 }
 
@@ -222,4 +228,42 @@ func (p *peers) grpcServer(log *slog.Logger) *grpc.Server {
 		grpc.MaxConcurrentStreams(1000),
 		grpc.MaxRecvMsgSize(maxMessage),
 		grpc.MaxSendMsgSize(maxMessage))
+}
+
+type peerWeb struct {
+	hash [32]byte
+	*http.Transport
+}
+
+// web is dial for the git port: HTTP/2 with the same certificates.
+func (p *peers) web(addr string, want [32]byte) *http.Transport {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	old, found := p.webs[addr]
+	if found && old.hash == want {
+		return old.Transport
+	}
+	if found {
+		old.CloseIdleConnections()
+	}
+	protocols := new(http.Protocols)
+	protocols.SetHTTP2(true)
+	// No Proxy: the addresses of servers are internal.
+	t := &http.Transport{TLSClientConfig: p.clientTLS(want, "h2"), Protocols: protocols, HTTP2: peerHTTP2(),
+		DialContext: (&net.Dialer{Timeout: 5 * time.Second}).DialContext, TLSHandshakeTimeout: 5 * time.Second}
+	p.webs[addr] = peerWeb{want, t}
+	return t
+}
+
+// peerHTTP2 finds a peer that is stopped, also within a long answer.
+func peerHTTP2() *http.HTTP2Config {
+	return &http.HTTP2Config{SendPingTimeout: 10 * time.Second, PingTimeout: 5 * time.Second, MaxConcurrentStreams: 1000}
+}
+
+// gitServer is the server of the port after the gRPC port.
+func (p *peers) gitServer(h http.Handler, log *slog.Logger) *http.Server {
+	protocols := new(http.Protocols)
+	protocols.SetHTTP2(true)
+	return &http.Server{Handler: h, TLSConfig: p.serverTLS("h2"), Protocols: protocols, HTTP2: peerHTTP2(),
+		ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute, ErrorLog: slog.NewLogLogger(log.Handler(), slog.LevelWarn)}
 }

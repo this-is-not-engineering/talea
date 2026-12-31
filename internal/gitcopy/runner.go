@@ -113,6 +113,14 @@ func requestOf(ctx context.Context, addr netip.Addr, repo string) (*http.Request
 	return r, nil
 }
 
+// Relayed is for a run that another server makes. Only that one knows when the
+// client may be silent, and it cuts the answer then: this one must not be first.
+func Relayed(r GitRun) {
+	if p, ok := r.In.(interface{ Patience(time.Duration) }); ok && (r.Service == "receive-pack" || !r.Stateless) {
+		p.Patience(runLimit)
+	}
+}
+
 // wait tells In how long the client may be silent now.
 func wait(in io.Reader, d time.Duration) {
 	if w, ok := in.(interface{ Wait(time.Duration) }); ok {

@@ -104,12 +104,13 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger, listening func(net.
 		return err
 	}
 	access.Host, access.AnonymousRead = cfg.Host(), cfg.AnonymousRead
-	internal, err := s.listenInternal()
+	internal, internalGit, err := s.listenInternal()
 	if err != nil {
 		return err
 	}
 	if internal != nil {
 		defer internal.Close()
+		defer internalGit.Close()
 		defer s.peers.close()
 	}
 	if err := s.enter(ctx, name, key); err != nil {
@@ -146,6 +147,7 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger, listening func(net.
 	landing.PublicURL = strings.TrimSuffix(cfg.PublicURL, "/")
 	landing.AtHome(s.id, copies)
 	copies.LandWith(landPushed(landing))
+	copies.RouteTo(s.forwardGit(copies.Local()))
 	if err := copies.Hooks(); err != nil {
 		return err
 	}
@@ -159,7 +161,8 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger, listening func(net.
 	signInRoutes(mux, d, limiter, issuers, publicURL, log)
 	mux.Handle("/", api.New(api.Config{DB: d, Store: st, Limiter: limiter, Key: key, Server: s.id, DataDir: cfg.DataDir, Log: log,
 		Copies: copies, CredentialKey: credentials, Importer: imports, Probe: imports.Probe,
-		PublicURL: publicURL, Issuers: issuers, Merger: landing, Writes: writes{s, landing}}))
+		PublicURL: publicURL, Issuers: issuers, Merger: landing, Writes: writes{s, landing},
+		Bundles: s.forwardBundle(api.LocalBundle(imports, cfg.DataDir))}))
 	web := &http.Server{Handler: cfg.withCallerAddr(withFollowHook(mux, followHook(d, st, limiter, log))), ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout: time.Minute, // an upload moves it with each read
 		IdleTimeout: 2 * time.Minute, ErrorLog: slog.NewLogLogger(log.Handler(), slog.LevelWarn)}
@@ -195,13 +198,21 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger, listening func(net.
 	go func() { defer close(keptDone); copies.KeepCurrent(jobs) }()
 	go st.WatchRemovals(run)
 	go func() { defer close(leaseDone); s.keepLease(run, fail) }()
-	served := make(chan error, 3)
+	served := make(chan error, 4)
 	var rpc *grpc.Server
+	var gitPeers *http.Server
 	if internal != nil {
 		// Only now is the server complete; who called since register has waited.
 		rpc = s.peers.grpcServer(log)
 		internalpb.RegisterWriteServiceServer(rpc, writeService{s: s, m: landing})
 		defer rpc.Stop()
+		gitPeers = s.peers.gitServer(gitHome{s, copies.Local(), api.LocalBundle(imports, cfg.DataDir), log}.handler(), log)
+		defer gitPeers.Close()
+		go func() {
+			if err := gitPeers.ServeTLS(internalGit, "", ""); !errors.Is(err, http.ErrServerClosed) {
+				served <- err
+			}
+		}()
 		go func() {
 			if err := rpc.Serve(internal); err != nil {
 				served <- err
@@ -262,9 +273,13 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger, listening func(net.
 		web.Close()
 	}
 	<-sshClosed
-	// The internal port last, in what is left of the time: the requests of other
+	// The internal ports last, in what is left of the time: the requests of other
 	// servers may wait for this one.
 	if rpc != nil {
+		if err := gitPeers.Shutdown(closing); err != nil {
+			log.Warn("requests of other servers did not end", "cause", err.Error())
+			gitPeers.Close()
+		}
 		cut := context.AfterFunc(closing, rpc.Stop)
 		rpc.GracefulStop()
 		cut()

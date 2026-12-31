@@ -57,6 +57,8 @@ type Config struct {
 	// Of the imports: the key of their credentials, and who takes a bundle.
 	CredentialKey []byte
 	Importer      *gitcopy.Importer // nil: no bundle is taken
+	// Bundles takes a bundle to the home of the repository; nil: this server is it.
+	Bundles Bundler
 	// Of the follows: who asks a source for the first time, nil: none, and the
 	// public_url without a slash at its end, for the address of the hook.
 	Probe     func(context.Context, *access.Caller, string, *store.ImportCredential) (string, error)
@@ -104,6 +106,9 @@ func newAPI(c Config) *api {
 	}
 	if c.Writes == nil {
 		c.Writes = c.Merger
+	}
+	if c.Bundles == nil {
+		c.Bundles = LocalBundle(c.Importer, c.DataDir)
 	}
 	a := &api{Config: c, read: read.New(c.Store), merge: c.Merger,
 		ops: map[string]*operation{}, mux: http.NewServeMux(),

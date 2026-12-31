@@ -5,6 +5,7 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 
 	"google.golang.org/grpc/codes"
@@ -17,18 +18,29 @@ import (
 	"github.com/this-is-not-engineering/talea/internal/store"
 )
 
-// listenInternal makes the certificate of this start and takes internal_addr,
-// both before the start writes anything: register puts them into the row of this
-// server, and others may call at once. Without internal_addr there is neither.
-func (s *instance) listenInternal() (net.Listener, error) {
+// listenInternal makes the certificate of this start and takes internal_addr
+// and the port after it, for git, both before the start writes anything:
+// register puts them into the row of this server, and others may call at once.
+// Without internal_addr there is neither.
+func (s *instance) listenInternal() (rpc, git net.Listener, err error) {
 	if s.cfg.InternalAddr == "" {
-		return nil, nil
+		return nil, nil, nil
 	}
-	var err error
 	if s.peers, err = newPeers(s.db); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return net.Listen("tcp", s.cfg.InternalAddr)
+	if rpc, err = net.Listen("tcp", s.cfg.InternalAddr); err != nil {
+		return nil, nil, err
+	}
+	addr, err := gitAddr(rpc.Addr().String())
+	if err == nil {
+		git, err = net.Listen("tcp", addr)
+	}
+	if err != nil {
+		rpc.Close()
+		return nil, nil, fmt.Errorf("the port after internal_addr, for git: %w", err)
+	}
+	return rpc, git, nil
 }
 
 // writeService answers another server as the home. It never forwards.
