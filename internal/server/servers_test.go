@@ -9,6 +9,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"log/slog"
@@ -77,14 +78,35 @@ type cluster struct {
 	bucket *taltest.S3
 }
 
+// outgoingFrom is the first port that the system gives a connection that goes
+// out.
+func outgoingFrom() int {
+	low := 32768 // the default of Linux, for a system that does not say
+	b, _ := os.ReadFile("/proc/sys/net/ipv4/ip_local_port_range")
+	fmt.Sscan(string(b), &low)
+	return low
+}
+
+// portsTried starts anywhere, so that two test programs hardly meet.
+var portsTried = func() *atomic.Uint32 {
+	n := new(atomic.Uint32)
+	n.Store(mrand.Uint32N(1 << 30))
+	return n
+}()
+
 // freePorts gives an address whose port and the next one are free: the two
-// internal ports of a server.
+// internal ports of a server. A server that is killed and started again binds
+// them a second time, so they are below the range of outgoing connections,
+// where no connection can have taken one meanwhile.
 func freePorts(t *testing.T) string {
 	t.Helper()
+	half := outgoingFrom() / 2
 	for range 100 {
-		first, err := net.Listen("tcp", "127.0.0.1:0")
-		must(t, err)
-		port := first.Addr().(*net.TCPAddr).Port
+		port := half + int(portsTried.Add(1))*2%(half-1)
+		first, err := net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(port))
+		if err != nil {
+			continue
+		}
 		second, err := net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(port+1))
 		first.Close()
 		if err != nil {
@@ -95,6 +117,16 @@ func freePorts(t *testing.T) string {
 	}
 	t.Fatal("no free ports")
 	return ""
+}
+
+func TestFreePortsBelowOutgoing(t *testing.T) {
+	for range 20 {
+		_, port, err := net.SplitHostPort(freePorts(t))
+		must(t, err)
+		if n, err := strconv.Atoi(port); err != nil || n+1 >= outgoingFrom() {
+			t.Error("a connection that goes out can take the port", port, err)
+		}
+	}
 }
 
 // newCluster makes the configuration of n servers: one database, one bucket, the
