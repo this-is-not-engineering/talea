@@ -187,6 +187,9 @@ func (s *Store) Verify(ctx context.Context, rebuildReached bool, report func(Fau
 	if err := s.noErasedText(ctx, &sum, report); err != nil {
 		return sum, err
 	}
+	if err := s.erasedPlaces(ctx, &sum, report); err != nil {
+		return sum, err
+	}
 
 	found, err := s.strays(ctx)
 	if err != nil {

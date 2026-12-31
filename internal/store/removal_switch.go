@@ -211,6 +211,8 @@ type RemovalRecord struct {
 	Edits        map[string][]edit `json:"edits"` // by target id: content and tail
 	Restore      []restorePrint    `json:"restore_prints"`
 	Paths        []restorePrint    `json:"restore_paths"`
+	// Where the contents that go whole stood, for erased_place of tal verify.
+	Places []erasedPlace `json:"places,omitempty"`
 	// The blocks that the removal took over with from.
 	Took []format.RowID `json:"took,omitempty"`
 }
@@ -418,6 +420,9 @@ func (s *Store) RemovalWriteFile(ctx context.Context, id format.RowID) error {
 		return nil
 	}
 	if err != nil {
+		return err
+	}
+	if f.Places, err = s.placesOf(ctx, j, targets, key); err != nil {
 		return err
 	}
 	for _, l := range j.req.Literals {
