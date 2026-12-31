@@ -6,6 +6,7 @@ package server
 import (
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/this-is-not-engineering/talea/internal/access"
+	"github.com/this-is-not-engineering/talea/internal/api"
 	"github.com/this-is-not-engineering/talea/internal/db"
 	"github.com/this-is-not-engineering/talea/internal/format"
 	"github.com/this-is-not-engineering/talea/internal/internalpb"
@@ -74,7 +76,7 @@ func (w writes) Land(ctx context.Context, c *access.Caller, in merge.Land) (out 
 			out.Already = false
 		}
 	}
-	return out, err
+	return out, ownKey(mine, err)
 }
 
 func (w writes) SetRef(ctx context.Context, c *access.Caller, in merge.RefSet) (out merge.RefSetOutput, err error) {
@@ -82,7 +84,8 @@ func (w writes) SetRef(ctx context.Context, c *access.Caller, in merge.RefSet) (
 	if err != nil {
 		return out, err
 	}
-	if r.RequestKey == "" {
+	mine := r.RequestKey == ""
+	if mine {
 		r.RequestKey = rand.Text()
 	}
 	var repo format.RowID
@@ -102,7 +105,22 @@ func (w writes) SetRef(ctx context.Context, c *access.Caller, in merge.RefSet) (
 			out, err = refSetOutput(r.Ref, res)
 			return err
 		})
-	return out, err
+	return out, ownKey(mine, err)
+}
+
+// ownKey is err for a call without a request_key: it must not ask the caller to
+// send a new one.
+func ownKey(mine bool, err error) error {
+	if err == nil || !mine {
+		return err
+	}
+	d := api.Describe(err)
+	// A detail of the home is still JSON.
+	if reason, _ := json.Marshal(d.Details["reason"]); string(reason) != `"request_key"` {
+		return err
+	}
+	d.Message = "the ref changed again after an earlier try of this call moved it; read the ref and call again"
+	return &d
 }
 
 // atHome runs here if this server is the home of repo, else there with the home.

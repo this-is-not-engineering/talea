@@ -11,7 +11,9 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -19,6 +21,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -30,6 +33,8 @@ import (
 	"github.com/this-is-not-engineering/talea/internal/access"
 	"github.com/this-is-not-engineering/talea/internal/api"
 	"github.com/this-is-not-engineering/talea/internal/db"
+	"github.com/this-is-not-engineering/talea/internal/fault"
+	"github.com/this-is-not-engineering/talea/internal/format"
 	"github.com/this-is-not-engineering/talea/internal/internalpb"
 	"github.com/this-is-not-engineering/talea/internal/taltest"
 )
@@ -140,6 +145,19 @@ func (c *cluster) setRef(i int, ref, expect, to, more string) (int, map[string]a
 	return c.ask(i, "ref_set", `{"repo":"ana/shop","ref":"`+ref+`","expect":`+q(expect)+`,"to":`+q(to)+more+`}`)
 }
 
+// mcp calls a tool of server i.
+func (c *cluster) mcp(i int, tool, args string) (int, map[string]any) {
+	c.t.Helper()
+	res, err := c.send("POST", c.nodes[i].url+"/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"`+
+		tool+`","arguments":`+args+`}}`), "Authorization", "Bearer "+c.w.token, "Content-Type", "application/json",
+		"Accept", "application/json, text/event-stream")
+	must(c.t, err)
+	defer res.Body.Close()
+	var out map[string]any
+	must(c.t, json.NewDecoder(res.Body).Decode(&out))
+	return res.StatusCode, out
+}
+
 // shop starts two servers, of which the first is the home of ana/shop, with a
 // default branch.
 func shop(t *testing.T, w world, env ...string) (c *cluster, root string) {
@@ -200,6 +218,13 @@ func TestForwardedAnswers(t *testing.T) {
 		}
 		alike(200, "already", land("main", tip, ""))
 		alike(200, "dry run", land("main", beside, `,"dry_run":true`))
+		// The text for an agent too says that a forwarded dry run moved nothing.
+		over := alike(200, "dry run over MCP", func(i int) (int, map[string]any) {
+			return c.mcp(i, "land", `{"repo":"ana/shop","ref":"main","source":"`+beside+`","dry_run":true}`)
+		})
+		if s, _ := json.Marshal(over); !bytes.Contains(s, []byte("== dry run: ")) {
+			t.Error("a dry run over MCP:", string(s))
+		}
 		alike(409, "conflict", land("main", clash, ""))
 		alike(409, "conflict of a dry run", land("main", clash, `,"dry_run":true`))
 		conflict := alike(409, "conflict from a fork", land("main", forked, `,"source_repo":"ana/fork"`))
@@ -249,6 +274,30 @@ func TestForwardedAnswers(t *testing.T) {
 			t.Error("a tag as a value:", code, out, tags)
 		}
 		alike(400, "a key of another move", set("other", "", root, `,"request_key":"k","tag":{"message":""}`))
+
+		// The home deletes the file of a merge that another draft holds already.
+		lines := c.draft("ana/shop", "", "m", `a\n.\n.\n.\nz\n`)
+		if code, out := c.setRef(0, "merged", "", lines, ""); code != 200 {
+			t.Fatal(code, out)
+		}
+		base, _ := format.HashContent([]byte("a\n.\n.\n.\nz\n"))
+		change := func(text string) string {
+			return c.ok(0, "changeset_create", `{"repo":"ana/shop","parent_id":"`+lines+`","message":"m","changes":[{"path":"m","base_content_id":"`+
+				base.String()+`","text":"`+text+`"}]}`)["changeset_id"].(string)
+		}
+		one, two := change(`A\n.\n.\n.\nz\n`), change(`a\n.\n.\n.\nZ\n`)
+		c.draft("ana/shop", "", "both", `A\n.\n.\n.\nZ\n`)
+		if code, out := c.land(0, "merged", one, ""); code != 200 {
+			t.Fatal(code, out)
+		}
+		files := len(c.bucket.Keys("cluster"))
+		code, merged := c.land(1, "merged", two, "")
+		if code != 200 || len(merged["merged_files"].([]any)) != 1 {
+			t.Fatal("no merge:", code, merged)
+		}
+		if now := c.bucket.Keys("cluster"); len(now) != files {
+			t.Error("files that no row needs stay:", len(now)-files, now)
+		}
 	})
 }
 
@@ -269,19 +318,7 @@ func TestWriteServiceRefuses(t *testing.T) {
 		}
 		source := unhex(out["changeset_id"].(string))
 
-		d, err := db.Open(ctx, w.cfg.DSN())
-		must(t, err)
-		defer d.Close()
-		var hash, repo []byte
-		must(t, d.Read.QueryRowContext(ctx, `SELECT cert_sha256 FROM servers`).Scan(&hash))
-		must(t, d.Read.QueryRowContext(ctx, `SELECT repo_id FROM repos`).Scan(&repo))
-		p, err := newPeers(d)
-		must(t, err)
-		row(t, d, p, time.Minute)
-		conn, err := p.dial(w.cfg.InternalAddr, [32]byte(hash))
-		must(t, err)
-		defer conn.Close()
-		home := internalpb.NewWriteServiceClient(conn)
+		d, home, repo := asServer(t, w)
 
 		var ana *access.Caller
 		var revoked access.NewToken
@@ -354,6 +391,93 @@ func TestWriteServiceRefuses(t *testing.T) {
 			t.Error("the caller itself:", a, err)
 		}
 		r.stop()
+		must(t, r.wait(t))
+	})
+}
+
+// asServer calls the WriteService of the only server as another server does, and
+// gives its repository.
+func asServer(t *testing.T, w world) (*db.DB, internalpb.WriteServiceClient, []byte) {
+	t.Helper()
+	d, err := db.Open(ctx, w.cfg.DSN())
+	must(t, err)
+	t.Cleanup(func() { d.Close() })
+	var hash, repo []byte
+	must(t, d.Read.QueryRowContext(ctx, `SELECT cert_sha256 FROM servers`).Scan(&hash))
+	must(t, d.Read.QueryRowContext(ctx, `SELECT repo_id FROM repos`).Scan(&repo))
+	p, err := newPeers(d)
+	must(t, err)
+	row(t, d, p, time.Minute)
+	conn, err := p.dial(w.cfg.InternalAddr, [32]byte(hash))
+	must(t, err)
+	t.Cleanup(func() { conn.Close() })
+	return d, internalpb.NewWriteServiceClient(conn), repo
+}
+
+// A stop waits for the call of another server that runs.
+func TestStopAnswersAServer(t *testing.T) {
+	each(t, func(t *testing.T, w world) {
+		w.cfg.InternalAddr = freePorts(t)
+		var armed atomic.Bool
+		held, release := make(chan struct{}), make(chan struct{})
+		fault.Hook = func(name string) {
+			if name == "move.committed" && armed.CompareAndSwap(true, false) {
+				close(held)
+				<-release
+			}
+		}
+		t.Cleanup(func() { fault.Hook = nil })
+		r := start(t, w.cfg)
+		let := sync.OnceFunc(func() { close(release) })
+		t.Cleanup(let) // a failed test must not leave the call held
+		if code, out := ask(t, r.url, w.token, "repo_create", `{"repo":"ana/shop"}`); code != 200 {
+			t.Fatal(out)
+		}
+		code, out := ask(t, r.url, w.token, "changeset_create",
+			`{"repo":"ana/shop","parent_id":null,"message":"m","changes":[{"path":"a","text":"a"}]}`)
+		if code != 200 {
+			t.Fatal(out)
+		}
+		source := unhex(out["changeset_id"].(string))
+		d, home, repo := asServer(t, w)
+		var ana *access.Caller
+		must(t, d.Tx(ctx, func(tx *sql.Tx) (err error) {
+			ana, err = access.Resolve(ctx, tx, access.Credential{Token: w.token}, "http")
+			return err
+		}))
+
+		type answered struct {
+			res *internalpb.MoveRefResponse
+			err error
+		}
+		got := make(chan answered, 1)
+		armed.Store(true)
+		go func() {
+			res, err := home.MoveRef(ctx, &internalpb.MoveRefRequest{Caller: toWire(ana), RepoId: repo, Ref: "refs/heads/x", ToId: source})
+			got <- answered{res, err}
+		}()
+		select {
+		case <-held:
+		case a := <-got:
+			t.Fatal("the call was not held:", a.res, a.err)
+		}
+		r.stop()
+		// The public port closes first, the internal one right after it.
+		for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+			res, err := quick.Get(r.url + "/healthz")
+			if err != nil {
+				break
+			}
+			res.Body.Close()
+			if time.Now().After(deadline) {
+				t.Fatal("the public port stays open")
+			}
+		}
+		time.Sleep(time.Second)
+		let()
+		if a := <-got; a.err != nil || a.res.GetMoved() == nil {
+			t.Error("the call of a server at a stop:", a.res, a.err)
+		}
 		must(t, r.wait(t))
 	})
 }
@@ -552,11 +676,17 @@ func TestLostAnswer(t *testing.T) {
 		if cut["already"] != false || cut["mapping"] == nil {
 			t.Error("the lost land:", cut)
 		}
-		for _, m := range []map[string]any{calm, cut} {
-			without(m, "ref", "move_no", "event_no", "merged_files")
+		// The ids of a rebase hold the time, so those of the two can differ.
+		alike := func(m map[string]any) map[string]any {
+			return without(maps.Clone(m), "ref", "move_no", "event_no", "merged_files", "new", "new_git_id", "mapping")
 		}
-		if !reflect.DeepEqual(calm, cut) {
+		if !reflect.DeepEqual(alike(calm), alike(cut)) {
 			t.Errorf("land:\n undisturbed %v\n lost answer %v", calm, cut)
+		}
+		has := c.ok(0, "ref_list", `{"repo":"ana/shop","prefix":"refs/heads/cut"}`)["refs"].([]any)[0].(map[string]any)
+		if git, _ := cut["new_git_id"].(string); git == "" || cut["new"] != has["changeset_id"] ||
+			!reflect.DeepEqual(cut["mapping"], []any{map[string]any{"from": beside, "to": cut["new"]}}) {
+			t.Error("the lost land:", cut, "and the ref has", has)
 		}
 
 		tag := func(i int, name string) func() (int, map[string]any) {
@@ -565,17 +695,34 @@ func TestLostAnswer(t *testing.T) {
 			}
 		}
 		out := disturbed("refs/tags/cut", 1, 1100*time.Millisecond, tag(1, "cut"))
-		var has string
+		var tagged string
 		for _, r := range c.ok(0, "ref_list", `{"repo":"ana/shop","prefix":"refs/tags/"}`)["refs"].([]any) {
-			has, _ = r.(map[string]any)["tag_id"].(string)
+			tagged, _ = r.(map[string]any)["tag_id"].(string)
 		}
-		if out["new"] != has || out["old"] != nil {
-			t.Error("the lost tag answers", out, "and the ref has", has)
+		if out["new"] != tagged || out["old"] != nil {
+			t.Error("the lost tag answers", out, "and the ref has", tagged)
 		}
 
 		gone := disturbed("refs/heads/cut", 3, 0, func() (int, map[string]any) { return c.setRef(1, "cut", cut["new"].(string), "", "") })
 		if gone["new"] != nil || gone["old"] != cut["new"] {
 			t.Error("the lost deletion:", gone)
+		}
+
+		// Somebody deletes the new branch before the second try. The caller sent
+		// no key, so the answer must not ask for another one.
+		cuts := p.cuts.Load()
+		deleted := func() bool {
+			if rows("refs/heads/undone") < 1 {
+				return false
+			}
+			code, _ := c.post(0, "ref_set", `{"repo":"ana/shop","ref":"refs/heads/undone","expect":"`+tip+`","to":null}`)
+			return code == 200
+		}
+		p.done.Store(&deleted)
+		code, undone := c.setRef(1, "undone", "", tip, "")
+		if s := fmt.Sprint(undone); code != 400 || p.cuts.Load() != cuts+1 || rows("refs/heads/undone") != 2 ||
+			strings.Contains(s, "new key") || !strings.Contains(s, "call again") {
+			t.Error("a branch deleted between the tries:", code, undone, "cuts", p.cuts.Load()-cuts)
 		}
 	})
 }
