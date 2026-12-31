@@ -1,0 +1,17 @@
+POST /v1/repo_place
+{
+  "repo": "ana/new",
+  "home": "b"
+}
+
+503
+Content-Type: application/json
+Retry-After: <s>
+{
+  "error": {
+    "code": "unavailable",
+    "message": "no live server has this name",
+    "retry": true,
+    "retry_after_ms": <ms>
+  }
+}

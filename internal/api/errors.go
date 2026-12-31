@@ -162,6 +162,8 @@ func (a *api) toError(st *request, err error) *apiError {
 	case errors.As(err, &refused) && codeOf(refused.Code) != "":
 		e := coded(codeOf(refused.Code), refused.Message, refused.Details)
 		return e.wait(refused.RetryAfter)
+	case errors.Is(err, store.ErrNotLive):
+		return (&apiError{Code: "unavailable", Message: "no live server has this name", status: 503}).wait(unavailableWait)
 	case errors.Is(err, store.ErrBlocked):
 		return (&apiError{Code: "unavailable", Message: "a removal blocks this", status: 503}).wait(unavailableWait)
 	case internal:

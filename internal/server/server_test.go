@@ -86,6 +86,15 @@ func TestConfig(t *testing.T) {
 			t.Error("accepted", text)
 		}
 	}
+	// Several servers: PostgreSQL, a bucket, and an address that others can reach.
+	const shape = base + `,"database":"postgres://tal@db.example.com/tal?sslmode=verify-full","contents":{"endpoint":"https://objects.example.com","region":"r","bucket":"b"}`
+	for addr, ok := range map[string]bool{"10.0.0.1:7443": true, "tal-1.example.com:1": true, "[fd00::1]:65534": true,
+		"10.0.0.1": false, ":7443": false, "0.0.0.0:7443": false, "[::]:7443": false, "10.0.0.1:0": false,
+		"10.0.0.1:65535": false, "10.0.0.1:70000": false, "10.0.0.1:https": false} {
+		if _, err := load(t, `{`+shape+`,"internal_addr":"`+addr+`"}`); (err == nil) != ok {
+			t.Error(addr, err)
+		}
+	}
 }
 
 func TestCallerAddr(t *testing.T) {

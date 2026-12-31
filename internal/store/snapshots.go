@@ -91,8 +91,9 @@ func (s *Store) SnapshotState(ctx context.Context, repo format.RowID) (st Snapsh
 
 // SnapshotWanted tells whether something has moved since the last snapshot and
 // enough time has passed or changesets have come. repacked is the time of the
-// last full repack. wait: when to look again.
-func (s *Store) SnapshotWanted(ctx context.Context, repo, pool format.RowID, repacked time.Time) (now bool, wait time.Duration, err error) {
+// last full repack. moving: the home shall move, so what moved does not wait.
+// wait: when to look again.
+func (s *Store) SnapshotWanted(ctx context.Context, repo, pool format.RowID, repacked time.Time, moving bool) (now bool, wait time.Duration, err error) {
 	all, err := s.CopySnapshots(ctx, repo)
 	if err != nil {
 		return false, 0, err
@@ -111,7 +112,7 @@ func (s *Store) SnapshotWanted(ctx context.Context, repo, pool format.RowID, rep
 		return true, snapshotAfter, nil
 	case st.Shown <= last.EventNo:
 		return false, snapshotAfter, nil
-	case age >= snapshotAfter:
+	case moving || age >= snapshotAfter:
 		return true, snapshotAfter, nil
 	}
 	// shortcut: a look at the whole pool, only while something moved in the last

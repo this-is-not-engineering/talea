@@ -222,6 +222,13 @@ func operations() []*operation {
 			func(ctx context.Context, a *api, c *access.Caller, in store.RepoGetInput) (store.Repository, error) {
 				return a.Store.RepoRestore(ctx, c, in)
 			}),
+		op("server_list", nil, func(ctx context.Context, a *api, c *access.Caller, in store.ServerListInput) (store.ServerListOutput, error) {
+			return a.Store.ServerList(ctx, c, in)
+		}),
+		op("repo_place", func(in store.RepoPlaceInput) (string, []string) { return in.Repo, nil },
+			func(ctx context.Context, a *api, c *access.Caller, in store.RepoPlaceInput) (store.RepoPlaceOutput, error) {
+				return a.Store.RepoPlace(ctx, c, in)
+			}),
 
 		op("whoami", func(in access.WhoamiInput) (string, []string) { return in.Repo, nil }, reading(whoami)),
 		op("token_create", nil, writing(tokenCreate)),

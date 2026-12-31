@@ -9,10 +9,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/this-is-not-engineering/talea/internal/access"
@@ -126,9 +128,31 @@ func (c *Config) check() error {
 		return err
 	}
 	if c.InternalAddr != "" {
-		return errors.New("internal_addr: several servers are not built")
+		if err := c.checkInternal(); err != nil {
+			return fmt.Errorf("internal_addr: %w", err)
+		}
 	}
 	return access.CheckIssuers(c.Issuers, strings.TrimSuffix(c.PublicURL, "/"))
+}
+
+// checkInternal refuses a shape that cannot have several servers. The address is
+// written into the row of this server, so others must reach it as it stands.
+func (c *Config) checkInternal() error {
+	if c.Database == "sqlite" || c.bucket == nil {
+		return errors.New("several servers need PostgreSQL and object storage")
+	}
+	host, port, err := net.SplitHostPort(c.InternalAddr)
+	if err != nil {
+		return err
+	}
+	if a, err := netip.ParseAddr(host); host == "" || err == nil && a.IsUnspecified() {
+		return errors.New("name the host or address at which the other servers reach this one")
+	}
+	// Git traffic uses the next port.
+	if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 || n == 65535 {
+		return errors.New("the port is a number from 1 to 65534")
+	}
+	return nil
 }
 
 // DSN is the database as db.Open takes it.

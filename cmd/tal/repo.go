@@ -3,11 +3,14 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"flag"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
 	"github.com/this-is-not-engineering/talea/internal/access"
+	"github.com/this-is-not-engineering/talea/internal/read"
 	"github.com/this-is-not-engineering/talea/internal/store"
 )
 
@@ -132,6 +135,74 @@ func memberSet(ctx context.Context, args []string) error {
 	}
 	for _, t := range out.Trusts {
 		fmt.Printf("still live: trust of %s in %s %s\n", t.Service, t.Issuer, t.Claims)
+	}
+	return nil
+}
+
+func repoPlace(ctx context.Context, args []string) error {
+	f := newCommand("repo place")
+	home := f.String("home", "", "")
+	copies := f.Int64("read-copies", -1, "")
+	asJSON := f.Bool("json", false, "")
+	if err := f.parse(args, 1, 1); err != nil {
+		return err
+	}
+	in := store.RepoPlaceInput{Repo: f.arg(0), Home: *home}
+	f.Visit(func(set *flag.Flag) { // -1 is refused like any other number
+		if set.Name == "read-copies" {
+			in.ReadCopies = copies
+		}
+	})
+	c, err := newClient()
+	if err != nil {
+		return err
+	}
+	var out store.RepoPlaceOutput
+	body, err := c.call(ctx, "repo_place", in, &out)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		_, err = os.Stdout.Write(body)
+		return err
+	}
+	snapshot := "none"
+	if out.SnapshotAt != 0 {
+		snapshot = time.UnixMicro(out.SnapshotAt).UTC().Format("2006-01-02 15:04 UTC")
+	}
+	fmt.Printf("home %s epoch %d, %d read copies, snapshot %s\n", read.Show(out.Home), out.Epoch, len(out.Copies), snapshot)
+	if *home != "" && *home != out.Home {
+		fmt.Println("the home moves after a snapshot; run tal repo place again to see it")
+	}
+	return nil
+}
+
+func serverList(ctx context.Context, args []string) error {
+	f := newCommand("server list")
+	asJSON := f.Bool("json", false, "")
+	if err := f.parse(args, 0, 0); err != nil {
+		return err
+	}
+	c, err := newClient()
+	if err != nil {
+		return err
+	}
+	var out store.ServerListOutput
+	body, err := c.call(ctx, "server_list", store.ServerListInput{}, &out)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		_, err = os.Stdout.Write(body)
+		return err
+	}
+	for _, s := range out.Servers {
+		state := "gone"
+		if s.Live {
+			state = "live"
+		}
+		fmt.Printf("%s %s %s release %d, %d homes, %d read copies, %d MB free, since %s\n", read.Show(s.Name), read.Show(s.Addr),
+			state, s.Release, s.Homes, s.Copies, s.DiskFree/1e6, time.UnixMicro(s.StartedAt).UTC().Format("2006-01-02 15:04 UTC"))
 	}
 	return nil
 }

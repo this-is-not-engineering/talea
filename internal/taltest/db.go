@@ -86,7 +86,7 @@ const script = `trap '' HUP INT TERM PIPE
 dir=$1 bin=$2
 trap 'rm -rf "$dir"' EXIT
 "$bin/initdb" -D "$dir/data" -U postgres -A trust -E UTF8 --locale=C >"$dir/log" 2>&1 || { cat "$dir/log" >&2; exit 1; }
-"$bin/postgres" -D "$dir/data" -k "$dir" -p 5432 -c listen_addresses= >>"$dir/log" 2>&1 & p=$!
+"$bin/postgres" -D "$dir/data" -k "$dir" -p 5432 -c listen_addresses= -c max_connections=300 >>"$dir/log" 2>&1 & p=$!
 cat >/dev/null
 i=0
 while kill -INT "$p" 2>/dev/null && [ "$i" -lt 300 ]; do sleep 0.1; i=$((i+1)); done

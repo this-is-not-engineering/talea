@@ -78,6 +78,8 @@ With TAL_SERVER, and TAL_TOKEN or a sign-in:
   repo set <repo> [--public|--private] [--confirm-forks <id,id>] [--default-branch <branch>] [--archive|--unarchive] [--unfork]
   repo delete <repo>
   repo restore <repo>
+  repo place <repo> [--home <server>] [--read-copies <n>] [--json]
+  server list [--json]
   member set <group> <account> [--remove]
   trust add <service> --issuer <url> --claim <name=value>... --in <place> --right <right>...
       [--ref <pattern>]... [--path <path>]... [--check <pattern>]...
@@ -165,7 +167,7 @@ func run(ctx context.Context, args []string) error {
 		return errUsage
 	}
 	name, rest := args[0], args[1:]
-	if (name == "admin" || name == "db" || name == "contents" || name == "changeset" || name == "ssh-key" || name == "check" || name == "repo" || name == "follow" || name == "member" || name == "principal" || name == "grant" || name == "agent" || name == "trust" || name == "removal" || name == "identity") && len(rest) > 0 {
+	if (name == "admin" || name == "db" || name == "contents" || name == "changeset" || name == "ssh-key" || name == "check" || name == "repo" || name == "follow" || name == "member" || name == "principal" || name == "grant" || name == "agent" || name == "trust" || name == "removal" || name == "identity" || name == "server") && len(rest) > 0 {
 		name, rest = name+" "+rest[0], rest[1:]
 	}
 	switch name {
@@ -241,6 +243,10 @@ func run(ctx context.Context, args []string) error {
 		return repoDelete(ctx, rest)
 	case "repo restore":
 		return repoRestore(ctx, rest)
+	case "repo place":
+		return repoPlace(ctx, rest)
+	case "server list":
+		return serverList(ctx, rest)
 	case "member set":
 		return memberSet(ctx, rest)
 	case "mcp":

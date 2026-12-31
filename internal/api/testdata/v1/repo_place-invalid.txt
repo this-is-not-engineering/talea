@@ -1,0 +1,15 @@
+POST /v1/repo_place
+{
+  "repo": "ana/new",
+  "read_copies": 6
+}
+
+400
+Content-Type: application/json
+{
+  "error": {
+    "code": "invalid",
+    "message": "read_copies is 0 to 5",
+    "retry": false
+  }
+}

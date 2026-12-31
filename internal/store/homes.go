@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -225,4 +226,59 @@ func (s *Store) TakeHomeJob(ctx context.Context, server format.RowID, kinds ...s
 		WHERE j.run_after <= $2 AND j.lease_until <= $2 AND j.kind IN (`+marks(3, len(kinds))+`)
 		  AND h.server_id = $`+strconv.Itoa(3+len(kinds))+`
 		ORDER BY j.run_after LIMIT 1`, append(anys(kinds), server[:])...)
+}
+
+// SnapshotWork is the payload of the job snapshot.
+type SnapshotWork struct {
+	To *format.RowID `json:"to,omitempty"` // the server that repo_place wants as the home
+}
+
+// GiveHome makes to the home of a repository in place of from, which is its home
+// with this epoch, else ErrNotHome. given is false if to is from, or its lease
+// has ended: the home stays. Both ways the wish for this move is done.
+func (s *Store) GiveHome(ctx context.Context, repo, from format.RowID, epoch int64, to format.RowID) (given bool, err error) {
+	wish, err := json.Marshal(SnapshotWork{&to})
+	if err != nil {
+		return false, err
+	}
+	err = s.update(ctx, func(tx *sql.Tx) error {
+		given = false
+		// The locks of a write of the home.
+		lock := `SELECT h.epoch FROM repos r JOIN homes h ON h.repo_id = r.repo_id
+			WHERE r.repo_id = $1 AND h.server_id = $2 AND h.epoch = $3`
+		if s.db.Postgres() {
+			lock += ` FOR NO KEY UPDATE`
+		}
+		var have int64
+		err := tx.QueryRowContext(ctx, lock, repo[:], from[:], epoch).Scan(&have)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotHome
+		}
+		if err != nil {
+			return err
+		}
+		// Only this wish: a newer one, for another server, stays.
+		if _, err := tx.ExecContext(ctx, `UPDATE jobs SET payload = '{}' WHERE job_key = $1 AND payload = $2`,
+			"snapshot/"+repo.String(), string(wish)); err != nil || to == from {
+			return err
+		}
+		t, err := s.clock(ctx, tx) // after the wait for the lock
+		if err != nil {
+			return err
+		}
+		n, err := affected(ctx, tx, `UPDATE homes SET server_id = $1, epoch = epoch + 1
+			WHERE repo_id = $2 AND EXISTS (SELECT 1 FROM servers WHERE server_id = $1 AND lease_until > $3)`,
+			to[:], repo[:], t)
+		if given = n == 1; err != nil || !given {
+			return err
+		}
+		return ResetHomeJobs(ctx, tx, t, `= $2`, repo[:])
+	})
+	if err != nil {
+		return false, err
+	}
+	if given {
+		fault.Point("home.given")
+	}
+	return given, nil
 }

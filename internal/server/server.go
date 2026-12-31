@@ -386,7 +386,7 @@ func (s *instance) renew(ctx context.Context) error {
 			if err != nil {
 				return err
 			}
-			lapsed = lapsed || s.db.Postgres() && until <= now // also of a try before
+			lapsed = s.db.Postgres() && until <= now
 			res, err := tx.ExecContext(ctx, `UPDATE servers SET lease_until = $1, disk_free = $2 WHERE server_id = $3`,
 				now+leaseLife.Microseconds(), free, s.id[:])
 			if err != nil {

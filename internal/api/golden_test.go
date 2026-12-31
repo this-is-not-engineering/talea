@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"database/sql"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -375,6 +376,20 @@ func TestGolden(t *testing.T) {
 		v1("repo_delete", e.ana, "repo_delete", `{"repo":"ana/new"}`)
 		v1("repo_get-deleted", e.ana, "repo_get", `{"repo":"ana/new"}`)
 		v1("repo_restore", e.ana, "repo_restore", `{"repo":"ana/new"}`)
+
+		// The API runs without a server here, so its row is made by hand.
+		name := strings.Repeat("a1", 16)
+		e.must(e.d.Tx(ctx, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, `INSERT INTO servers (server_id, name, addr, cert_sha256, release, disk_free, started_at, lease_until)
+				VALUES ($1,$2,'one.example.com:7443',$3,1,$4,$5,$6)`, e.a.Server[:], name, make([]byte, 32),
+				int64(5e9), int64(1_700_000_000_000_000), int64(1)<<62)
+			return err
+		}))
+		vars["server"] = name
+		v1("server_list", e.ana, "server_list", `{}`)
+		v1("repo_place", e.ana, "repo_place", `{"repo":"ana/new","home":"$server","read_copies":2}`)
+		v1("repo_place-unavailable", e.ana, "repo_place", `{"repo":"ana/new","home":"b"}`)
+		v1("repo_place-invalid", e.ana, "repo_place", `{"repo":"ana/new","read_copies":6}`)
 
 		v1("repo_create-import", e.ana, "repo_create", `{"repo":"ana/imported"}`)
 		v1("import_start", e.ana, "import_start", `{"repo":"ana/imported","url":"https://example.com/team/app.git",

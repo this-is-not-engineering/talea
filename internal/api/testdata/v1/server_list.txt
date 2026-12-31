@@ -1,0 +1,19 @@
+POST /v1/server_list
+{}
+
+200
+Content-Type: application/json
+{
+  "servers": [
+    {
+      "name": "<row1>",
+      "addr": "one.example.com:7443",
+      "release": 1,
+      "live": true,
+      "disk_free": 5000000000,
+      "homes": 3,
+      "copies": 0,
+      "started_at": <micros>
+    }
+  ]
+}

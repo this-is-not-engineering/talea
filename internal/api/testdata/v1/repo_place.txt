@@ -1,0 +1,14 @@
+POST /v1/repo_place
+{
+  "repo": "ana/new",
+  "home": "<row1>",
+  "read_copies": 2
+}
+
+200
+Content-Type: application/json
+{
+  "home": "<row1>",
+  "epoch": 1,
+  "copies": []
+}
