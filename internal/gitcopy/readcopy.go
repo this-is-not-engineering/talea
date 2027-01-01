@@ -8,6 +8,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -127,7 +128,8 @@ func (c *Copies) AnswerFollow(ctx context.Context, repo format.RowID, have []byt
 	var dir string
 	// Under the mutex of syncCopy: the refs and the event that they are of.
 	if err := c.with(ctx, repo, func(ctx context.Context, g *gitCopy) (err error) {
-		if dir, _ = g.opened(); dir == "" {
+		var epoch int64
+		if dir, epoch = g.opened(); dir == "" {
 			return busy("the git copy is being built")
 		}
 		if _, head.EventNo, _, err = c.Store.Hidden(ctx, repo); err != nil {
@@ -136,7 +138,15 @@ func (c *Copies) AnswerFollow(ctx context.Context, repo format.RowID, have []byt
 		if head.RemovalNo, err = c.Store.RemovalNo(ctx, repo); err != nil {
 			return err
 		}
-		head.Refs, err = headRefs(ctx, dir)
+		if head.Refs, err = headRefs(ctx, dir); err != nil {
+			return err
+		}
+		// The role may have gone while this waited: the numbers of the event and of
+		// the removal are then those of a new home, and the refs here are older.
+		now, err := c.Store.Epoch(ctx, repo, c.Server)
+		if err == nil && now != epoch {
+			err = store.ErrNotHome
+		}
 		return err
 	}); err != nil {
 		return err
@@ -237,8 +247,7 @@ func (c *Copies) follow(ctx context.Context, repo format.RowID, top string, also
 			return 0, busy("the pack of the home: %w", err)
 		}
 	default:
-		if err := Run(ctx, Command{GitDir: dir, Args: []string{"index-pack", "--stdin", "--fix-thin",
-			fmt.Sprintf("--max-input-size=%d", maxFollowPack)}, Stdin: in, Stdout: io.Discard, Timeout: runLimit}); err != nil {
+		if err := takePack(ctx, top, in); err != nil {
 			return 0, err
 		}
 	}
@@ -265,6 +274,44 @@ func (c *Copies) follow(ctx context.Context, repo format.RowID, top string, also
 		return 0, err
 	}
 	return head.EventNo, nil
+}
+
+// takePack reads the pack of a follow into a directory of its own and moves it
+// into the copy under a name that no pack had. A repack that runs deletes the
+// packs that were there when it began, and index-pack would keep such a one in
+// place of the new one with the same content. A follow that fails leaves nothing.
+func takePack(ctx context.Context, top string, in io.Reader) error {
+	dir, tmp := filepath.Join(top, "r.git"), filepath.Join(top, "incoming")
+	// The alternates give git the objects of the copy, for the bases of a thin pack.
+	if err := errors.Join(os.RemoveAll(tmp), os.MkdirAll(filepath.Join(tmp, "pack"), 0o700), os.MkdirAll(filepath.Join(tmp, "info"), 0o700),
+		os.WriteFile(filepath.Join(tmp, "info", "alternates"), []byte("../r.git/objects\n"), 0o600)); err != nil {
+		return busy("%w", err)
+	}
+	defer os.RemoveAll(tmp)
+	objects, err := filepath.Abs(tmp)
+	if err != nil {
+		return busy("%w", err)
+	}
+	if err := Run(ctx, Command{GitDir: dir, Args: []string{"index-pack", "--stdin", "--fix-thin",
+		fmt.Sprintf("--max-input-size=%d", maxFollowPack)}, Env: []string{"GIT_OBJECT_DIRECTORY=" + objects},
+		Stdin: in, Stdout: io.Discard, Timeout: runLimit}); err != nil {
+		return err
+	}
+	own := "-" + rand.Text()
+	// The index last: git reads a pack once its index is there.
+	for _, ext := range []string{".pack", ".rev", ".idx"} {
+		files, err := filepath.Glob(filepath.Join(tmp, "pack", "pack-*"+ext))
+		if err != nil {
+			return busy("%w", err)
+		}
+		for _, f := range files {
+			name := strings.TrimSuffix(filepath.Base(f), ext) + own + ext
+			if err := os.Rename(f, filepath.Join(dir, "objects", "pack", name)); err != nil {
+				return busy("%w", err)
+			}
+		}
+	}
+	return nil
 }
 
 // bring follows and sets HEAD, and notes what the copy has then. g.read.mu is
@@ -455,6 +502,8 @@ func (c *Copies) dropRead(repo format.RowID) error {
 		return busy("%w", err)
 	}
 	os.Remove(filepath.Dir(top)) // fails while anything else is in it
+	// A base that only this copy borrowed goes before a removal hears of the drop.
+	c.dropBases(c.ctx)
 	return nil
 }
 
@@ -504,6 +553,11 @@ func (c *Copies) SweepReadCopies(ctx context.Context) error {
 }
 
 func (c *Copies) sweep(ctx context.Context, repo format.RowID) error {
+	// A removal is not done while a copy here is marked: what still sends from an
+	// old one ends before the mark goes.
+	if left, err := c.stopOldReads(ctx, repo); err != nil || left > 0 {
+		return err // the next time
+	}
 	unlock, free := c.copyOf(repo).read.tryRead()
 	if !free {
 		return nil // it is being made, followed or repacked: the next time
@@ -516,6 +570,10 @@ func (c *Copies) sweep(ctx context.Context, repo format.RowID) error {
 	top := c.readPath(repo)
 	_, statErr := os.Stat(filepath.Join(top, "r.git"))
 	there := statErr == nil
+	gone, err := c.borrowsGone(ctx, filepath.Join(top, "r.git"))
+	if err != nil {
+		return err
+	}
 	switch {
 	case !ok:
 		// A new home renames its copy at the next use, if it has no other.
@@ -557,8 +615,37 @@ func (c *Copies) sweep(ctx context.Context, repo format.RowID) error {
 		return c.Store.ResetReadCopy(ctx, repo, c.Server)
 	case !there && row.Ready == 1:
 		return c.Store.ResetReadCopy(ctx, repo, c.Server)
+	case gone:
+		wait, cancel := context.WithTimeout(ctx, bringWait)
+		defer cancel()
+		if err := c.earlierRuns(wait, repo); err != nil {
+			return nil // the next time
+		}
+		if err := c.dropRead(repo); err != nil {
+			return err
+		}
+		return c.Store.ResetReadCopy(ctx, repo, c.Server)
 	}
 	return nil
+}
+
+// borrowsGone says whether the copy at dir borrows from a base that has no row:
+// a removal replaced it. The copy of a repository that had left the pool gets no
+// new number from that removal.
+func (c *Copies) borrowsGone(ctx context.Context, dir string) (bool, error) {
+	b, err := os.ReadFile(filepath.Join(dir, "objects", "info", "alternates"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, busy("%w", err)
+	}
+	var id format.RowID
+	if id.UnmarshalText([]byte(filepath.Base(filepath.Dir(filepath.Dir(strings.TrimSpace(string(b))))))) != nil {
+		return false, nil
+	}
+	rows, err := c.Store.Bases(ctx)
+	return err == nil && !rows[id], err
 }
 
 // GetReadCopies takes the rows of the copies that are missing, if take says that

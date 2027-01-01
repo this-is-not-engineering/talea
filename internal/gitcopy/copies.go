@@ -71,8 +71,9 @@ type gitCopy struct {
 	mu   sync.Mutex // the mutex of the repository in events.md
 	head string     // what HEAD was last set to; written under mu and at
 
-	maint chan struct{} // the maintenance lock: holds one (maintain.go)
-	read  readCopy      // the read copy of this server, if it has one
+	maint chan struct{}     // the maintenance lock: holds one (maintain.go)
+	read  readCopy          // the read copy of this server, if it has one
+	reads map[*readRun]bool // the fetches from it, guarded by at
 
 	at    sync.Mutex // guards head and the four below; a writer of objects does not wait for mu
 	dir   string     // the git directory; "" while not open

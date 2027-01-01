@@ -194,6 +194,12 @@ func (c *Copies) run(ctx context.Context, r *GitRun, read bool) (int, []byte, er
 	if read {
 		// Not registered as a run of the home: this server is not the home, and
 		// what ends the runs of a lost home would end this one.
+		var ended func()
+		if ctx, ended, err = c.readRunning(ctx, repo.Access.ID); err != nil {
+			return 1, nil, busyRefusal(err)
+		}
+		defer ended()
+		x.Out = leasedOut{x.Out, ctx, c.Leased}
 		if x.dir, err = c.readDir(ctx, repo); errors.Is(err, ErrToHome) {
 			return 1, nil, ErrToHome
 		} else if err != nil {

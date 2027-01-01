@@ -411,6 +411,10 @@ func (s *instance) renew(ctx context.Context) error {
 	// next renewal then finds a good lease.
 	if lapsed {
 		s.unread = true
+		// A removal did not wait for this server. Before the lease counts again.
+		if s.copies != nil {
+			s.copies.StopReads()
+		}
 	}
 	if err != nil {
 		return err
