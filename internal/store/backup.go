@@ -411,7 +411,16 @@ func (s *Store) verifyRestored(ctx context.Context, report func(Fault)) (Summary
 	if err != nil {
 		return Summary{}, err
 	}
-	heals := map[format.RowID]bool{} // the pools in which a removal runs
+	older, err := s.beforeSome(ctx, records)
+	if err != nil {
+		return Summary{}, err
+	}
+	again := map[format.RowID]bool{} // the pools in which a removal runs again
+	type file struct {
+		pool format.RowID
+		id   format.ID
+	}
+	replaced := map[file]bool{} // by a removal that goes on by itself
 	for _, f := range records {
 		// Also one that goes on by itself: a backup made during it names files that
 		// its purge deleted afterwards.
@@ -426,27 +435,44 @@ func (s *Store) verifyRestored(ctx context.Context, report func(Fault)) (Summary
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return Summary{}, err
 		}
-		heals[pool], heals[f.Pool] = true, true // f.Pool can be half made
+		runs, err := s.runsAgain(ctx, f.RemovalID, older)
+		if err != nil {
+			return Summary{}, err
+		}
+		// f.Pool can be half made.
+		for _, pool := range []format.RowID{pool, f.Pool} {
+			if runs {
+				again[pool] = true
+				continue
+			}
+			for _, t := range f.Targets {
+				if t.Kind == "content" || t.Kind == "lfs" {
+					replaced[file{pool, format.ID(t.ID)}] = true
+				}
+			}
+		}
 	}
-	wiped := func(f Fault) bool {
+	excused, left, pools := 0, 0, map[format.RowID]bool{}
+	sum, err := s.Verify(ctx, false, func(f Fault) {
 		var pool format.RowID
 		var id format.ID
-		if f.Rule != "content_bytes" || pool.UnmarshalText([]byte(f.Object[0])) != nil || !heals[pool] ||
-			id.UnmarshalText([]byte(f.Object[1])) != nil {
-			return false
-		}
-		lost, _, err := s.lostContent(ctx, pool, id)
-		return err == nil && lost // a damaged file stays a fault
-	}
-	left := 0
-	sum, err := s.Verify(ctx, false, func(f Fault) {
-		if wiped(f) {
-			left++
-			return
+		if f.Rule == "content_bytes" && pool.UnmarshalText([]byte(f.Object[0])) == nil &&
+			id.UnmarshalText([]byte(f.Object[1])) == nil && (again[pool] || replaced[file{pool, id}]) {
+			// A damaged file stays a fault.
+			if lost, _, err := s.lostContent(ctx, pool, id); err == nil && lost {
+				excused++
+				// No record says which of these the removal wiped.
+				if again[pool] {
+					left++
+					pools[pool] = true
+				}
+				return
+			}
 		}
 		report(f)
 	})
-	sum.Faults -= left
+	sum.Faults -= excused
+	sum.LeftOut, sum.LeftOutPools = left, len(pools)
 	return sum, err
 }
 

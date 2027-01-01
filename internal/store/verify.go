@@ -26,6 +26,9 @@ type Summary struct {
 	Tags            int `json:"tags"`
 	FilesWithoutRow int `json:"files_without_row"` // younger than 7 days: no fault
 	Faults          int `json:"faults"`
+	// Of tal restore: lost files that a removal which runs again may have wiped.
+	LeftOut      int `json:"left_out,omitempty"`
+	LeftOutPools int `json:"left_out_pools,omitempty"`
 	// The git copies are checked in gitcopy. One that moved in each try to
 	// compare it is busy, which is no fault.
 	Copies     int            `json:"copies"`

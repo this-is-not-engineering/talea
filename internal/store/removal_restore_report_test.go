@@ -1,0 +1,156 @@
+package store
+
+import (
+	"crypto/sha256"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/this-is-not-engineering/talea/internal/format"
+)
+
+// loseFile deletes the file of a text in every pool, as an accident does.
+func loseFile(t *testing.T, s *Store, text string) {
+	t.Helper()
+	id := sha256.Sum256([]byte(text))
+	n := 0
+	must(t, s.objects().List(ctx, "contents/", func(object string, _ int64, _ time.Time) error {
+		if c, ok := fileContent(object); ok && c.ID == id {
+			n++
+			return s.objects().Delete(ctx, object, true)
+		}
+		return nil
+	}))
+	if n == 0 {
+		t.Fatal("no file of", text)
+	}
+}
+
+// warnings gives those of all removals of the ids that still have a plan.
+func warnings(t *testing.T, s *Store, ids []format.RowID) (all []string) {
+	t.Helper()
+	for _, id := range ids {
+		got, err := s.RemovalGet(ctx, ana, RemovalRef{id})
+		must(t, err)
+		if got.Plan != nil {
+			all = append(all, got.Plan.Warnings...)
+		}
+	}
+	return all
+}
+
+func runAgain(t *testing.T, s *Store, repo, id format.RowID) {
+	t.Helper()
+	must(t, s.RemovalScan(ctx, id, nil))
+	must(t, s.RemovalRewrite(ctx, id))
+	must(t, s.RemovalSwitch(ctx, id, nil))
+	ended(t, s, repo, id)
+}
+
+// A file that no removal had to do with is lost. Beside a removal that goes on
+// by itself tal restore reports it. Where one runs again it counts it.
+func TestRestoreTellsOfLostFile(t *testing.T) {
+	quick(t)
+	for _, how := range []string{"runs again", "goes on by itself"} {
+		t.Run(how, func(t *testing.T) {
+			eachBackup(t, func(t *testing.T, s *Store, dsn string) {
+				inBucket(t, s)
+				repo := appRepo(t, s)
+				serverAdminAccount(t, s, ana)
+				head := commit(t, s, repo, "one", map[string]string{"a": "hunter2", "gone": "nobody has this later"})
+				move(t, s, repo, main_, head)
+				var backup string
+				save := func() {
+					var err error
+					backup, err = s.Backup(ctx, dsn, filepath.Join(t.TempDir(), "backups"))
+					must(t, err)
+				}
+				if how == "runs again" {
+					save()
+					onlyRow(t, s, masks("hunter2"), poolID(t, s, repo), true)
+				} else {
+					made, err := s.RemovalCreate(ctx, ana, masks("hunter2"))
+					must(t, err)
+					id := made.RemovalID
+					must(t, s.RemovalScan(ctx, id, nil))
+					startNow(t, s, id)
+					must(t, s.RemovalRewrite(ctx, id))
+					must(t, s.RemovalWriteFile(ctx, id))
+					save()
+					must(t, s.RemovalSwitch(ctx, id, nil))
+					ended(t, s, repo, id)
+				}
+				loseFile(t, s, "nobody has this later")
+				var rules []string
+				sum, err := Restore(ctx, target(t, s, dsn), t.TempDir(), s.bucket, backup, func(f Fault) { rules = append(rules, f.Rule) })
+				must(t, err)
+				want, left, pools := []string{"content_bytes"}, 0, 0
+				if how == "runs again" {
+					// The masked file and the lost one.
+					want, left, pools = nil, 2, 1
+				}
+				if !slices.Equal(rules, want) || sum.Faults != len(want) || sum.LeftOut != left || sum.LeftOutPools != pools {
+					t.Errorf("faults %v (%d), left out %d of %d pools", rules, sum.Faults, sum.LeftOut, sum.LeftOutPools)
+				}
+			})
+		})
+	}
+}
+
+// Two removals run again. The server starts once more after the first has ended:
+// the last one keeps the count of the lost file.
+func TestRestoreWarningStaysAfterASecondStart(t *testing.T) {
+	quick(t)
+	eachBackup(t, func(t *testing.T, s *Store, dsn string) {
+		inBucket(t, s)
+		repo := appRepo(t, s)
+		serverAdminAccount(t, s, ana)
+		head := commit(t, s, repo, "one", map[string]string{"a": "hunter2", "b": "swordfish", "gone": "nobody has this later"})
+		move(t, s, repo, main_, head)
+		backup, err := s.Backup(ctx, dsn, filepath.Join(t.TempDir(), "backups"))
+		must(t, err)
+		onlyRow(t, s, masks("hunter2"), poolID(t, s, repo), true)
+		onlyRow(t, s, masks("swordfish"), poolID(t, s, repo), true)
+		loseFile(t, s, "nobody has this later")
+		again := restoredStore(t, s, dsn, backup)
+		must(t, again.RemovalRestore(ctx))
+		ids, err := rowIDs(ctx, again.db.Read, `SELECT removal_id FROM removals WHERE state='running' ORDER BY started_at, removal_id`)
+		must(t, err)
+		runAgain(t, again, repo, ids[0])
+		must(t, again.RemovalRestore(ctx))
+		runAgain(t, again, repo, ids[1])
+		if all := warnings(t, again, ids); !slices.ContainsFunc(all, func(w string) bool { return strings.Contains(w, "1 files are erased whole") }) {
+			t.Errorf("no warning of the token: %q", all)
+		}
+	})
+}
+
+// The first run gave a binary file a token, and the record says so: the restore
+// does not count the file, whose bytes it wiped itself, as lost.
+func TestRestoreDoesNotWarnOfATokenOfTheRecord(t *testing.T) {
+	quick(t)
+	eachBackup(t, func(t *testing.T, s *Store, dsn string) {
+		inBucket(t, s)
+		repo := appRepo(t, s)
+		serverAdminAccount(t, s, ana)
+		head := commit(t, s, repo, "one", map[string]string{"bin": "\x00hunter2"})
+		move(t, s, repo, main_, head)
+		backup, err := s.Backup(ctx, dsn, filepath.Join(t.TempDir(), "backups"))
+		must(t, err)
+		onlyRow(t, s, masks("hunter2"), poolID(t, s, repo), true)
+		token := fileAt(t, s, poolID(t, s, repo), head, "bin")
+		again := restoredStore(t, s, dsn, backup)
+		must(t, again.RemovalRestore(ctx))
+		ids, err := rowIDs(ctx, again.db.Read, `SELECT removal_id FROM removals WHERE state='running'`)
+		must(t, err)
+		runAgain(t, again, repo, ids[0])
+		if got := fileAt(t, again, poolID(t, again, repo), head, "bin"); got != token || !wholeContent.MatchString(got) {
+			t.Errorf("bin is %q, was %q", got, token)
+		}
+		if all := warnings(t, again, ids); slices.ContainsFunc(all, func(w string) bool { return strings.Contains(w, "files are erased whole") }) {
+			t.Errorf("warnings: %q", all)
+		}
+	})
+}

@@ -56,15 +56,9 @@ func (s *Store) RemovalRestore(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	// A removal that runs again by this: the database is from before what it
-	// wiped, which an earlier one in copies or hold still reads.
-	older := false
-	for _, f := range files {
-		again, err := s.runsAgain(ctx, f.RemovalID, false)
-		if err != nil {
-			return err
-		}
-		older = older || again
+	older, err := s.beforeSome(ctx, files)
+	if err != nil {
+		return err
 	}
 	again := map[format.RowID][]RemovalRecord{} // by the pool in which they run
 	for _, f := range files {
@@ -92,6 +86,21 @@ func (s *Store) RemovalRestore(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// beforeSome tells whether a removal runs again by what its own row says: the
+// database is from before what it wiped, which an earlier one in copies or hold
+// still reads.
+func (s *Store) beforeSome(ctx context.Context, files []RemovalRecord) (bool, error) {
+	older := false
+	for _, f := range files {
+		again, err := s.runsAgain(ctx, f.RemovalID, false)
+		if err != nil {
+			return false, err
+		}
+		older = older || again
+	}
+	return older, nil
 }
 
 // runsAgain tells whether the database is from before the removal: else it goes
@@ -186,6 +195,17 @@ func (s *Store) restore(ctx context.Context, pool format.RowID, records, here []
 	if i == len(here)-1 {
 		req.Lost, req.Elsewhere = settled.lost, settled.elsewhere
 	}
+	// A start after an earlier one ended counts no more what that one settled.
+	var was []byte
+	err = s.db.Read.QueryRowContext(ctx, `SELECT request FROM removals WHERE removal_id=$1`, f.RemovalID[:]).Scan(&was)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	old, err := parseRequest(was)
+	if err != nil {
+		return err
+	}
+	req.Lost, req.Elsewhere = max(req.Lost, old.Lost), max(req.Elsewhere, old.Elsewhere)
 	healed := map[format.ID]bool{}
 	for _, t := range targets {
 		healed[t.id] = true
@@ -530,9 +550,16 @@ func (s *Store) heal(ctx context.Context, pool format.RowID, records, here []Rem
 			continue
 		}
 		if b == nil || sha256.Sum256(b) != c.ID && wholeContent.Match(b) {
-			slog.WarnContext(ctx, "the file of a content is gone, and no record tells what it became: it is erased",
-				"pool_id", pool.String(), "content_id", c.ID.String())
-			settled.lost++
+			// A removal of this pool may have given it a token itself.
+			told, err := s.formLeft(ctx, left, erased, formsOf(here, c.ID))
+			if err != nil {
+				return nil, nil, err
+			}
+			if !wholeContent.Match(told) {
+				slog.WarnContext(ctx, "the file of a content is gone, and no record tells what it became: it is erased",
+					"pool_id", pool.String(), "content_id", c.ID.String())
+				settled.lost++
+			}
 			if b == nil {
 				b = []byte(wholeToken(newToken()))
 			}
