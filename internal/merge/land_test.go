@@ -1197,3 +1197,30 @@ func TestLandFork(t *testing.T) {
 		e.refusedLand(e.ana, call, format.ErrInvalid)
 	})
 }
+
+// pool_id has no statistics, so PostgreSQL expects rows/200 of a pool. Below 300
+// rows that is one, and every index on pool_id looks equally good. A move holds
+// the pool while it runs, so a statement that then reads the pool in a loop
+// inside a loop makes every other move wait.
+func TestLandInAnalyzedPool(t *testing.T) {
+	each(t, func(t *testing.T, e *env) {
+		if !e.d.Postgres() {
+			return // only PostgreSQL chooses a plan from such a guess
+		}
+		e.copies()
+		base := e.put(root, files{"f": "1\n"})
+		e.land(landIn(base))
+		for i := 2; i <= 280; i++ {
+			d := e.put(base, files{"f": "1\n", fmt.Sprintf("d%d", i): "x\n"})
+			if i != 240 && i != 260 && i != 280 {
+				continue
+			}
+			e.tx(func(tx *sql.Tx) error { _, err := tx.ExecContext(ctx, `ANALYZE`); return err })
+			start := time.Now()
+			e.land(landIn(d))
+			if took := time.Since(start); took > time.Second {
+				t.Errorf("a land beside %d changesets took %v", i, took)
+			}
+		}
+	})
+}

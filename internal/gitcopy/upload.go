@@ -2,7 +2,6 @@ package gitcopy
 
 import (
 	"bytes"
-	"compress/gzip"
 	"context"
 	"database/sql"
 	"encoding/hex"
@@ -12,6 +11,8 @@ import (
 	"math"
 	"net/http"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strconv"
@@ -241,20 +242,32 @@ func (c *Copies) touch(ctx context.Context, token format.RowID) {
 	}
 }
 
-// ready is step 6 of the door: the copy has every move so far, and HEAD names
-// the default branch. It waits at most 2 seconds.
+// ready is step 6 of the door: the copy has every move made before the request,
+// and HEAD names the default branch. It waits at most 2 seconds, and
+// not at all for a copy that needs no work.
 func (c *Copies) ready(ctx context.Context, repo *store.Repo) (string, error) {
+	if c.Leased != nil && !c.Leased() {
+		return "", busy("the lease of this server has ended")
+	}
 	ctx, cancel := context.WithTimeout(ctx, copyWait)
 	defer cancel()
 	id, branch := repo.Access.ID, repo.DefaultBranch
-	err := c.with(ctx, id, func(ctx context.Context, g *gitCopy) error {
+	// N of events.md: a move that comes after the request must not hold it back.
+	want, shown, _, err := c.Store.Hidden(ctx, id)
+	if err != nil {
+		return "", err
+	}
+	if shown >= want {
+		if dir := c.current(ctx, id, branch); dir != "" {
+			return dir, nil
+		}
+	}
+	err = c.with(ctx, id, func(ctx context.Context, g *gitCopy) error {
 		if err := c.open(ctx, g, id); err != nil {
 			return err
 		}
-		if err := c.sync(ctx, g, id, math.MaxInt64); err != nil {
-			return err
-		}
-		return c.setHead(ctx, g, branch)
+		// open has set HEAD from the rows: branch can be older than the mutex.
+		return c.sync(ctx, g, id, want)
 	})
 	if err != nil {
 		return "", err
@@ -264,6 +277,30 @@ func (c *Copies) ready(ctx context.Context, repo *store.Repo) (string, error) {
 		return "", busy("the git copy is being built")
 	}
 	return dir, nil
+}
+
+// current is the directory of a copy that open would leave as it is,
+// else "". Without mu, so it refuses a removal, which under mu is waited for.
+func (c *Copies) current(ctx context.Context, repo format.RowID, branch string) string {
+	epoch, err := c.Store.Epoch(ctx, repo, c.Server)
+	if err != nil {
+		return ""
+	}
+	if info, err := c.info(ctx, repo); err != nil || info.Mode == "removing" {
+		return ""
+	}
+	// Read last: whoever deletes or renames a directory closes the copy first.
+	g := c.copyOf(repo)
+	g.at.Lock()
+	dir, same := g.dir, g.epoch == epoch && g.head == branch
+	g.at.Unlock()
+	if dir == "" || !same {
+		return ""
+	}
+	if _, err := os.Stat(filepath.Join(dir, "HEAD")); err != nil {
+		return ""
+	}
+	return dir
 }
 
 func (c *Copies) log(ctx context.Context, operation string, caller *access.Caller, r *http.Request, no *refusal) {
@@ -315,39 +352,40 @@ func (c *Copies) infoRefs(w http.ResponseWriter, r *http.Request) {
 		refuse(no)
 		return
 	}
-	select {
-	case c.lists <- struct{}{}:
-		defer func() { <-c.lists }()
-	default:
-		refuse(busyRefusal(nil))
-		return
-	}
-	dir, err := c.ready(ctx, repo)
-	if err != nil {
-		db.GitRefused.Add(1, "behind")
-		refuse(busyRefusal(err))
-		return
-	}
+	w.Header().Set("Content-Type", "application/x-"+service+"-advertisement")
+	w.Header().Set("Cache-Control", "no-cache")
+	h := NewHTTPStream(w, nil)
+	defer h.End()
+	run := c.runOf(caller, r, repo, strings.TrimPrefix(service, "git-"), h)
+	run.Advertise, run.In = true, nil
 	if service == "git-receive-pack" {
-		err = c.advertisePush(w, r, dir)
-	} else {
-		protocol := r.Header.Get("Git-Protocol")
-		var first []byte
-		if protocol != "version=2" {
-			first = []byte(pkt("# service=git-upload-pack\n") + "0000")
-		}
-		w.Header().Set("Content-Type", "application/x-git-upload-pack-advertisement")
-		w.Header().Set("Cache-Control", "no-cache")
-		err = c.serve(w, r, first, protocol, nil, "--http-backend-info-refs", dir)
+		run.Protocol = ""
 	}
-	switch {
-	case errors.Is(err, errAnswered):
-		panic(http.ErrAbortHandler)
+	if run.Protocol != "version=2" {
+		h.First = []byte(pkt("# service="+service+"\n") + "0000")
+	}
+	switch _, stderr, err := c.git().Run(ctx, run); {
+	case errors.Is(err, ErrCut):
+		c.cutClient(ctx, "git_refs", caller, r, stderr, err)
 	case err != nil:
-		refuse(busyRefusal(err))
+		h.End()
+		refuse(whyNot(err))
 	default:
 		c.log(ctx, "git_refs", caller, r, nil)
 	}
+}
+
+// runOf is the run of one POST request.
+func (c *Copies) runOf(caller *access.Caller, r *http.Request, repo *store.Repo, service string, h *HTTPStream) GitRun {
+	addr, _ := netip.ParseAddrPort(r.RemoteAddr)
+	return GitRun{Caller: caller, Addr: addr.Addr(), Repo: repo.Access.ID, Service: service, Stateless: true,
+		Protocol: r.Header.Get("Git-Protocol"), In: h, Out: h, Cut: h.Cut}
+}
+
+// cutClient ends an answer that broke off.
+func (c *Copies) cutClient(ctx context.Context, operation string, caller *access.Caller, r *http.Request, stderr []byte, err error) {
+	c.log(ctx, operation, caller, r, &refusal{text: "cut", cause: fmt.Errorf("%w: %s", err, bytes.TrimSpace(stderr))})
+	panic(http.ErrAbortHandler)
 }
 
 // uploadPack is POST git-upload-pack: one request, one pack.
@@ -356,102 +394,45 @@ func (c *Copies) uploadPack(w http.ResponseWriter, r *http.Request) {
 	var caller *access.Caller
 	w.Header().Set("Content-Type", "application/x-git-upload-pack-result")
 	w.Header().Set("Cache-Control", "no-cache")
+	rc := http.NewResponseController(w)
+	rc.EnableFullDuplex() // another server may answer before it has the whole request
+	// Before it answers, net/http reads what is left of a request: not for ever.
+	rc.SetReadDeadline(time.Now().Add(quiet))
+	caller, repo, no := c.door(r)
+	// The limit on the compressed bytes too: empty gzip members give no output.
+	var body io.Reader = http.MaxBytesReader(w, r.Body, maxRequest)
+	if no == nil {
+		switch r.Header.Get("Content-Encoding") {
+		case "":
+		case "gzip", "x-gzip":
+			body = &unzipped{in: body}
+		default:
+			no = &refusal{text: "the request cannot be read", cause: errors.New("unknown encoding")}
+		}
+	}
+	h := NewHTTPStream(w, body)
+	defer h.End()
 	// After the list of refs a refusal is a normal git answer: with an HTTP
 	// error git hides the text.
 	refuse := func(no *refusal) {
 		c.log(ctx, "git_upload_pack", caller, r, no)
-		http.NewResponseController(w).SetWriteDeadline(time.Now().Add(quiet))
-		io.WriteString(w, pkt("ERR "+no.text+"\n"))
+		io.WriteString(h, pkt("ERR "+no.text+"\n"))
+		h.Drain()
 	}
-	// Before it answers, net/http reads what is left of a request: not for ever.
-	http.NewResponseController(w).SetReadDeadline(time.Now().Add(quiet))
-	caller, repo, no := c.door(r)
 	if no != nil {
 		refuse(no)
 		return
 	}
-	done := func() {}
-	defer func() { done() }()
-	body, no := readRequest(w, r, func() (no *refusal) {
-		// A count of its own: a running clone does not hold back a list of refs.
-		done, no = c.hold(ctx, caller, r, "git_large")
-		return no
-	})
-	if no != nil {
-		refuse(no)
-		return
-	}
-	if string(body) == "0000" { // git tries the way before it sends a large request
-		return
-	}
-	protocol := r.Header.Get("Git-Protocol")
-	command, asked, err := parseUpload(body, protocol == "version=2")
-	if err != nil {
-		refuse(&refusal{text: "this is not a fetch request", cause: err})
-		return
-	}
-	// git takes no id in a list of refs, and none is looked up without a slot.
-	if command == "ls-refs" && len(asked) > 0 {
-		refuse(&refusal{text: "this is not a fetch request"})
-		return
-	}
-	dir, err := c.ready(ctx, repo)
-	if err != nil {
-		db.GitRefused.Add(1, "behind")
-		refuse(busyRefusal(err))
-		return
-	}
-	// A list of refs needs no slot; what makes a pack does. It is taken before the
-	// ids are looked up, so that few requests cost the database at once.
-	if command != "ls-refs" {
-		done, no := c.hold(ctx, caller, r, "git_at_once")
-		if no != nil {
-			refuse(no)
-			return
-		}
-		defer done()
-		release, ok := c.slots.take(ctx, repo.Access.ID)
-		if !ok {
-			refuse(busyRefusal(nil))
-			return
-		}
-		defer release()
-	}
-	// A repack does not prune what this run may still read.
-	defer c.Reading(repo.Access.ID)()
-	wants, no := c.check(ctx, caller, r, repo, body, asked)
-	if no != nil {
-		refuse(no)
-		return
-	}
-	// A draft that somebody wants may exist only in the rows.
-	if len(wants) > 0 {
-		if err := c.derive(ctx, repo.Access.ID, repo.Pool, dir, wants, haveAll); err != nil {
-			refuse(busyRefusal(err))
-			return
-		}
-	}
-	var shown []string
-	if command == "ls-refs" {
-		if shown, err = c.showChanges(ctx, repo, dir, body); err != nil {
-			refuse(busyRefusal(err))
-			return
-		}
-	}
-	// A removal that begins now ends the answer.
-	serving, done := c.Store.Serving(r.Context(), repo.Access.ID)
-	defer done()
-	out, stop := store.Cuttable(serving, w)
-	defer stop()
-	err = c.serve(out, r.WithContext(serving), nil, protocol, body, "--stateless-rpc", dir, shown...)
-	switch {
-	case errors.Is(err, errAnswered):
-		c.log(ctx, "git_upload_pack", caller, r, &refusal{text: "cut", cause: err})
-		panic(http.ErrAbortHandler)
+	switch exit, stderr, err := c.git().Run(ctx, c.runOf(caller, r, repo, "upload-pack", h)); {
+	case errors.Is(err, ErrCut):
+		c.cutClient(ctx, "git_upload_pack", caller, r, stderr, err)
 	case err != nil:
-		refuse(busyRefusal(err))
+		refuse(whyNot(err))
 	default:
-		c.log(ctx, "git_upload_pack", caller, r, nil)
+		if exit == 0 {
+			c.log(ctx, "git_upload_pack", caller, r, nil)
+		}
+		h.Drain()
 	}
 }
 
@@ -469,32 +450,9 @@ func (c *Copies) hold(ctx context.Context, caller *access.Caller, r *http.Reques
 	return done, nil
 }
 
-// readRequest reads the whole request into memory and undoes gzip. large is
-// asked before more than smallRequest bytes are kept. After a
-// failure the time limit stays, so that the rest of the request cannot hold the
-// connection.
-func readRequest(w http.ResponseWriter, r *http.Request, large func() *refusal) ([]byte, *refusal) {
-	rc := http.NewResponseController(w)
-	// The limit on the compressed bytes too: empty gzip members give no output.
-	var in io.Reader = &patient{http.MaxBytesReader(w, r.Body, maxRequest), rc}
-	bad := func(err error) *refusal {
-		var large *http.MaxBytesError
-		if errors.As(err, &large) {
-			return &refusal{text: "the request is too large", cause: err}
-		}
-		return &refusal{text: "the request cannot be read", cause: err}
-	}
-	switch r.Header.Get("Content-Encoding") {
-	case "":
-	case "gzip", "x-gzip":
-		z, err := gzip.NewReader(in)
-		if err != nil {
-			return nil, bad(err)
-		}
-		in = z
-	default:
-		return nil, bad(errors.New("unknown encoding"))
-	}
+// readRequest reads the whole request into memory. large is asked before more
+// than smallRequest bytes are kept.
+func readRequest(in io.Reader, large func() *refusal) ([]byte, *refusal) {
 	var buf bytes.Buffer
 	_, err := buf.ReadFrom(io.LimitReader(in, smallRequest))
 	if err == nil && buf.Len() == smallRequest {
@@ -504,14 +462,28 @@ func readRequest(w http.ResponseWriter, r *http.Request, large func() *refusal) 
 		_, err = buf.ReadFrom(io.LimitReader(in, maxRequest+1-smallRequest))
 	}
 	if err != nil {
-		return nil, bad(err)
+		return nil, unread(err)
 	}
 	body := buf.Bytes()
 	if len(body) > maxRequest {
 		return nil, &refusal{text: "the request is too large"}
 	}
-	rc.SetReadDeadline(time.Time{})
 	return body, nil
+}
+
+// unread is the refusal for a request of a fetch that broke off.
+func unread(err error) *refusal {
+	var large *http.MaxBytesError
+	if errors.As(err, &large) {
+		return &refusal{text: "the request is too large", cause: err}
+	}
+	return &refusal{text: "the request cannot be read", cause: err}
+}
+
+// SayUnread answers a fetch whose request this server could not read from its
+// client, as the home would have answered.
+func SayUnread(out io.Writer, err error) {
+	io.WriteString(out, pkt("ERR "+unread(err).text+"\n"))
 }
 
 // patient gives the client a new time limit for each block.
@@ -648,75 +620,6 @@ func (c *Copies) check(ctx context.Context, caller *access.Caller, r *http.Reque
 	db.GitRefused.Add(1, "unreachable_id")
 	// These are git's own words, the same for an id that does not exist.
 	return nil, &refusal{text: "upload-pack: not our ref " + unknown[0].String()}
-}
-
-// errAnswered is a git that failed after the first byte of its answer: the
-// connection must be cut.
-var errAnswered = errors.New("git failed within its answer")
-
-// serve runs upload-pack and sends what it writes, after first.
-func (c *Copies) serve(w http.ResponseWriter, r *http.Request, first []byte, protocol string, input []byte, mode, dir string,
-	shown ...string) error {
-	ctx, cancel := context.WithCancel(r.Context())
-	defer cancel()
-	out := &reply{w: w, rc: http.NewResponseController(w), first: first, cancel: cancel}
-	command := Command{Args: uploadArgs(shown, mode, dir),
-		Protocol: protocol, Stdout: out, Timeout: runLimit}
-	if input != nil {
-		command.Stdin = bytes.NewReader(input)
-	}
-	err := Run(ctx, command)
-	if out.end() && err != nil {
-		return fmt.Errorf("%w: %w", errAnswered, err)
-	}
-	return err
-}
-
-// reply sends each block at once and cuts a client that takes nothing.
-type reply struct {
-	mu     sync.Mutex
-	w      http.ResponseWriter
-	rc     *http.ResponseController
-	first  []byte
-	sent   bool
-	closed bool // the handler has returned from git: w is not ours any more
-	cancel func()
-}
-
-func (a *reply) Write(p []byte) (int, error) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.closed {
-		return 0, io.ErrClosedPipe
-	}
-	a.rc.SetWriteDeadline(time.Now().Add(quiet)) // no connection, no deadline
-	// HTTP/2 ends a stream whose deadline passes, also while git computes.
-	defer a.rc.SetWriteDeadline(time.Time{})
-	if !a.sent {
-		a.sent = true
-		if _, err := a.w.Write(a.first); err != nil {
-			a.cancel()
-			return 0, err
-		}
-	}
-	n, err := a.w.Write(p)
-	if err == nil {
-		if err = a.rc.Flush(); errors.Is(err, http.ErrNotSupported) {
-			err = nil
-		}
-	}
-	if err != nil {
-		a.cancel()
-	}
-	return n, err
-}
-
-// end stops further writes and says whether anything was sent.
-func (a *reply) end() bool {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.closed = true
-	return a.sent
 }
 
 // runSlots are the runs that make a pack: 2 for each processor, and one

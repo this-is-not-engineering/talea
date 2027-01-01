@@ -58,12 +58,8 @@ func TestRemovalNewIDTaken(t *testing.T) {
 					made, err := s.RemovalCreate(ctx, ana, RemovalCreateInput{Repo: "ana/app", Literals: theText.Literals})
 					must(t, err)
 					id := made.RemovalID
-					must(t, s.RemovalScan(ctx, id, func(clean []format.RowID, _ []format.GitID) error {
-						for _, repo := range clean {
-							must(t, s.RemovalOpenClean(ctx, id, repo))
-						}
-						return nil
-					}))
+					must(t, s.RemovalScan(ctx, id))
+					openClean(t, s, id)
 					startNow(t, s, id)
 
 					// The new form of the first commit, as the rows have it now.

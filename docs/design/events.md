@@ -141,7 +141,7 @@ If the repair of a repository fails, its events stay hidden, the error goes to t
 
 **Is the copy current?** A fetch or push reads `event_no` as N. If `event_shown` is below N, it calls `syncCopy(repo, N)` and waits up to two seconds. It goes on when `event_shown >= N`, even if `event_no` is higher by then. It need not compare all refs. This holds only because a server starts after every git process of an earlier server has ended: such a process could still change the copy after the repair (`quality.md` has the run). The inherited lock file makes sure of it.
 
-**`HEAD`.** A change of the default branch is not a move, so `event_no` does not show that the copy lacks it. The home keeps in memory what it last wrote to `HEAD`. It reads `default_branch` in the query that comes before each git process (`servers.md`), and runs `git symbolic-ref HEAD` first if the two differ.
+**`HEAD`.** A change of the default branch is not a move, so `event_no` does not show that the copy lacks it. The home keeps in memory what it last wrote to `HEAD`. It reads `default_branch` in the query that comes before each git process (`servers.md`), and runs `git symbolic-ref HEAD` first if the two differ. It also looks once a minute, so a change made at another server applies within a minute or at the next use.
 
 A copy that is absent or being rebuilt hides the events of its repository until it is served again. Lands go on. The metric `tal_event_oldest_held_seconds` shows it.
 
@@ -503,7 +503,7 @@ If a commit is among them, the home takes the maintenance lock of the repository
 
 If the copy is absent, or closed by a removal, nothing is written here. Whoever opens the copy derives the objects from the rows.
 
-`request_key` works as for `land`: the same key returns the first successful result (`ref_moves.request_key`), as long as the ref still contains it. For a deletion that means: as long as the ref is absent. Otherwise the answer is `invalid`, and the caller sends a new key. It has at most 255 bytes; a longer one is `invalid`, because the key of an index has a limit on PostgreSQL.
+`request_key` works as for `land`: the same key returns the first successful result (`ref_moves.request_key`), as long as the ref still contains it. For a deletion that means: as long as the ref is absent. Otherwise the answer is `invalid`, and the caller sends a new key. A caller that sent no key calls again. It has at most 255 bytes; a longer one is `invalid`, because the key of an index has a limit on PostgreSQL.
 
 `land` creates the default branch if it does not exist. Every other branch comes from `ref_set` or a push.
 
@@ -710,4 +710,4 @@ Not checked: the missing objects and the maintenance lock in the code of the ser
 
 **Built (2026-12-29):** follows that go out, the job `mirror`, `follow_switch` in both directions with its job, `tal follow`, the upload of LFS objects, and `tal_follows` and `tal_follow_oldest_seconds`, tested on both databases on one machine. The forge was a stock `git` served over HTTP by the tests, and a fake LFS server. A home was really killed at three points of each switch. A removal killed a running mirror push.
 
-Not run: a real GitHub, GitLab or other forge or LFS server; `tal follow start` and `switch` to their end against a forge (the program trusts only the certificates of the machine; they ran against a fake API server); two servers; the value of `tal_follow_oldest_seconds`. LFS objects are uploaded one at a time.
+Not run: a real GitHub, GitLab or other forge or LFS server; `tal follow start` and `switch` to their end against a forge (the program trusts only the certificates of the machine; they ran against a fake API server); two real server processes (one test moves a follow and a mirror to a new home inside one process); the value of `tal_follow_oldest_seconds`. LFS objects are uploaded one at a time.

@@ -143,7 +143,7 @@ func TestRemovalOneWriterAtTheSwitch(t *testing.T) {
 		made, err := s.RemovalCreate(ctx, ana, RemovalCreateInput{Repo: "ana/app", Literals: []RemovalLiteral{{Find: secret}}})
 		must(t, err)
 		id := made.RemovalID
-		err = s.RemovalScan(ctx, id, nil)
+		err = s.RemovalScan(ctx, id)
 		must(t, err)
 		got, err := s.RemovalGet(ctx, ana, RemovalRef{id})
 		must(t, err)
@@ -226,7 +226,7 @@ func TestRemovalHold(t *testing.T) {
 			Literals: []RemovalLiteral{{Find: secret, KeepOut: &keep}}})
 		must(t, err)
 		id := made.RemovalID
-		err = s.RemovalScan(ctx, id, nil)
+		err = s.RemovalScan(ctx, id)
 		must(t, err)
 		got, err := s.RemovalGet(ctx, ana, RemovalRef{id})
 		must(t, err)
@@ -394,9 +394,20 @@ func TestRemovalForkLeaks(t *testing.T) {
 	})
 }
 
-// Git opens where nothing changes before the scan is over: a job that dies in
-// between does it again (removal.md, "Step 4: the scan").
-func TestRemovalScanOpensBeforeReady(t *testing.T) {
+// openClean does the steps "clean" of a scan, as a home without a git copy does.
+func openClean(t *testing.T, s *Store, id format.RowID) (opened int) {
+	t.Helper()
+	repos, err := rowIDs(ctx, s.db.Read, `SELECT repo_id FROM jobs WHERE job_key LIKE $1 AND job_key LIKE '%clean'`, stepJobs(id))
+	must(t, err)
+	for _, repo := range repos {
+		must(t, s.RemovalOpenClean(ctx, id, repo))
+	}
+	return len(repos)
+}
+
+// Git opens where nothing changes by a step for each such repository, which the
+// scan adds with the phase ready (removal.md, "Step 4: the scan").
+func TestRemovalScanOpensCleanByStep(t *testing.T) {
 	eachStore(t, func(t *testing.T, s *Store) {
 		f := newForks(t, s)
 		serverAdminAccount(t, s, ana)
@@ -404,26 +415,22 @@ func TestRemovalScanOpensBeforeReady(t *testing.T) {
 			Literals: []RemovalLiteral{{Find: "leaked-and-in-no-content-at-all"}}})
 		must(t, err)
 		id := made.RemovalID
-		crash := errors.New("crash")
-		opened := 0
-		open := func(end error) func([]format.RowID, []format.GitID) error {
-			return func(clean []format.RowID, _ []format.GitID) error {
-				for _, repo := range clean {
-					must(t, s.RemovalOpenClean(ctx, id, repo))
-					opened++
-				}
-				return end
-			}
+		closed := func() int {
+			return one[int](t, s, `SELECT count(*) FROM removal_repos WHERE removal_id=$1 AND state='closed'`, id[:])
 		}
-		if err := s.RemovalScan(ctx, id, open(crash)); !errors.Is(err, crash) {
-			t.Fatal(err)
+		all := closed()
+		// Not before the scan is over: what is clean is not known yet.
+		must(t, s.RemovalOpenClean(ctx, id, f.app))
+		if closed() != all {
+			t.Fatal("opened before the scan")
 		}
-		if phase := one[string](t, s, `SELECT phase FROM removals WHERE removal_id=$1`, id[:]); phase != "scan" {
-			t.Fatal("phase", phase)
+		must(t, s.RemovalScan(ctx, id))
+		if closed() != all {
+			t.Error("the scan itself opened")
 		}
-		must(t, s.RemovalScan(ctx, id, open(nil)))
-		if closed := one[int](t, s, `SELECT count(*) FROM removal_repos WHERE removal_id=$1 AND state='closed'`, id[:]); closed != 0 || opened == 0 {
-			t.Error(closed, "closed", opened, "opened")
+		opened := openClean(t, s, id)
+		if closed() != 0 || opened != all {
+			t.Error(closed(), "closed", opened, "opened of", all)
 		}
 		if mode := one[string](t, s, `SELECT mode FROM repos WHERE repo_id=$1`, f.app[:]); mode != "normal" {
 			t.Error("mode", mode)
@@ -462,6 +469,27 @@ func TestRemovalTwoBlocks(t *testing.T) {
 			if got := mode(); got != "archived" {
 				t.Errorf("order %v: mode %s", order, got)
 			}
+		}
+	})
+}
+
+// The cause of a failed step may hold what git printed, which need not be UTF-8.
+func TestRemovalCauseIsText(t *testing.T) {
+	eachStore(t, func(t *testing.T, s *Store) {
+		owner(t, s)
+		serverAdminAccount(t, s, ana)
+		app, err := s.RepoCreate(ctx, ana, format.RowID{}, RepoCreateInput{Repo: "ana/app"})
+		must(t, err)
+		const secret = "leaked-short"
+		move(t, s, app.ID, main_, commit(t, s, app.ID, "one", map[string]string{"s": "S=" + secret}))
+		made, err := s.RemovalCreate(ctx, ana, RemovalCreateInput{Repo: "ana/app", Literals: []RemovalLiteral{{Find: secret}}})
+		must(t, err)
+		must(t, s.RemovalScan(ctx, made.RemovalID))
+		_ = s.RemovalFailed(ctx, made.RemovalID, errors.New("git: \xff and \x00"))
+		got, err := s.RemovalGet(ctx, ana, RemovalRef{made.RemovalID})
+		must(t, err)
+		if want := "git: \uFFFD and \uFFFD"; got.LastError != want {
+			t.Errorf("last_error %q, want %q", got.LastError, want)
 		}
 	})
 }

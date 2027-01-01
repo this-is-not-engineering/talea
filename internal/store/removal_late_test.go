@@ -232,7 +232,7 @@ func TestRemovalOfHalfMadePoolThatGoes(t *testing.T) {
 					}
 				}
 				defer func() { fault.Hook = nil }()
-				must(t, s.RemovalScan(ctx, id, nil))
+				must(t, s.RemovalScan(ctx, id))
 				startNow(t, s, id)
 				// As the job does: it stops at an error and begins again.
 				for try := 0; try < 3; try++ {
@@ -506,7 +506,7 @@ func TestRestoreBeforeCollect(t *testing.T) {
 					again := restoredStore(t, s, dsn, backup)
 					if x.restart {
 						must(t, again.RemovalRestore(ctx))
-						must(t, again.RemovalScan(ctx, ids[0], nil))
+						must(t, again.RemovalScan(ctx, ids[0]))
 						must(t, again.RemovalRewrite(ctx, ids[0]))
 						must(t, again.RemovalSwitch(ctx, ids[0], nil))
 						ended(t, again, repo, ids[0])
@@ -867,7 +867,7 @@ func TestRestoreOfBackupDuringCopiesThenAnother(t *testing.T) {
 					}
 					repo, id, head := removalOf(t, s, map[string]string{"a": bucketSecret, "b": secondSecret},
 						RemovalCreateInput{Literals: []RemovalLiteral{{Find: bucketSecret}}})
-					must(t, s.RemovalScan(ctx, id, nil))
+					must(t, s.RemovalScan(ctx, id))
 					startNow(t, s, id)
 					must(t, s.RemovalRewrite(ctx, id))
 					must(t, s.RemovalWriteFile(ctx, id))
@@ -1038,7 +1038,7 @@ func TestBucketRestoreOfPurgedNewContent(t *testing.T) {
 					Literals: []RemovalLiteral{{Find: bucketSecret}}})
 				must(t, err)
 				id := made.RemovalID
-				must(t, s.RemovalScan(ctx, id, nil))
+				must(t, s.RemovalScan(ctx, id))
 				startNow(t, s, id)
 				must(t, s.RemovalRewrite(ctx, id))
 				must(t, s.RemovalWriteFile(ctx, id))
@@ -1084,7 +1084,7 @@ func TestBucketRestoreOfUnlinkedNewContent(t *testing.T) {
 			Files: []RemovalFile{{Path: "notes", Rev: own.String()}}})
 		must(t, err)
 		id := made.RemovalID
-		must(t, s.RemovalScan(ctx, id, nil))
+		must(t, s.RemovalScan(ctx, id))
 		startNow(t, s, id)
 		must(t, s.RemovalRewrite(ctx, id))
 		must(t, s.RemovalWriteFile(ctx, id))
@@ -1224,6 +1224,7 @@ func TestBucketRestoreOfLateFile(t *testing.T) {
 		early  bool // the bytes came before the removal, and only its path takes the file
 		after  bool // the file comes after the backup
 		draft  bool // a draft also has the bytes, until after the backup
+		slow   bool // the late file is from a server whose clock is behind
 	}{
 		"path":                              {in: RemovalCreateInput{Files: []RemovalFile{{Path: ".env"}}}},
 		"literal":                           {in: RemovalCreateInput{Literals: []RemovalLiteral{{Find: shortSecret}}}},
@@ -1232,6 +1233,7 @@ func TestBucketRestoreOfLateFile(t *testing.T) {
 		"an older upload":                   {in: both, early: true},
 		"an older upload, after the backup": {in: both, early: true, after: true},
 		"an older upload, also in a draft":  {in: both, early: true, after: true, draft: true},
+		"literal, a slow clock":             {in: RemovalCreateInput{Literals: []RemovalLiteral{{Find: shortSecret}}}, slow: true},
 	} {
 		for _, phase := range []string{"rewrite", "copies"} {
 			// The job collect waits for a running removal, so only one that runs again
@@ -1257,7 +1259,7 @@ func TestBucketRestoreOfLateFile(t *testing.T) {
 					made, err := s.RemovalCreate(ctx, ana, x.in)
 					must(t, err)
 					id := made.RemovalID
-					must(t, s.RemovalScan(ctx, id, nil))
+					must(t, s.RemovalScan(ctx, id))
 					startNow(t, s, id)
 					must(t, s.RemovalRewrite(ctx, id))
 					must(t, s.RemovalWriteFile(ctx, id))
@@ -1271,6 +1273,12 @@ func TestBucketRestoreOfLateFile(t *testing.T) {
 					}
 					if !x.after {
 						comes()
+					}
+					if x.slow {
+						file := sha256.Sum256([]byte(bytes))
+						exec(t, s, `UPDATE contents SET created_at=created_at-100000000 WHERE content_id=$1`, file[:])
+						exec(t, s, `UPDATE changesets SET created_at=created_at-100000000 WHERE changeset_id IN
+							(SELECT changeset_id FROM changeset_files WHERE content_id=$1)`, file[:])
 					}
 					exec(t, s, `UPDATE removals SET phase=$1 WHERE removal_id=$2`, phase, id[:])
 					backup, err := s.Backup(ctx, dsn, filepath.Join(t.TempDir(), "backups"))
@@ -1308,12 +1316,12 @@ func TestBucketRestoreOfLateFile(t *testing.T) {
 									t.Fatal("the scan passed no fault point")
 								}
 							}()
-							_ = again.RemovalScan(ctx, id, nil)
+							_ = again.RemovalScan(ctx, id)
 						}()
 					}
 					if x.crash && phase == "rewrite" {
 						// The same server goes on: a start would begin the scan anew.
-						must(t, again.RemovalScan(ctx, id, nil))
+						must(t, again.RemovalScan(ctx, id))
 						must(t, again.RemovalRewrite(ctx, id))
 						must(t, again.RemovalSwitch(ctx, id, nil))
 						ended(t, again, app, id)
@@ -1371,7 +1379,7 @@ func TestRemovalStopsAtLostFile(t *testing.T) {
 						Literals: []RemovalLiteral{{Find: shortSecret}}, Files: []RemovalFile{{Path: ".env"}}})
 					must(t, err)
 					must(t, s.objects().Delete(ctx, c.object(), true))
-					if err := s.RemovalScan(ctx, made.RemovalID, nil); !errors.Is(err, fs.ErrNotExist) {
+					if err := s.RemovalScan(ctx, made.RemovalID); !errors.Is(err, fs.ErrNotExist) {
 						t.Error("the scan goes on:", err)
 					}
 				})

@@ -151,6 +151,8 @@ func TestPurgeRepo(t *testing.T) {
 				t.Fatal(when, faults)
 			}
 		}
+		// The step of a removal that was cancelled: it would wait for a home for ever.
+		must(t, s.AddRemovalSteps(ctx, format.RowID{4}, "clean", []format.RowID{repo}))
 		clean("before")
 		_, err = s.RepoDelete(ctx, ana, RepoGetInput{Repo: "ana/r"})
 		must(t, err)
@@ -187,6 +189,9 @@ func TestPurgeRepo(t *testing.T) {
 			if n := one[int](t, s, `SELECT count(*) FROM `+table+` WHERE repo_id=$1`, repo[:]); n != 0 {
 				t.Error(table, "keeps", n)
 			}
+		}
+		if n := one[int](t, s, `SELECT count(*) FROM jobs WHERE repo_id=$1 AND kind='removal_repo'`, repo[:]); n != 0 {
+			t.Error("steps of a removal stay:", n)
 		}
 		runJobs(t, s, "collect")
 		clean("after the collector")

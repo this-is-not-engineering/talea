@@ -5,7 +5,7 @@
 //   GitHookService  on the unix socket that git's hook programs use.
 //
 // Rules for a change: only add fields and methods, and never reuse a number. Two
-// neighbouring releases must work together (`buf breaking` checks this).
+// neighbouring releases must work together (`buf breaking` shall check this; it is not built yet).
 //
 // Ids are raw bytes: 16 for a row id, 32 for a changeset, tag or content id, 20
 // for a git id. Paths are bytes, because git allows paths that are not valid
@@ -47,7 +47,7 @@ message Caller {
   }
   Via via = 6;
   string request_id = 7; // for logs; the same on every server
-  string client_addr = 8; // for logs only
+  string client_addr = 8; // for logs, and the key of the limits of an anonymous reader
 }
 
 // An access token that the first server has verified (access.md).
@@ -117,7 +117,7 @@ message MoveRefRequest {
   bytes expect_id = 4; // changeset or tag; empty means the ref must not exist
   bytes to_id = 5; // empty means delete; a changeset, or a tag for refs/tags/ only
   bool force = 6;
-  string tag_message = 7; // not empty: make an annotated tag that names to_id
+  optional string tag_message = 7; // set, also when empty: an annotated tag names to_id
   string request_key = 8;
 }
 

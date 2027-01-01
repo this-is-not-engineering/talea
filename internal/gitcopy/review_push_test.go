@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"os/exec"
 	"strings"
@@ -61,7 +59,7 @@ func TestRunEndsAfterItsHooks(t *testing.T) {
 	run := &pushRun{repo: &store.Repo{}, dir: t.TempDir(), state: "new"}
 	c.startRun(run)
 	started, let := make(chan struct{}), make(chan struct{})
-	call := hookCall(c, func(run *pushRun, _ preReceiveRequest) (preReceiveResponse, error) {
+	go hookCall(c, run.id, func(run *pushRun) (preReceiveResponse, error) {
 		close(started)
 		<-let
 		run.mu.Lock()
@@ -69,7 +67,6 @@ func TestRunEndsAfterItsHooks(t *testing.T) {
 		run.mu.Unlock()
 		return preReceiveResponse{}, nil
 	})
-	go call(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/pre-receive", strings.NewReader(`{"run_id":"`+run.id+`"}`)))
 	<-started
 	ended := make(chan struct{})
 	go func() { c.endRun(run, false); close(ended) }()

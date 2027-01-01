@@ -18,11 +18,14 @@ import (
 	"syscall"
 	"time"
 
+	"google.golang.org/grpc"
+
 	"github.com/this-is-not-engineering/talea/internal/access"
 	"github.com/this-is-not-engineering/talea/internal/api"
 	"github.com/this-is-not-engineering/talea/internal/db"
 	"github.com/this-is-not-engineering/talea/internal/format"
 	"github.com/this-is-not-engineering/talea/internal/gitcopy"
+	"github.com/this-is-not-engineering/talea/internal/internalpb"
 	"github.com/this-is-not-engineering/talea/internal/merge"
 	"github.com/this-is-not-engineering/talea/internal/store"
 )
@@ -49,8 +52,18 @@ type instance struct {
 	db    *db.DB
 	store *store.Store
 	id    format.RowID
+	name  string // of the data directory
+	// The git copies and the timer that stops the pushes when the lease is not
+	// renewed; both nil until the server is complete, the timer also on SQLite.
+	copies *gitcopy.Copies
+	stale  *time.Timer
+	unread bool // the lease had ended, and the homes are not read since
+	// The certificate and the connections to other servers; nil without
+	// internal_addr.
+	peers *peers
 
 	renewed  atomic.Pointer[time.Time] // when the last update that worked was sent
+	since    atomic.Pointer[time.Time] // when the lease last had a break
 	draining atomic.Bool
 }
 
@@ -76,7 +89,7 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger, listening func(net.
 			return err
 		}
 	}
-	name, err := serverName(cfg.DataDir)
+	name, err := ServerName(cfg.DataDir)
 	if err != nil {
 		return err
 	}
@@ -90,28 +103,24 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger, listening func(net.
 	if err := s.checkClock(ctx); err != nil {
 		return err
 	}
-	if err := d.Migrate(ctx); err != nil {
-		return err
-	}
-	if err := noteKey(ctx, d, key); err != nil {
-		return err
-	}
-	if err := s.register(ctx, name); err != nil {
-		return err
-	}
 	access.Host, access.AnonymousRead = cfg.Host(), cfg.AnonymousRead
-
-	st, err := cfg.Store(d)
+	internal, internalGit, err := s.listenInternal()
 	if err != nil {
 		return err
 	}
-	s.store = st
-	if err := st.StartJobs(ctx); err != nil {
+	if internal != nil {
+		defer internal.Close()
+		defer internalGit.Close()
+		defer s.peers.close()
+	}
+	if err := s.enter(ctx, name, key); err != nil {
+		if errors.Is(err, context.Canceled) && ctx.Err() != nil {
+			return nil // a signal while the start waited
+		}
 		return err
 	}
-	// Before a request is answered: a database from before a removal brings
-	// the removed text back (removal.md, "Snapshots, backups and restore").
-	if err := st.RemovalRestore(ctx); err != nil {
+	st := s.store
+	if err := st.StartJobs(ctx); err != nil {
 		return err
 	}
 	limiter := access.NewLimiter()
@@ -119,8 +128,13 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger, listening func(net.
 	run, fail := context.WithCancelCause(context.WithoutCancel(ctx))
 	defer fail(nil)
 	copies := gitcopy.New(run, gitcopy.Config{DB: d, Store: st, Limiter: limiter, DataDir: cfg.DataDir, Server: s.id,
-		Lock: lock, Log: log, PublicURL: strings.TrimSuffix(cfg.PublicURL, "/")})
+		Lock: lock, Log: log, PublicURL: strings.TrimSuffix(cfg.PublicURL, "/"), Leased: s.leased})
 	defer copies.Close()
+	s.copies = copies
+	if d.Postgres() {
+		s.stale = time.AfterFunc(time.Until(s.renewed.Load().Add(leaseGood)), copies.StopPushes)
+		defer s.stale.Stop()
+	}
 	credentials, err := readKey(cfg.DataDir, credentialKey)
 	if err != nil {
 		return err
@@ -133,6 +147,7 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger, listening func(net.
 	landing.PublicURL = strings.TrimSuffix(cfg.PublicURL, "/")
 	landing.AtHome(s.id, copies)
 	copies.LandWith(landPushed(landing))
+	copies.RouteTo(s.forwardGit(copies.Local()))
 	if err := copies.Hooks(); err != nil {
 		return err
 	}
@@ -146,7 +161,8 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger, listening func(net.
 	signInRoutes(mux, d, limiter, issuers, publicURL, log)
 	mux.Handle("/", api.New(api.Config{DB: d, Store: st, Limiter: limiter, Key: key, Server: s.id, DataDir: cfg.DataDir, Log: log,
 		Copies: copies, CredentialKey: credentials, Importer: imports, Probe: imports.Probe,
-		PublicURL: publicURL, Issuers: issuers}))
+		PublicURL: publicURL, Issuers: issuers, Merger: landing, Writes: writes{s, landing},
+		Bundles: s.forwardBundle(api.LocalBundle(imports, cfg.DataDir))}))
 	web := &http.Server{Handler: cfg.withCallerAddr(withFollowHook(mux, followHook(d, st, limiter, log))), ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout: time.Minute, // an upload moves it with each read
 		IdleTimeout: 2 * time.Minute, ErrorLog: slog.NewLogLogger(log.Handler(), slog.LevelWarn)}
@@ -172,15 +188,37 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger, listening func(net.
 	go func() {
 		defer close(jobsDone)
 		defer loseChecks(jobs, st, s.leased, log)()
-		runJobs(jobs, st, imports.Run, copies.Removal, map[string]work{"repack": copies.Repack, "snapshot": copies.Snapshot, "purge_repo": copies.Purge,
-			"base": copies.Base, "git_copy": copies.ForkCopy, "unborrow": copies.Unborrow}, s.leased, log)
+		// HomeJob: these end with the home of their repository.
+		s.runJobs(jobs, copies.HomeJob(imports.Run), copies.Removal, map[string]work{"purge_repo": copies.Purge,
+			"repack": copies.HomeJob(copies.Repack), "snapshot": copies.HomeJob(copies.Snapshot),
+			"base": copies.HomeJob(copies.Base), "git_copy": copies.HomeJob(copies.ForkCopy), "unborrow": copies.HomeJob(copies.Unborrow)})
 	}()
 	// After the homes are taken: the copies of this server that lack a move.
 	keptDone := make(chan struct{})
 	go func() { defer close(keptDone); copies.KeepCurrent(jobs) }()
 	go st.WatchRemovals(run)
 	go func() { defer close(leaseDone); s.keepLease(run, fail) }()
-	served := make(chan error, 2)
+	served := make(chan error, 4)
+	var rpc *grpc.Server
+	var gitPeers *http.Server
+	if internal != nil {
+		// Only now is the server complete; who called since register has waited.
+		rpc = s.peers.grpcServer(log)
+		internalpb.RegisterWriteServiceServer(rpc, writeService{s: s, m: landing})
+		defer rpc.Stop()
+		gitPeers = s.peers.gitServer(gitHome{s, copies.Local(), api.LocalBundle(imports, cfg.DataDir), log}.handler(), log)
+		defer gitPeers.Close()
+		go func() {
+			if err := gitPeers.ServeTLS(internalGit, "", ""); !errors.Is(err, http.ErrServerClosed) {
+				served <- err
+			}
+		}()
+		go func() {
+			if err := rpc.Serve(internal); err != nil {
+				served <- err
+			}
+		}()
+	}
 	var overSSH *sshServer
 	if cfg.SSHAddr != "" {
 		host, err := readKey(cfg.DataDir, hostKey)
@@ -235,6 +273,17 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger, listening func(net.
 		web.Close()
 	}
 	<-sshClosed
+	// The internal ports last, in what is left of the time: the requests of other
+	// servers may wait for this one.
+	if rpc != nil {
+		if err := gitPeers.Shutdown(closing); err != nil {
+			log.Warn("requests of other servers did not end", "cause", err.Error())
+			gitPeers.Close()
+		}
+		cut := context.AfterFunc(closing, rpc.Stop)
+		rpc.GracefulStop()
+		cut()
+	}
 	stopJobs()
 	<-jobsDone
 	<-keptDone
@@ -262,8 +311,8 @@ func empty(dir string) error {
 	return err
 }
 
-// serverName belongs to the data directory and is the same after a restart.
-func serverName(dir string) (string, error) {
+// ServerName belongs to the data directory and is the same after a restart.
+func ServerName(dir string) (string, error) {
 	path := filepath.Join(dir, "server_name")
 	b, err := os.ReadFile(path)
 	if err == nil {
@@ -313,38 +362,6 @@ func freeShare(dir string) (share float64, bytes int64, err error) {
 	return float64(st.Bavail) / float64(st.Blocks), int64(st.Bavail) * int64(st.Bsize), nil
 }
 
-// register inserts the row of this process and takes the homes that belong to
-// this data directory. Its lock proves that the old process with this name is
-// dead.
-func (s *instance) register(ctx context.Context, name string) error {
-	_, free, err := freeShare(s.cfg.DataDir)
-	if err != nil {
-		return err
-	}
-	sent := time.Now()
-	err = s.db.Retry(ctx, func() error {
-		return s.db.Tx(ctx, func(tx *sql.Tx) error {
-			now, err := s.clock(ctx, tx)
-			if err != nil {
-				return err
-			}
-			if _, err := tx.ExecContext(ctx, `DELETE FROM servers WHERE lease_until < $1`, now-(24*time.Hour).Microseconds()); err != nil {
-				return err
-			}
-			// Without internal ports there is no address and no certificate.
-			if _, err := tx.ExecContext(ctx, `INSERT INTO servers (server_id, name, addr, cert_sha256, release, disk_free, started_at, lease_until)
-				VALUES ($1,$2,'',$3,$4,$5,$6,$7)`, s.id[:], name, make([]byte, 32), db.Release, free, now, now+leaseLife.Microseconds()); err != nil {
-				return err
-			}
-			_, err = tx.ExecContext(ctx, `UPDATE homes SET server_id = $1, epoch = epoch + 1
-				WHERE server_id IS NULL OR server_id IN (SELECT server_id FROM servers WHERE name = $2 AND server_id <> $1)`, s.id[:], name)
-			return err
-		})
-	})
-	s.renewed.Store(&sent)
-	return err
-}
-
 var errNoRow = errors.New("the row of this server is gone: somebody ran tal db restored, or removed the server")
 
 // renew writes the lease again.
@@ -354,12 +371,22 @@ func (s *instance) renew(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	lapsed := false // the lease had ended, so another server may have taken a home
 	err = s.db.Retry(ctx, func() error {
 		return s.db.Tx(ctx, func(tx *sql.Tx) error {
 			now, err := s.clock(ctx, tx)
 			if err != nil {
 				return err
 			}
+			var until int64
+			err = tx.QueryRowContext(ctx, `SELECT lease_until FROM servers WHERE server_id = $1`, s.id[:]).Scan(&until)
+			if errors.Is(err, sql.ErrNoRows) {
+				return errNoRow
+			}
+			if err != nil {
+				return err
+			}
+			lapsed = s.db.Postgres() && until <= now
 			res, err := tx.ExecContext(ctx, `UPDATE servers SET lease_until = $1, disk_free = $2 WHERE server_id = $3`,
 				now+leaseLife.Microseconds(), free, s.id[:])
 			if err != nil {
@@ -372,10 +399,38 @@ func (s *instance) renew(ctx context.Context) error {
 			return err
 		})
 	})
-	if err == nil {
-		s.renewed.Store(&sent)
+	// A renewal that failed is a break too: the database may have been away, and
+	// then others are as late as this one.
+	if err != nil || lapsed {
+		s.since.Store(&sent)
 	}
-	return err
+	// Before an error returns: only the answer to the commit may be lost, and the
+	// next renewal then finds a good lease.
+	if lapsed {
+		s.unread = true
+	}
+	if err != nil {
+		return err
+	}
+	s.renewed.Store(&sent)
+	if s.stale != nil {
+		s.stale.Reset(time.Until(sent.Add(leaseGood)))
+	}
+	if lapsed {
+		s.log.Warn("the lease had ended")
+	}
+	// Another server may have taken a home meanwhile: what runs here on such a
+	// repository ends (servers.md, "The lease"). Read after the renewal, so that
+	// nobody takes one afterwards.
+	if s.unread && s.copies != nil {
+		held, err := s.store.HeldHomes(ctx, s.id)
+		if err != nil {
+			return err // the next renewal reads again
+		}
+		s.copies.LoseOthers(held)
+		s.unread = false
+	}
+	return nil
 }
 
 // keepLease renews the lease until ctx ends. A server without its row ends.
@@ -401,7 +456,11 @@ func (s *instance) keepLease(ctx context.Context, fail context.CancelCauseFunc) 
 	}
 }
 
-func (s *instance) leased() bool { return time.Since(*s.renewed.Load()) < leaseGood }
+// leased says whether the lease is good. SQLite has one server, from which
+// nobody takes, and a long write there holds its connection for up to 45 s.
+func (s *instance) leased() bool {
+	return !s.db.Postgres() || time.Since(*s.renewed.Load()) < leaseGood
+}
 
 // ready is GET /readyz. The reason of a "no" is in the log.
 func (s *instance) ready(ctx context.Context) bool {

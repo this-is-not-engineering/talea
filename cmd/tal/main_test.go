@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/this-is-not-engineering/talea/internal/gitcopy"
+	"github.com/this-is-not-engineering/talea/internal/server"
 	"github.com/this-is-not-engineering/talea/internal/taltest"
 )
 
@@ -25,6 +26,8 @@ func TestMain(m *testing.M) {
 	}
 	if os.Getenv("TAL_TEST_AS") == "tal" {
 		taltest.SetHook() // reads TAL_TEST_KILL
+		// These tests run on any disk, also one with little free space.
+		gitcopy.LeastFreeImport, server.HomeShare = 0, 0
 		// For the server the end of its input means that the test died. Other
 		// commands read their input, or have none.
 		if len(os.Args) > 1 && os.Args[1] == "serve" {

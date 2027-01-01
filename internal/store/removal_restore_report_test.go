@@ -44,7 +44,7 @@ func warnings(t *testing.T, s *Store, ids []format.RowID) (all []string) {
 
 func runAgain(t *testing.T, s *Store, repo, id format.RowID) {
 	t.Helper()
-	must(t, s.RemovalScan(ctx, id, nil))
+	must(t, s.RemovalScan(ctx, id))
 	must(t, s.RemovalRewrite(ctx, id))
 	must(t, s.RemovalSwitch(ctx, id, nil))
 	ended(t, s, repo, id)
@@ -75,7 +75,7 @@ func TestRestoreTellsOfLostFile(t *testing.T) {
 					made, err := s.RemovalCreate(ctx, ana, masks("hunter2"))
 					must(t, err)
 					id := made.RemovalID
-					must(t, s.RemovalScan(ctx, id, nil))
+					must(t, s.RemovalScan(ctx, id))
 					startNow(t, s, id)
 					must(t, s.RemovalRewrite(ctx, id))
 					must(t, s.RemovalWriteFile(ctx, id))
@@ -186,7 +186,7 @@ func TestRestoreBesideALaterWipe(t *testing.T) {
 					Literals: []RemovalLiteral{{Find: "hunter2"}}, Files: []RemovalFile{{Path: ".env"}}})
 				must(t, err)
 				id := made.RemovalID
-				must(t, s.RemovalScan(ctx, id, nil))
+				must(t, s.RemovalScan(ctx, id))
 				startNow(t, s, id)
 				must(t, s.RemovalRewrite(ctx, id))
 				must(t, s.RemovalWriteFile(ctx, id))

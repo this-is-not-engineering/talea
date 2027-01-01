@@ -817,10 +817,11 @@ func (s *Store) removalEvent(ctx context.Context, tx *sql.Tx, repo format.RowID,
 // RemovalWork is the payload of the jobs removal_scan and removal_run.
 type RemovalWork struct {
 	Removal format.RowID `json:"removal_id"`
+	Step    string       `json:"step,omitempty"` // of a job removal_repo
 }
 
 func (s *Store) addRemovalJob(ctx context.Context, tx *sql.Tx, kind string, removal format.RowID, after int64) error {
-	return s.AddJob(ctx, tx, kind+" "+removal.String(), kind, format.RowID{}, RemovalWork{removal}, time.Duration(after)*time.Microsecond)
+	return s.AddJob(ctx, tx, kind+" "+removal.String(), kind, format.RowID{}, RemovalWork{Removal: removal}, time.Duration(after)*time.Microsecond)
 }
 
 // cancel gives back the modes and forgets the block list.
@@ -981,6 +982,11 @@ func (s *Store) RemovalGet(ctx context.Context, c *access.Caller, in RemovalRef)
 		all, own, err := s.sees(ctx, tx, c, r)
 		if err != nil {
 			return err
+		}
+		if r.state == "blocked" || r.state == "running" {
+			if err := s.noteWaiting(ctx, tx, r); err != nil {
+				return err
+			}
 		}
 		out = RemovalGetOutput{Removal: r.shownTo(c, all)}
 		var p progress
@@ -1190,8 +1196,14 @@ func (s *Store) begin(ctx context.Context, tx *sql.Tx, r *removalRow, by *format
 	if by != nil {
 		started = by[:]
 	}
+	// A restore orders removals by started_at. The clock of this server may be
+	// behind that of the server which started the one before.
+	var last sql.NullInt64
+	if err := tx.QueryRowContext(ctx, `SELECT max(started_at) FROM removals`).Scan(&last); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `UPDATE removals SET state='running', phase='rewrite', started_by=$1, started_at=COALESCE(started_at,$2),
-		last_error=NULL WHERE removal_id=$3`, started, now(), r.id[:]); err != nil {
+		last_error=NULL WHERE removal_id=$3`, started, max(now(), last.Int64+1), r.id[:]); err != nil {
 		return err
 	}
 	for _, x := range repos {

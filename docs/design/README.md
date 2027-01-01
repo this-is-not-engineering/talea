@@ -2,7 +2,7 @@
 
 The detailed design of the server, one file per part. `../proposal.md` is the short version for discussion. `../research/` holds the sources and the reasoning behind the choices. Where they differ, the files here win.
 
-The code is being written, see `../research/build-notes.md`; a server of one machine runs, for the steps that `../../README.md` names. Many claims were tried with small programs; each file ends with what was checked and what was not.
+The code is being written, see `../research/build-notes.md`; a server runs, alone or several over one PostgreSQL and bucket, for the steps that `../../README.md` names. All of it ran on one machine only. Many claims were tried with small programs; each file ends with what was checked and what was not.
 
 ## The parts
 

@@ -6455,6 +6455,89 @@
         "summary": "List the repositories you can read."
       }
     },
+    "/v1/repo_place": {
+      "post": {
+        "operationId": "repo_place",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "repo": {
+                    "type": "string"
+                  },
+                  "home": {
+                    "type": "string",
+                    "description": "the name of the server that shall be the home"
+                  },
+                  "read_copies": {
+                    "type": [
+                      "null",
+                      "integer"
+                    ],
+                    "description": "0 to 5"
+                  }
+                },
+                "required": [
+                  "repo"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "home": {
+                      "type": "string"
+                    },
+                    "epoch": {
+                      "type": "integer"
+                    },
+                    "copies": {
+                      "type": [
+                        "null",
+                        "array"
+                      ],
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "snapshot_at": {
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "home",
+                    "epoch",
+                    "copies"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error object. 401 without a valid credential."
+          }
+        }
+      }
+    },
     "/v1/repo_rename": {
       "post": {
         "operationId": "repo_rename",
@@ -7519,6 +7602,96 @@
           }
         },
         "summary": "Search file contents at a revision (grep). Results are in path order; a cursor means there is more to scan."
+      }
+    },
+    "/v1/server_list": {
+      "post": {
+        "operationId": "server_list",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "servers": {
+                      "type": [
+                        "null",
+                        "array"
+                      ],
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "name": {
+                            "type": "string"
+                          },
+                          "addr": {
+                            "type": "string"
+                          },
+                          "release": {
+                            "type": "integer"
+                          },
+                          "live": {
+                            "type": "boolean"
+                          },
+                          "disk_free": {
+                            "type": "integer"
+                          },
+                          "homes": {
+                            "type": "integer"
+                          },
+                          "copies": {
+                            "type": "integer"
+                          },
+                          "started_at": {
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "name",
+                          "addr",
+                          "release",
+                          "live",
+                          "disk_free",
+                          "homes",
+                          "copies",
+                          "started_at"
+                        ],
+                        "additionalProperties": false
+                      }
+                    }
+                  },
+                  "required": [
+                    "servers"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The error object. 401 without a valid credential."
+          }
+        }
       }
     },
     "/v1/ssh_key_add": {

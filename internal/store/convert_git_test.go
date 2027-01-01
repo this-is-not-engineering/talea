@@ -930,6 +930,36 @@ func TestConvertOrigin(t *testing.T) {
 	})
 }
 
+// The list of commits is read as slowly as they are converted, also long after
+// git has ended: more than the 10 seconds that a run waits for what git left open.
+func TestConvertSlowly(t *testing.T) {
+	eachWorld(t, func(t *testing.T, newWorld func(*testing.T) *world) {
+		w := newWorld(t)
+		repo, _ := w.repo("r", format.RowID{})
+		src := newSource(t)
+		src.write(t, func(add func(string, []byte) format.GitID) {
+			tree := add("tree", nil)
+			var parents []format.GitID
+			for n := range 200 { // more ids than one read takes
+				parents = []format.GitID{add("commit", format.CommitBytes(tree, parents,
+					[]byte(fmt.Sprintf("author A <a@x> %d +0000\ncommitter A <a@x> 1 +0000\n\nm\n", n))))}
+			}
+			src.tips = parents
+		})
+		waited := false
+		ids, _, err := gitcopy.Convert(bg, w.s, repo, src.dir, src.all, src.tips, gitcopy.ConvertOptions{Batch: 1,
+			Progress: func(int) {
+				if !waited {
+					waited = true
+					time.Sleep(11 * time.Second)
+				}
+			}})
+		if err != nil || len(ids) != 200 {
+			t.Fatal(len(ids), err)
+		}
+	})
+}
+
 func TestConvertRefuses(t *testing.T) {
 	const who = "author A <a@x> 1 +0000\ncommitter A <a@x> 1 +0000\n\n"
 	eachWorld(t, func(t *testing.T, newWorld func(*testing.T) *world) {

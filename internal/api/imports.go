@@ -6,10 +6,13 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"time"
 
 	"github.com/this-is-not-engineering/talea/internal/access"
+	"github.com/this-is-not-engineering/talea/internal/format"
+	"github.com/this-is-not-engineering/talea/internal/gitcopy"
 	"github.com/this-is-not-engineering/talea/internal/store"
 )
 
@@ -83,19 +86,30 @@ func (a *api) receiveBundle(w http.ResponseWriter, r *http.Request, st *request,
 	if wait, ok := a.Limiter.Take("upload_bytes_per_day", budgets, size); !ok {
 		return none, limited("upload_bytes_per_day", budgets, wait)
 	}
-	free, err := freeShare(a.DataDir)
-	if err != nil {
-		return none, err
-	}
-	if free < leastFree {
-		return none, coded("unavailable", "the disk of the server is nearly full", nil).wait(unavailableWait)
-	}
 	rc := http.NewResponseController(w)
 	body := &idleReader{r: r.Body, rc: rc}
-	out, err := a.Importer.Bundle(ctx, st.caller, repo.Name, repo.Access.ID, body, size)
+	out, err := a.Bundles(ctx, st.caller, repo.Name, repo.Access.ID, body, size)
 	if body.err != nil {
 		return none, invalidError("the body ended before Content-Length")
 	}
 	rc.SetReadDeadline(time.Time{})
 	return out, err
+}
+
+// Bundler puts an uploaded bundle into the home of repo and starts its import.
+// The caller has passed every check of the server that got it.
+type Bundler func(ctx context.Context, c *access.Caller, name string, repo format.RowID, body io.Reader, size int64) (store.Import, error)
+
+// LocalBundle is the Bundler of the home, which needs the disk for the file.
+func LocalBundle(im *gitcopy.Importer, dataDir string) Bundler {
+	return func(ctx context.Context, c *access.Caller, name string, repo format.RowID, body io.Reader, size int64) (store.Import, error) {
+		free, err := freeShare(dataDir)
+		if err != nil {
+			return store.Import{}, err
+		}
+		if free < leastFree {
+			return store.Import{}, coded("unavailable", "the disk of the server is nearly full", nil).wait(unavailableWait)
+		}
+		return im.Bundle(ctx, c, name, repo, body, size)
+	}
 }

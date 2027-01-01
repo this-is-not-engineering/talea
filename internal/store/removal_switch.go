@@ -85,32 +85,53 @@ func (s *Store) RemovalRound(ctx context.Context, id format.RowID) (*RemovalView
 	if err != nil {
 		return nil, err
 	}
-	v := &RemovalView{s: s, pool: j.pool, byGit: map[format.GitID]format.ID{}}
-	// Read before the round, as in it: the view has only what a round searched.
-	if v.tags, err = poolTags(ctx, s.db.Read, j.pool); err != nil {
-		return nil, err
-	}
-	if v.g, err = s.graph(ctx, j.pool); err != nil {
-		return nil, err
-	}
 	if _, err := s.round(ctx, j); err != nil {
+		return nil, err
+	}
+	return s.RemovalViewOf(ctx, id)
+}
+
+// RemovalViewOf gives the view of the last round from the rows, and writes
+// nothing. An object that came after that round began and has no new form was
+// not searched: the view does not know it.
+func (s *Store) RemovalViewOf(ctx context.Context, id format.RowID) (*RemovalView, error) {
+	r, err := readRemoval(ctx, s.db.Read, id)
+	if err != nil {
+		return nil, err
+	}
+	var p progress
+	if len(r.position) > 0 {
+		if err := json.Unmarshal(r.position, &p); err != nil {
+			return nil, err
+		}
+	}
+	v := &RemovalView{s: s, pool: r.pool, byGit: map[format.GitID]format.ID{}}
+	if v.tags, err = poolTags(ctx, s.db.Read, r.pool); err != nil {
+		return nil, err
+	}
+	if v.g, err = s.graph(ctx, r.pool); err != nil {
 		return nil, err
 	}
 	targets, _, err := s.targetSet(ctx, s.db.Read, id)
 	if err != nil {
 		return nil, err
 	}
-	if v.changed, v.tagged, err = s.affected(ctx, j.pool, v.g, v.tags, targets); err != nil {
+	if v.changed, v.tagged, err = s.affected(ctx, r.pool, v.g, v.tags, targets); err != nil {
 		return nil, err
 	}
 	if v.done, err = rewrites(ctx, s.db.Read, id); err != nil {
 		return nil, err
 	}
+	know := func(git format.GitID, id format.ID, created int64) {
+		if created < p.Since || v.done[id] != nil {
+			v.byGit[git] = id
+		}
+	}
 	for _, n := range v.g.order {
-		v.byGit[n.git] = n.id
+		know(n.git, n.id, n.created)
 	}
 	for _, t := range v.tags {
-		v.byGit[t.git] = t.id
+		know(t.git, t.id, t.created)
 	}
 	return v, nil
 }
@@ -566,8 +587,8 @@ func (s *Store) searchHeld(ctx context.Context, ns needles, list []*Content) (bo
 	var found bool
 	var err error
 	done := make(chan struct{})
-	// Waited for only so long: a download into the cache goes on without the
-	// caller, and the next round finds the file there.
+	// Waited for only so long: a read may not see the end of the context, and the
+	// next round searches the file without the lock.
 	go func() {
 		found, err = s.searchAll(held, ns, list)
 		close(done)
@@ -999,7 +1020,7 @@ func (s *Store) RemovalFailed(ctx context.Context, id format.RowID, cause error)
 	text := string(j.ns.replace([]byte(cause.Error())))
 	err = s.update(ctx, func(tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx, `UPDATE removals SET last_error=$1 WHERE removal_id=$2 AND state IN ('blocked','running')`,
-			text[:min(len(text), 4096)], id[:])
+			cleanOutput(text[:min(len(text), 4096)]), id[:])
 		return err
 	})
 	return errors.Join(err, errors.New(text))
@@ -1052,3 +1073,7 @@ type KnownObject struct {
 
 // IsTag says whether the id is one of an annotated tag.
 func (v *RemovalView) IsTag(id format.ID) bool { return v.tags[id] != nil }
+
+// RowsView is the rows as they are, past every block. Only for the git copy of a
+// repository that a removal keeps closed.
+func (s *Store) RowsView(pool format.RowID) *RemovalView { return &RemovalView{s: s, pool: pool} }

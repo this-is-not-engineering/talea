@@ -18,6 +18,7 @@ import (
 
 	"github.com/this-is-not-engineering/talea/internal/access"
 	"github.com/this-is-not-engineering/talea/internal/db"
+	"github.com/this-is-not-engineering/talea/internal/gitcopy"
 	"github.com/this-is-not-engineering/talea/internal/store"
 	"github.com/this-is-not-engineering/talea/internal/taltest"
 )
@@ -25,6 +26,18 @@ import (
 var ctx = context.Background()
 
 func TestMain(m *testing.M) {
+	// Run links this binary as the hooks of git: run one, not the tests.
+	if gitcopy.IsHook(os.Args[0]) {
+		os.Exit(gitcopy.RunHook(os.Args[0], os.Stdin, os.Stdout, os.Stderr))
+	}
+	// These tests run on any disk, child servers too. TestFullDisk sets its own.
+	HomeShare, gitcopy.LeastFreeImport = 0, 0
+	if os.Getenv("TAL_TEST_AS") == "ssh" { // of the git that a test runs
+		os.Exit(sshAs(os.Args[1:]))
+	}
+	if config := os.Getenv("TAL_TEST_SERVE"); config != "" {
+		serveChild(config)
+	}
 	drainTime, lockWait, leaseEvery = 300*time.Millisecond, 200*time.Millisecond, 100*time.Millisecond
 	code := m.Run()
 	taltest.StopPostgres()
@@ -71,6 +84,18 @@ func TestConfig(t *testing.T) {
 	} {
 		if _, err := load(t, text); err == nil {
 			t.Error("accepted", text)
+		}
+	}
+	// Several servers: PostgreSQL, a bucket, and an address that others can reach.
+	const shape = base + `,"database":"postgres://tal@db.example.com/tal?sslmode=verify-full","contents":{"endpoint":"https://objects.example.com","region":"r","bucket":"b"}`
+	for addr, ok := range map[string]bool{"10.0.0.1:7443": true, "tal-1.example.com:1": true, "[fd00::1]:65534": true,
+		"10.0.0.1": false, ":7443": false, "0.0.0.0:7443": false, "[::]:7443": false, "10.0.0.1:0": false,
+		"10.0.0.1:65535": false, "10.0.0.1:70000": false, "10.0.0.1:https": false,
+		"[::ffff:0.0.0.0]:7443": false, "[::%lo]:7443": false, "0:7443": false, "0x0:7443": false, "10.0.0.300:7443": false,
+		"224.0.0.1:7443": false, "[ff02::1]:7443": false, "255.255.255.255:7443": false, "tal 1:7443": false,
+		"tal/1:7443": false, "ana@tal:7443": false, "3f2a9c1b:7443": true, "[fe80::1%eth0]:7443": true} {
+		if _, err := load(t, `{`+shape+`,"internal_addr":"`+addr+`"}`); (err == nil) != ok {
+			t.Error(addr, err)
 		}
 	}
 }

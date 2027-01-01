@@ -57,12 +57,26 @@ type Config struct {
 	// Of the imports: the key of their credentials, and who takes a bundle.
 	CredentialKey []byte
 	Importer      *gitcopy.Importer // nil: no bundle is taken
+	// Bundles takes a bundle to the home of the repository; nil: this server is it.
+	Bundles Bundler
 	// Of the follows: who asks a source for the first time, nil: none, and the
 	// public_url without a slash at its end, for the address of the hook.
 	Probe     func(context.Context, *access.Caller, string, *store.ImportCredential) (string, error)
 	PublicURL string
 	// The identity providers for sign-in; nil: none.
 	Issuers *access.Issuers
+	// The one Merger of the server, so that its pushes and lands share the locks
+	// of the branches; nil: one made of the fields above. Writes takes land and
+	// ref_set to the home of the repository; nil: Merger.
+	Merger *merge.Merger
+	Writes Writes
+}
+
+// Writes are the operations that only the home of a repository runs
+// (servers.md, "The gRPC service"). *merge.Merger is one.
+type Writes interface {
+	Land(ctx context.Context, c *access.Caller, in merge.Land) (merge.LandOutput, error)
+	SetRef(ctx context.Context, c *access.Caller, in merge.RefSet) (merge.RefSetOutput, error)
 }
 
 type api struct {
@@ -85,11 +99,20 @@ func New(c Config) http.Handler {
 }
 
 func newAPI(c Config) *api {
-	a := &api{Config: c, read: read.New(c.Store), merge: merge.New(c.DB, c.Store, c.Limiter, c.Key),
+	if c.Merger == nil {
+		c.Merger = merge.New(c.DB, c.Store, c.Limiter, c.Key)
+		c.Merger.AtHome(c.Server, c.Copies)
+		c.Merger.PublicURL = c.PublicURL
+	}
+	if c.Writes == nil {
+		c.Writes = c.Merger
+	}
+	if c.Bundles == nil {
+		c.Bundles = LocalBundle(c.Importer, c.DataDir)
+	}
+	a := &api{Config: c, read: read.New(c.Store), merge: c.Merger,
 		ops: map[string]*operation{}, mux: http.NewServeMux(),
 		touched: map[format.RowID]time.Time{}, blocked: map[string]time.Time{}}
-	a.merge.AtHome(c.Server, c.Copies)
-	a.merge.PublicURL = c.PublicURL
 	for _, o := range operations() {
 		a.ops[o.name] = o
 	}

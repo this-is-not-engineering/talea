@@ -320,7 +320,7 @@ func (x *mover) open(write bool) error {
 // call.
 func (x *mover) checkCall() error {
 	if x.epoch != x.m.Epoch {
-		return fmt.Errorf("%w: this server is not the home of the repository", db.ErrUnavailable)
+		return ErrNotHome
 	}
 	mode, via := x.repo.Mode, x.m.Via
 	switch {
@@ -811,8 +811,7 @@ func (x *mover) apply(mv *Move, cur, next *refTarget, out *Moved) error {
 		}
 	}
 	for _, r := range raised {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM drafts WHERE repo_id=$1 AND changeset_id IN
-			(SELECT changeset_id FROM changesets WHERE pool_id=$2 AND chain_id=$3 AND depth>$4 AND depth<=$5)`,
+		if _, err := tx.ExecContext(ctx, dropGainedDrafts,
 			repo, x.pool[:], r.chain, r.low, r.high); err != nil {
 			return err
 		}
@@ -1020,7 +1019,7 @@ func requested(ctx context.Context, tx *sql.Tx, pool, repo format.RowID, c *acce
 			return nil, dropped
 		}
 	}
-	e := &Earlier{MoveNo: moveNo, Old: eitherID(oldTag, oldID), New: eitherID(newTag, newID)}
+	e := &Earlier{MoveNo: moveNo, Old: EitherID(oldTag, oldID), New: EitherID(newTag, newID)}
 	err = tx.QueryRowContext(ctx, `SELECT event_no FROM events WHERE repo_id=$1 AND move_no=$2 ORDER BY event_no DESC LIMIT 1`,
 		repo[:], moveNo).Scan(&e.EventNo)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -1029,8 +1028,8 @@ func requested(ctx context.Context, tx *sql.Tx, pool, repo format.RowID, c *acce
 	return e, err
 }
 
-// eitherID is the tag of a value, else its changeset. nil: absent.
-func eitherID(tag, changeset []byte) *format.ID {
+// EitherID is the tag of a side of a move, else its changeset. nil: absent.
+func EitherID(tag, changeset []byte) *format.ID {
 	for _, b := range [][]byte{tag, changeset} {
 		if b != nil {
 			id := format.ID(b)
@@ -1151,3 +1150,8 @@ func (x *mover) holdsRemoved(tip format.ID) error {
 	}
 	return nil
 }
+
+// what a move raised is on a branch, so it is no draft
+const dropGainedDrafts = `WITH s AS MATERIALIZED (SELECT changeset_id FROM changesets
+  WHERE pool_id=$2 AND chain_id=$3 AND depth>$4 AND depth<=$5)
+DELETE FROM drafts WHERE repo_id=$1 AND changeset_id IN (SELECT changeset_id FROM s)`

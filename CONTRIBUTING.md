@@ -14,7 +14,7 @@ gofmt -l client cmd internal tools   # must print nothing
 go test -timeout 30m ./...
 ```
 
-The whole suite takes several minutes. While you work, name the package: `go test ./internal/store`. Run `go test -race` on the packages that you changed. After a change to the table of operations, run `go generate ./client`.
+The whole suite takes several minutes. While you work, name the package: `go test ./internal/store`. Run `go test -race` on the packages that you changed. The 1 second lock limit of `TestBusyRepository` is only checked without `-race`. After a change to the table of operations, run `go generate ./client`.
 
 ## Code
 

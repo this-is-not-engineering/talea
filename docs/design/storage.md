@@ -118,19 +118,23 @@ On SQLite the order of a join must be fixed. Write these queries with `CROSS JOI
 
 ```sql
 -- parents on other chains: $1 pool, $2 chain, $3 old depth, $4 new depth
-SELECT p.chain_id, max(p.depth) FROM changesets c CROSS JOIN changeset_parents e CROSS JOIN changesets p
-WHERE c.pool_id=$1 AND c.chain_id=$2 AND c.depth>$3 AND c.depth<=$4
-  AND e.pool_id=c.pool_id AND e.changeset_id=c.changeset_id
-  AND p.pool_id=e.pool_id AND p.changeset_id=e.parent_id AND p.chain_id<>c.chain_id
+WITH span_rows AS MATERIALIZED (SELECT pool_id, changeset_id FROM changesets
+  WHERE pool_id=$1 AND chain_id=$2 AND depth>$3 AND depth<=$4),
+span_parents AS MATERIALIZED (SELECT e.pool_id, e.parent_id FROM span_rows CROSS JOIN changeset_parents e
+  WHERE e.pool_id=span_rows.pool_id AND e.changeset_id=span_rows.changeset_id)
+SELECT p.chain_id, max(p.depth) FROM span_parents CROSS JOIN changesets p
+WHERE p.pool_id=span_parents.pool_id AND p.changeset_id=span_parents.parent_id AND p.chain_id<>$2
 GROUP BY p.chain_id;
 
 -- highest depth still held: $1 pool, $2 chain, $3 depth, $4 repository
 SELECT c.depth FROM changesets c WHERE c.pool_id=$1 AND c.chain_id=$2 AND c.depth<=$3 AND (
   EXISTS (SELECT 1 FROM refs r WHERE r.pool_id=c.pool_id AND r.changeset_id=c.changeset_id AND r.repo_id=$4)
-  OR EXISTS (SELECT 1 FROM changeset_parents e CROSS JOIN changesets k CROSS JOIN reached h
-    WHERE e.pool_id=c.pool_id AND e.parent_id=c.changeset_id
-      AND k.pool_id=e.pool_id AND k.changeset_id=e.changeset_id AND k.chain_id<>c.chain_id
-      AND h.repo_id=$4 AND h.chain_id=k.chain_id AND h.depth>=k.depth))
+  OR EXISTS (WITH kids AS MATERIALIZED (SELECT pool_id, changeset_id FROM changeset_parents
+      WHERE pool_id=c.pool_id AND parent_id=c.changeset_id),
+    kid_rows AS MATERIALIZED (SELECT k.chain_id, k.depth FROM kids CROSS JOIN changesets k
+      WHERE k.pool_id=kids.pool_id AND k.changeset_id=kids.changeset_id)
+    SELECT 1 FROM kid_rows CROSS JOIN reached h
+    WHERE kid_rows.chain_id<>c.chain_id AND h.repo_id=$4 AND h.chain_id=kid_rows.chain_id AND h.depth>=kid_rows.depth))
 ORDER BY c.depth DESC LIMIT 1;
 ```
 
@@ -228,7 +232,9 @@ DO $$ DECLARE r record; BEGIN
 END $$;
 ```
 
-The reason: a pool that is newer than the last `ANALYZE` is not in the statistics, and PostgreSQL then expects one row for it. Every index that begins with `pool_id` looks equally good, and it reads the whole pool in a loop inside a loop. In a new pool with 200 changesets the query for "parents on other chains" took 1.6 s, and with 1,000 it did not end in 3 s. Without statistics it took 2.5 ms `[P]`.
+The reason: a pool that is newer than the last `ANALYZE` is not in the statistics, and PostgreSQL then expects one row for it. Every index that begins with `pool_id` looks equally good, and it reads the whole pool in a loop inside a loop. In a new pool with 200 changesets the query for "parents on other chains", written with plain joins, took 1.6 s, and with 1,000 it did not end in 3 s. Without statistics it took 2.5 ms `[P]`.
+
+That is not enough in a database with fewer than 300 changesets. PostgreSQL takes a 200th of the rows for one pool, which is one row or less, and every index looks equally good again. A move holds the pool meanwhile. So these statements of a move take each step in a `MATERIALIZED` CTE: the two queries above, the parent below a chain, the two that close changes, and the one that drops the drafts of what a move raised. A land beside 260 or 280 changesets took 4 to 8 s while the first query and the one for gained changes used plain joins, and less than 1 s with the CTEs. In a pool of 254 changesets "highest depth held", over a chain of 70, took 480 ms with plain joins and 3 ms with the CTEs `[P]`.
 
 **One transaction helper** for both. It runs the whole operation again, up to 5 times with a short random pause, if the database reports a lost race: PostgreSQL `40001`, `40P01`, `23503`, `23505`; SQLite 5, 787, 1555, 2067. Then it answers `unavailable`. "Whole" includes the checks before the transaction, because the parent may be gone. A time limit (`55P03`, `57014`, `25P03`) or a lost connection is `unavailable` at once, without another try.
 
@@ -403,7 +409,7 @@ The delete of the `collect` job is in the same transaction as its work. If the p
 
 **Why a create is safe against this.** A create inserts a row that points to a content, tree or parent. If the collector deletes it first, the insert finds no target and gets a foreign key error, and the create runs again: it writes the content again, or answers `not_found` for the parent. If the create is first, the delete gets the error and the collector runs again.
 
-**The job `purge_repo`** runs 30 days after `repo_delete`, on the home of the repository. Its `job_key` is `purge_repo/<repo id in hex>`. Its payload is `{"mode": "normal"}`, with the mode that the repository had before the deletion. Only `repo_restore` reads it (`events.md`).
+**The job `purge_repo`** runs 30 days after `repo_delete`, on any server. Its `job_key` is `purge_repo/<repo id in hex>`. Its payload is `{"mode": "normal"}`, with the mode that the repository had before the deletion. Only `repo_restore` reads it (`events.md`).
 
 1. In the first transaction, lock the repository row. If the mode is not `deleted`, or the 30 days are not over, stop. Come back later if a removal that names the repository is `blocked` or `running`, or if a job `split_pool` or `unborrow` for it exists. Set the mode to `purging`. From now on every call answers `not_found`, `repo_restore` too, so nobody gets a repository back that is half empty.
 2. Delete in batches of 10,000 rows, in this order: `events`, `checks`, `landed`, `ref_moves`. `events` and `landed` name rows of `ref_moves`. In `events` and `ref_moves` the lowest numbers go first, so the rules about gaps hold between two batches (`quality.md`).
@@ -437,9 +443,9 @@ WHERE lease_until <= $2 AND job_key = (
 RETURNING job_key, kind, repo_id, payload, attempts;      -- $1 now + 5 minutes, $2 now
 ```
 
-- `now` is the clock of the database on PostgreSQL (`servers.md`). The text is the same on both databases. The repeated `lease_until <= $2` matters: on PostgreSQL the second of two servers waits for the row and then tests it again. 16 workers took 2,000 jobs, none twice `[P]`. Kinds that need the git copy use the query in `servers.md`.
-- Five goroutines run jobs. Each looks every second, and at once after a job was added in this process. One does only short kinds, so that a long import does not stop expiry. One does only `removal_*`, so that nothing can hold up a removal.
-- **The lease is the proof.** The worker keeps the `lease_until` that it wrote. It renews every minute. Each renewal and each end has `WHERE job_key = $1 AND lease_until = $2`, with the kept value as `$2`. No row: someone else has the job, so stop and write nothing more. `attempts` is no proof, because a repeating job sets it back to 0.
+- `now` is the clock of the database on PostgreSQL (`servers.md`). The text is the same on both databases. The repeated `lease_until <= $2` matters: on PostgreSQL the second of two servers waits for the row and then tests it again. 16 workers took 2,000 jobs, none twice `[P]`. Kinds that need the git copy use the query in `servers.md`. Each change of home sets, in its transaction: `UPDATE jobs SET lease_until = 0, run_after = :now WHERE repo_id = :repo AND attempts > 0 AND kind IN (the kinds of a home)`.
+- Nine goroutines run jobs, and each looks every second. Four do the jobs on rows and contents, such as `expire`, `collect` and `split_pool`. Two do `import`, `follow`, `follow_switch` and `mirror`, and two do `purge_repo` and the other jobs on git copies, so that a long import does not stop expiry. One does only `removal_*`, so that nothing can hold up a removal: `removal_scan` and `removal_run`, and when none of these is due, `removal_repo` of its homes.
+- **The lease is the proof.** The worker keeps the `lease_until` that it wrote. It renews every minute. Each renewal and each end has `WHERE job_key = $1 AND lease_until = $2`, with the kept value as `$2`. No row: someone else has the job, so stop and write nothing more. `attempts` is no proof, because a repeating job sets it back to 0. A removal's job also checks the lease at the end of each of its transactions, and writes nothing without it. On PostgreSQL the renewal goes on beside that transaction; on SQLite it waits.
 - **A job must be safe to run twice.** A lease can end while the first worker still runs.
 - Done, single job: delete the row.
 - Done, repeating job: `lease_until = 0`, `attempts = 0`, and the newer of the next time and a `run_after` that someone set meanwhile (`events.md` has the statement).
@@ -618,7 +624,7 @@ All on 2026-12-27. Go 1.27.5, git 2.43.0, PostgreSQL 16.16, `modernc.org/sqlite`
 | Backup in both orders, with restore and `verify` | As told above. The probe did not run a collector meanwhile |
 | Split of caddy in one transaction | All 205 refs got the new pool, `verify` silent. 2.3 s on PostgreSQL, 27 s on SQLite. This is why the text above says batches |
 
-**Ran, with the tests of `schema.sql`** (`schema-test/run.sh`)**:** the file loads unchanged on both databases and gives the same tables, keys and indexes. A life of two forks with a removal, the end of a split and a purge, in the order given above: a stale `chain_id`, the block list with its new prints, drafts without an account, a stop at a row in `rewrites`. A purge in batches with the rules of `quality.md` after each one. 500 rows of `checks` given out once each. The plans of 43 queries of all parts with 20,000 changesets, on PostgreSQL without statistics for `pool_id`. The new pool with and without these statistics.
+**Ran, with the tests of `schema.sql`** (`schema-test/run.sh`)**:** the file loads unchanged on both databases and gives the same tables, keys and indexes. A life of two forks with a removal, the end of a split and a purge, in the order given above: a stale `chain_id`, the block list with its new prints, drafts without an account, a stop at a row in `rewrites`. A purge in batches with the rules of `quality.md` after each one. 500 rows of `checks` given out once each. The plans of 43 queries of all parts with 20,000 changesets, on PostgreSQL without statistics for `pool_id`. The new pool without these statistics.
 
 **Ran, with small tests on the same schema:**
 
@@ -640,15 +646,18 @@ From memory, not read again: `CREATE INDEX CONCURRENTLY`, `syncfs`, advisory loc
 
 **Not checked:**
 
+- Queries that join on `pool_id` other than the six statements of a move named under "Database settings", in a database with fewer than 300 changesets.
 - The commands `tal backup`, `tal restore` and `tal verify` as programs, the hard links, and names read inside an exported snapshot.
 - The split in batches, a split beside writers or a removal, `RefuseRemoved` under the lock, and the migration runner. `CONCURRENTLY` was not run here.
 - A forced push that drops very many commits. It writes one draft for each.
 - The speed of "create and move" with the join of chains and the drafts of step 8. The table has it without them.
 - The other parts' share of `moveRefs`, `repo_fork`, `expire` and `purge_repo`.
-- A real power loss. A cloud object store other than one run by hand (see `servers.md`). Several servers.
+- A real power loss. A cloud object store other than one run by hand (see `servers.md`). Servers on several machines; several ran on one (`servers.md`).
 - `forced`, the walk over chains for protected branches, `draft_keep`, the daily limit in step 9 of create, the renewal of leases.
 - The delay before `unlink`. The probe deleted at once, which is harder for the races.
 - The answers for SHA-1 collisions. They follow from the unique indexes.
 - More than 86,839 changesets. `rebuild` grows with the pool: a million changesets may need 10 seconds or more, with the pool locked.
 
 **Built (2026-12-29):** the split of a pool and `draft_keep` as server code. Their tests ran on both databases on one machine. Not tested: truly parallel writers during a split; erased rows and LFS rows that go through one. The text on calls that read the old pool was taken from the code; for uploads and pushes it was not run.
+
+Run on 2026-12-31 on PostgreSQL with 100,000 repositories: the statement that a change of home sets took 9 ms for one repository, without an index on `jobs.repo_id`. With 100,000 due jobs that all belong to other homes, taking a job of a home took 260 to 330 ms, for each idle runner once a second. Both are from a test program on one machine.

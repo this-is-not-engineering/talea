@@ -174,6 +174,10 @@ type deriver struct {
 	view *store.RemovalView
 }
 
+// rowsKey marks a context whose work reads the rows as a removal does, so no
+// block holds it back.
+type rowsKey struct{}
+
 // derive writes into the copy at dir what it lacks of the objects that the
 // rows know under these git ids, and what they need. The caller knows that the
 // repository may show them. With haveReached it answers errNeedsLock, and has written
@@ -192,6 +196,9 @@ func (c *Copies) derive(ctx context.Context, repo, pool format.RowID, dir string
 		return err
 	}
 	d := &deriver{c: c, ctx: ctx, repo: repo, pool: pool, commits: map[format.ID]*store.GitCommit{}, done: map[format.GitID]bool{}, how: how}
+	if ctx.Value(rowsKey{}) != nil {
+		d.view = c.Store.RowsView(pool)
+	}
 	var roots []format.ID
 	var tags []tagOf
 	var others []func() error // files and directories that were asked for

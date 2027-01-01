@@ -9,10 +9,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/this-is-not-engineering/talea/internal/access"
@@ -126,9 +129,47 @@ func (c *Config) check() error {
 		return err
 	}
 	if c.InternalAddr != "" {
-		return errors.New("internal_addr: several servers are not built")
+		if err := c.checkInternal(); err != nil {
+			return fmt.Errorf("internal_addr: %w", err)
+		}
 	}
 	return access.CheckIssuers(c.Issuers, strings.TrimSuffix(c.PublicURL, "/"))
+}
+
+// checkInternal refuses a shape that cannot have several servers. The address is
+// written into the row of this server, so others must reach it as it stands.
+func (c *Config) checkInternal() error {
+	if c.Database == "sqlite" || c.bucket == nil {
+		return errors.New("several servers need PostgreSQL and object storage")
+	}
+	host, port, err := net.SplitHostPort(c.InternalAddr)
+	if err != nil {
+		return err
+	}
+	if !reachable(host) {
+		return errors.New("name the host or address at which the other servers reach this one")
+	}
+	// Git traffic uses the next port.
+	if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 || n == 65535 {
+		return errors.New("the port is a number from 1 to 65534")
+	}
+	return nil
+}
+
+var (
+	hostName = regexp.MustCompile(`^([A-Za-z0-9_-]+\.)*[A-Za-z0-9_-]+\.?$`)
+	// A name that ends in a number is read as an IPv4 address: "0" is 0.0.0.0.
+	endsInNumber = regexp.MustCompile(`(^|\.)([0-9]+|0[xX][0-9a-fA-F]*)\.?$`)
+)
+
+// reachable says whether host can name one machine for the others.
+func reachable(host string) bool {
+	a, err := netip.ParseAddr(host)
+	if err != nil {
+		return hostName.MatchString(host) && !endsInNumber.MatchString(host)
+	}
+	a = a.WithZone("").Unmap()
+	return !a.IsUnspecified() && !a.IsMulticast() && a != netip.AddrFrom4([4]byte{255, 255, 255, 255})
 }
 
 // DSN is the database as db.Open takes it.

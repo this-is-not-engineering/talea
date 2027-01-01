@@ -54,11 +54,11 @@ func ran(t *testing.T, s *Store, repo format.RowID) {
 	ids, err := rowIDs(ctx, s.db.Read, `SELECT removal_id FROM removals WHERE state='running' ORDER BY started_at, removal_id`)
 	must(t, err)
 	for i, id := range ids {
-		must(t, s.RemovalScan(ctx, id, nil))
+		must(t, s.RemovalScan(ctx, id))
 		// The next one of the pool waits, also after the scan has started this one.
 		if i+1 < len(ids) && one[bool](t, s, `SELECT a.pool_id=b.pool_id FROM removals a, removals b
 			WHERE a.removal_id=$1 AND b.removal_id=$2`, id[:], ids[i+1][:]) {
-			if err := s.RemovalScan(ctx, ids[i+1], nil); !errors.Is(err, ErrEarlier) {
+			if err := s.RemovalScan(ctx, ids[i+1]); !errors.Is(err, ErrEarlier) {
 				t.Fatal("the later removal does not wait:", err)
 			}
 		}
@@ -350,5 +350,39 @@ func TestRestoreOfUnknownPool(t *testing.T) {
 		must(t, err)
 		must(t, s.writeObject(ctx, "removals/"+(&format.RowID{1}).String()+".json", b))
 		must(t, s.RemovalRestore(ctx))
+	})
+}
+
+// The order of a restore is that of the starts, also where the second removal
+// starts on a server whose clock is behind: else the mask runs last, and brings
+// back a file that was erased whole.
+func TestRemovalRestoreOrderOfClocks(t *testing.T) {
+	eachBackup(t, func(t *testing.T, s *Store, dsn string) {
+		same := map[string]string{"f": "customer Jane Roe, hunter2\n"}
+		repo, _, head, _ := appAndThird(t, s, same, same)
+		pool := poolID(t, s, repo)
+		backup, err := s.Backup(ctx, dsn, filepath.Join(t.TempDir(), "backups"))
+		must(t, err)
+		run := func(in RemovalCreateInput, ahead int64) {
+			made, err := s.RemovalCreate(ctx, ana, in)
+			must(t, err)
+			id := made.RemovalID
+			must(t, s.RemovalScan(ctx, id))
+			startNow(t, s, id)
+			// As a start on a server whose clock is ahead of this one.
+			exec(t, s, `UPDATE removals SET started_at=started_at+$1 WHERE removal_id=$2`, ahead, id[:])
+			must(t, s.RemovalRewrite(ctx, id))
+			must(t, s.RemovalWriteFile(ctx, id))
+			must(t, s.RemovalSwitch(ctx, id, nil))
+			ended(t, s, repo, id)
+		}
+		run(masks("hunter2"), 60_000_000)
+		run(RemovalCreateInput{Repo: "ana/app", Files: []RemovalFile{{Path: "f", Rev: head.String()}}}, 0)
+		again := restoredStore(t, s, dsn, backup)
+		ran(t, again, repo)
+		noFaults(t, again)
+		if got, want := fileAt(t, again, pool, head, "f"), fileAt(t, s, pool, head, "f"); !wholeContent.MatchString(got) || !wholeContent.MatchString(want) {
+			t.Errorf("first run %q, restored %q, want a token in both", want, got)
+		}
 	})
 }

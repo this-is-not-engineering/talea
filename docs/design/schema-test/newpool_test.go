@@ -29,32 +29,25 @@ func TestNewPool(t *testing.T) {
 		return time.Since(s).Round(100 * time.Microsecond)
 	}
 	good := run()
-	d.do(t, "ALTER TABLE changesets ALTER COLUMN pool_id SET STATISTICS -1")
-	d.do(t, "ALTER TABLE changeset_parents ALTER COLUMN pool_id SET STATISTICS -1")
-	d.do(t, "DELETE FROM changeset_parents WHERE pool_id=$1", i16("new"))
-	d.do(t, "DELETE FROM changesets WHERE pool_id=$1", i16("new"))
-	d.do(t, "DELETE FROM pools WHERE pool_id=$1", i16("new"))
-	d.do(t, "ANALYZE")
-	fill(i16("new"))
-	if _, err := d.Exec("SET statement_timeout = '3s'"); err != nil {
-		t.Fatal(err)
-	}
-	_, err := d.Exec(d.q(side), i16("new"), 3, 0, n)
-	t.Logf("postgres: %v without statistics for pool_id; with them: %v", good, err)
+	t.Logf("postgres: %v without statistics for pool_id", good)
 	if good > 200*time.Millisecond {
 		t.Errorf("too slow")
 	}
 }
 
-const side = `SELECT p.chain_id, max(p.depth) FROM changesets c CROSS JOIN changeset_parents e CROSS JOIN changesets p
-WHERE c.pool_id=$1 AND c.chain_id=$2 AND c.depth>$3 AND c.depth<=$4
-  AND e.pool_id=c.pool_id AND e.changeset_id=c.changeset_id
-  AND p.pool_id=e.pool_id AND p.changeset_id=e.parent_id AND p.chain_id<>c.chain_id
+const side = `WITH span_rows AS MATERIALIZED (SELECT pool_id, changeset_id FROM changesets
+  WHERE pool_id=$1 AND chain_id=$2 AND depth>$3 AND depth<=$4),
+span_parents AS MATERIALIZED (SELECT e.pool_id, e.parent_id FROM span_rows CROSS JOIN changeset_parents e
+  WHERE e.pool_id=span_rows.pool_id AND e.changeset_id=span_rows.changeset_id)
+SELECT p.chain_id, max(p.depth) FROM span_parents CROSS JOIN changesets p
+WHERE p.pool_id=span_parents.pool_id AND p.changeset_id=span_parents.parent_id AND p.chain_id<>$2
 GROUP BY p.chain_id`
 const held = `SELECT c.depth FROM changesets c WHERE c.pool_id=$1 AND c.chain_id=$2 AND c.depth<=$3 AND (
   EXISTS (SELECT 1 FROM refs r WHERE r.pool_id=c.pool_id AND r.changeset_id=c.changeset_id AND r.repo_id=$4)
-  OR EXISTS (SELECT 1 FROM changeset_parents e CROSS JOIN changesets k CROSS JOIN reached h
-    WHERE e.pool_id=c.pool_id AND e.parent_id=c.changeset_id
-      AND k.pool_id=e.pool_id AND k.changeset_id=e.changeset_id AND k.chain_id<>c.chain_id
-      AND h.repo_id=$4 AND h.chain_id=k.chain_id AND h.depth>=k.depth))
+  OR EXISTS (WITH kids AS MATERIALIZED (SELECT pool_id, changeset_id FROM changeset_parents
+      WHERE pool_id=c.pool_id AND parent_id=c.changeset_id),
+    kid_rows AS MATERIALIZED (SELECT k.chain_id, k.depth FROM kids CROSS JOIN changesets k
+      WHERE k.pool_id=kids.pool_id AND k.changeset_id=kids.changeset_id)
+    SELECT 1 FROM kid_rows CROSS JOIN reached h
+    WHERE kid_rows.chain_id<>c.chain_id AND h.repo_id=$4 AND h.chain_id=kid_rows.chain_id AND h.depth>=kid_rows.depth))
 ORDER BY c.depth DESC LIMIT 1`

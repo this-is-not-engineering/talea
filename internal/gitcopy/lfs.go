@@ -400,7 +400,7 @@ func (c *Copies) lfsPut(w http.ResponseWriter, r *http.Request) {
 		refuse(no)
 		return
 	}
-	body := &sent{r: &patient{r.Body, rc}}
+	body := &sent{r: &patient{r: r.Body, rc: rc}}
 	// git-lfs gives up on a silent server, also while the object goes to a
 	// bucket. The work goes on, so that its next batch finds the object. A body
 	// that ends early fails it all the same, and the bucket has its own limits.

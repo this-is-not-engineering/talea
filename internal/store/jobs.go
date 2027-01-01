@@ -7,8 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"strconv"
-	"strings"
+	"slices"
 	"sync"
 	"time"
 
@@ -21,10 +20,11 @@ import (
 // loop: it takes a job, runs it and repeats. The lease is the proof of who has a
 // job, and a job must be safe to run twice.
 
-const leaseLife = 5 * time.Minute
-
-// Only the tests change it.
-var renewEvery = time.Minute
+// Only the tests change them.
+var (
+	leaseLife  = 5 * time.Minute
+	renewEvery = time.Minute
+)
 
 // Once is the answer of a job that runs one time and then goes away.
 const Once time.Duration = -1
@@ -65,9 +65,43 @@ func (s *Store) clock(ctx context.Context, q querier) (int64, error) {
 	return t, err
 }
 
-// update runs f in one write transaction, again after a lost race.
+// fence is the key of the context of a job of a removal. Its value is the job.
+type fence struct{}
+
+var fencedKinds = []string{"removal_scan", "removal_run", "removal_repo"}
+
+// update runs f in one write transaction, again after a lost race. In the work of
+// a job of a removal the transaction commits only while this worker has the job:
+// one that lost it, also by a change of home, writes nothing (removal.md).
 func (s *Store) update(ctx context.Context, f func(tx *sql.Tx) error) error {
-	return s.db.Retry(ctx, func() error { return s.db.Tx(ctx, f) })
+	j, _ := ctx.Value(fence{}).(*Job)
+	if j == nil {
+		return s.db.Retry(ctx, func() error { return s.db.Tx(ctx, f) })
+	}
+	fenced := func(hold func(func(lease int64) error) error) error {
+		return s.db.Retry(ctx, func() error {
+			return s.db.Tx(ctx, func(tx *sql.Tx) error {
+				if err := f(tx); err != nil {
+					return err
+				}
+				return hold(func(lease int64) error {
+					return leased(ctx, tx, `UPDATE jobs SET lease_until=lease_until WHERE job_key=$1 AND lease_until=$2`, j.Key, lease)
+				})
+			})
+		})
+	}
+	// Only for the last statement: the renewal goes on beside a long f, or the
+	// next server would take the job and do no better.
+	if s.db.Postgres() {
+		return fenced(j.hold)
+	}
+	// The job before the transaction: renew has it too while it waits for the
+	// one writer of SQLite.
+	// shortcut: on SQLite the lease is not renewed while f runs; only the one
+	// server that uses the file can take the job then.
+	return j.hold(func(lease int64) error {
+		return fenced(func(g func(int64) error) error { return g(lease) })
+	})
 }
 
 // AddJob writes a job that may run after this time. A job with this key that
@@ -103,14 +137,15 @@ func (s *Store) TakeJob(ctx context.Context, kinds ...string) (*Job, error) {
 	if len(kinds) == 0 {
 		return nil, nil
 	}
-	marks := make([]string, len(kinds))
-	for i := range kinds {
-		marks[i] = "$" + strconv.Itoa(i+3)
-	}
+	return s.leaseJob(ctx, `SELECT job_key FROM jobs WHERE run_after <= $2 AND lease_until <= $2 AND kind IN (`+marks(3, len(kinds))+`)
+		ORDER BY run_after LIMIT 1`, anys(kinds)...)
+}
+
+// leaseJob leases the job that the query pick names. $1 of it is the new lease, $2
+// the time now, and what follows is rest.
+func (s *Store) leaseJob(ctx context.Context, pick string, rest ...any) (*Job, error) {
 	take := `UPDATE jobs SET lease_until = $1, attempts = attempts + 1
-		WHERE lease_until <= $2 AND job_key = (
-		  SELECT job_key FROM jobs WHERE run_after <= $2 AND lease_until <= $2 AND kind IN (` + strings.Join(marks, ",") + `)
-		  ORDER BY run_after LIMIT 1)
+		WHERE lease_until <= $2 AND job_key = (` + pick + `)
 		RETURNING job_key, kind, repo_id, payload, attempts`
 	var out *Job
 	err := s.update(ctx, func(tx *sql.Tx) error {
@@ -120,10 +155,7 @@ func (s *Store) TakeJob(ctx context.Context, kinds ...string) (*Job, error) {
 			return err
 		}
 		j := &Job{started: t, lease: t + leaseLife.Microseconds()}
-		args := []any{j.lease, t}
-		for _, k := range kinds {
-			args = append(args, k)
-		}
+		args := append([]any{j.lease, t}, rest...)
 		var repo []byte
 		var payload string
 		err = tx.QueryRowContext(ctx, take, args...).Scan(&j.Key, &j.Kind, &repo, &payload, &j.Attempts)
@@ -202,7 +234,11 @@ func (s *Store) RunJob(ctx context.Context, j *Job, work func(context.Context, *
 			}
 		}
 	}()
-	again, failed := work(working, j)
+	writing := working // the renewal reads working: it stays as it is
+	if slices.Contains(fencedKinds, j.Kind) {
+		writing = context.WithValue(working, fence{}, j)
+	}
+	again, failed := work(writing, j)
 	stop()
 	<-stopped
 	if ctx.Err() != nil {
@@ -212,7 +248,14 @@ func (s *Store) RunJob(ctx context.Context, j *Job, work func(context.Context, *
 		defer done()
 		j.hold(func(lease int64) error {
 			return s.update(back, func(tx *sql.Tx) error {
-				return leased(back, tx, `UPDATE jobs SET lease_until=0 WHERE job_key=$1 AND lease_until=$2`, j.Key, lease)
+				t, err := s.clock(back, tx)
+				if err != nil {
+					return err
+				}
+				// Due from now, or it looks as if it had waited for long. A
+				// run_after that someone set during the run stays.
+				return leased(back, tx, `UPDATE jobs SET lease_until=0, run_after = CASE WHEN run_after >= $1 THEN run_after ELSE $2 END
+					WHERE job_key=$3 AND lease_until=$4`, j.started, t, j.Key, lease)
 			})
 		})
 		return ctx.Err()
@@ -238,7 +281,7 @@ func (s *Store) endJob(ctx context.Context, j *Job, lease int64, again time.Dura
 			// 2 to the power of attempts minutes, at most an hour.
 			pause := min(time.Hour, time.Minute<<min(j.Attempts, 6))
 			return leased(ctx, tx, `UPDATE jobs SET lease_until=0, last_error=$1, run_after=$2 WHERE job_key=$3 AND lease_until=$4`,
-				failed.Error(), t+pause.Microseconds(), j.Key, lease)
+				cleanOutput(failed.Error()), t+pause.Microseconds(), j.Key, lease)
 		case again == Once:
 			return leased(ctx, tx, `DELETE FROM jobs WHERE job_key=$1 AND lease_until=$2`, j.Key, lease)
 		}

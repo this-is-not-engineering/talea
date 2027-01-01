@@ -164,6 +164,19 @@ func (e *served) same(source, name string, refs []string) string {
 	return clone
 }
 
+// import.md: an import stops when less than 10 % of the disk is free.
+func TestImportFullDisk(t *testing.T) {
+	eachServed(t, func(t *testing.T, e *served) {
+		share := diskShare
+		diskShare = func(string) (float64, error) { return 0.09, nil }
+		defer func() { diskShare = share }()
+		repo := e.repo("ana/app")
+		im := e.importer()
+		e.bundle(im, "ana/app", repo, generated(t))
+		e.wantFailed(im, "ana/app", "disk")
+	})
+}
+
 func TestImportBundle(t *testing.T) {
 	eachServed(t, func(t *testing.T, e *served) {
 		source := generated(t)

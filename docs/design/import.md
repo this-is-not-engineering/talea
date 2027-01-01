@@ -41,7 +41,7 @@ tal import --follow https://old.example/team/app.git team/app
 
 1. `tal` calls `repo_create` if the repository does not exist.
 2. For a URL it asks the person's own git for the credential, with `git credential fill`, and sends it in the call. It never takes a password as an argument.
-3. For a directory it runs `git bundle create` with `--branches --tags`, first sends the LFS objects of `.git/lfs/objects` (from step 5 on, [large-files.md](large-files.md)), and then the bundle. The body goes to the home as bytes, like a push.
+3. For a directory it runs `git bundle create` with `--branches --tags`, first sends the LFS objects of `.git/lfs/objects` (from step 5 on, [large-files.md](large-files.md)), and then the bundle. The body may go to any server, which passes it on to the home as bytes, like a push.
 4. It shows the progress once a second and prints the report. Ctrl-C ends only the display. `tal import --stop` ends the import.
 
 `--follow` calls `follow_start` in place of `import_start`.
@@ -347,4 +347,4 @@ Run on 2026-12-27 with git 2.43.0, Go 1.27.5, PostgreSQL 16 and modernc.org/sqli
 | Proxy | About 170 lines of Go, real git against a local HTTPS server: all cases of test 9 but the name that resolves to a private address by DNS (only `localhost`) and the look into `ps`. |
 | The sent objects of a pack | A fetch with a difference against an object of the copy: `--pack_header` said 3 objects, the pack in staging had 4, and the fourth by offset was the borrowed one. For a bundle only the number in its header was read. |
 
-**Not checked:** a real source over the internet; LFS; an import into a server with all rights, events and `syncCopy`; the origin rule as code; retired ids; streams of large contents; several servers; a repository above 100,000 commits; a disk that waits for its cache; memory limits on the whole path; IPv6 connections (the test machine has none). The Azure address is from memory.
+**Not checked:** a real source over the internet; LFS; an import into a server with all rights, events and `syncCopy`; the origin rule as code; retired ids; streams of large contents; servers on several machines (on one machine an import went on at a second server); a repository above 100,000 commits; a disk that waits for its cache; memory limits on the whole path; IPv6 connections (the test machine has none). The Azure address is from memory.

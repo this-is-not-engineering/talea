@@ -70,13 +70,12 @@ func (r *restored) restore(backup string) {
 	}
 	r.must(r.s.RemovalRestore(bg))
 	r.exec(`UPDATE homes SET server_id=$1`, r.server[:])
-	// A job that fails comes back three times.
-	for idle := 0; idle < 4; {
-		j, err := r.s.TakeJob(bg, RemovalKinds...)
-		r.must(err)
+	// A job that fails, or that waits for steps at the homes, comes back.
+	for idle := 0; idle < 20; {
+		j := r.removalJob()
 		if j == nil {
 			idle++
-			r.exec(`UPDATE jobs SET run_after=0, lease_until=0 WHERE kind IN ('removal_scan','removal_run')`)
+			r.exec(`UPDATE jobs SET run_after=0, lease_until=0 WHERE kind IN ('removal_scan','removal_run','removal_repo')`)
 			continue
 		}
 		if err := r.s.RunJob(bg, j, r.c.Removal); err != nil {
@@ -232,6 +231,27 @@ func TestRestoreOverCopiesMaskMakesPathOfOtherPool(t *testing.T) {
 		// Masked or erased, as the order of the two rows says.
 		if got := r.shows("ana/copy", "config"); strings.Contains(got, "hunter2") {
 			t.Errorf("config is %q", got)
+		}
+	})
+}
+
+// After a restore the second removal already runs, and cannot be cancelled,
+// while the first opens.
+func TestRestoreTwoRemovalsOfNewCommits(t *testing.T) {
+	eachServed(t, func(t *testing.T, e *served) {
+		r := &restored{served: e}
+		repo := r.repo("ana/app")
+		a := r.commit(repo, "one", map[string]string{"a": "hunter2\n"})
+		r.set(repo, "refs/heads/main", format.ID{}, a)
+		r.set(repo, "refs/heads/side", format.ID{}, r.commit(repo, "two", map[string]string{"b": "swordfish\n"}))
+		r.shows("ana/app", "a")
+		backup := r.backup()
+		for _, text := range []string{"hunter2", "swordfish"} {
+			r.only(repo, store.RemovalCreateInput{Repo: "ana/app", Literals: []store.RemovalLiteral{{Find: text}}})
+		}
+		r.restore(backup) // fails if a removal does not end
+		if got := r.shows("ana/app", "a"); !strings.Contains(got, "REMOVED") {
+			t.Errorf("a is %q", got)
 		}
 	})
 }

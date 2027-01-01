@@ -24,64 +24,102 @@ import (
 	"github.com/this-is-not-engineering/talea/internal/store"
 )
 
-// RemovalKinds are the jobs that one removal runs, on a goroutine of their own.
-var RemovalKinds = []string{"removal_scan", "removal_run"}
+// RemovalKinds are the jobs of a removal that any server takes, and
+// HomeRemovalKinds those that only the home of their repository takes. One
+// goroutine runs both, one job at a time.
+var (
+	RemovalKinds     = []string{"removal_scan", "removal_run"}
+	HomeRemovalKinds = []string{"removal_repo"}
+)
 
-// keepBase marks a base that has no row yet.
-const keepBase = "removal"
+// errSteps: the removal waits for steps at the homes of its repositories.
+var errSteps = errors.New("gitcopy: steps of the removal are left")
 
-// Removal is the jobs removal_scan and removal_run.
+// Removal is the jobs of removals.
 func (c *Copies) Removal(ctx context.Context, j *store.Job) (time.Duration, error) {
+	if j.Kind == "removal_repo" {
+		return c.RemovalStep(ctx, j)
+	}
 	var w store.RemovalWork
 	if err := json.Unmarshal(j.Payload, &w); err != nil {
 		return 0, err
 	}
 	var err error
 	if j.Kind == "removal_scan" {
-		err = c.removalScan(ctx, w.Removal)
+		err = c.Store.RemovalScan(ctx, w.Removal)
 	} else {
 		err = c.removalRun(ctx, w.Removal)
 	}
+	return c.removalEnd(ctx, w.Removal, err)
+}
+
+func (c *Copies) removalEnd(ctx context.Context, id format.RowID, err error) (time.Duration, error) {
 	switch {
+	case errors.Is(err, errSteps):
+		return time.Second, nil
 	case errors.Is(err, store.ErrSplitting), errors.Is(err, store.ErrEarlier):
 		return 10 * time.Second, nil
 	case err != nil && ctx.Err() == nil:
 		// removal_get and the log show the cause, without what is removed.
-		return 0, c.Store.RemovalFailed(ctx, w.Removal, err)
+		return 0, c.Store.RemovalFailed(ctx, id, err)
 	}
 	return store.Once, err
 }
 
-func (c *Copies) removalScan(ctx context.Context, id format.RowID) error {
-	// Git opens at once where nothing changes: only drafts, or nothing at all.
-	return c.Store.RemovalScan(ctx, id, func(clean []format.RowID, old []format.GitID) error {
-		return c.openClean(ctx, id, clean, old)
-	})
+// RemovalStep is the job removal_repo: one step of a removal on one repository,
+// at its home. A step whose phase has passed has nothing left to do.
+func (c *Copies) RemovalStep(ctx context.Context, j *store.Job) (time.Duration, error) {
+	var w store.RemovalWork
+	if err := json.Unmarshal(j.Payload, &w); err != nil {
+		return 0, err
+	}
+	return c.HomeJob(func(ctx context.Context, j *store.Job) (time.Duration, error) {
+		st, err := c.Store.RemovalStateOf(ctx, w.Removal)
+		if err == nil {
+			running := st.State == "running"
+			switch {
+			case w.Step == "clean" && (st.State == "blocked" || running) && (st.Phase == "ready" || st.Phase == "rewrite"):
+				err = c.removalClean(ctx, w.Removal, j.Repo)
+			case w.Step == "copy" && running && (st.Phase == "copies" || st.Phase == "hold"):
+				err = c.removalCopy(ctx, w.Removal, j.Repo)
+			case w.Step == "open" && running && st.Phase == "open":
+				if err = c.removalSwap(ctx, w.Removal, j.Repo); err == nil {
+					err = c.Store.RemovalOpened(ctx, w.Removal, j.Repo)
+				}
+			case w.Step == "purge" && running && st.Phase == "purge":
+				err = c.removalDropDirs(ctx, j.Repo)
+			}
+		}
+		if err == nil {
+			fault.Point("removal.step")
+		}
+		return c.removalEnd(ctx, w.Removal, err)
+	})(ctx, j)
 }
 
-func (c *Copies) openClean(ctx context.Context, id format.RowID, clean []format.RowID, old []format.GitID) error {
-	for _, repo := range clean {
-		release, err := c.Maintenance(ctx, repo)
-		if err != nil {
-			return err
-		}
-		has, err := c.holds(ctx, repo, old)
-		// One damaged copy must not stop the removal: its repository stays
-		// closed, and the switch gives it a new copy.
-		if err != nil && ctx.Err() == nil {
-			c.Log.Error("removal: the git copy cannot be read", "repo_id", repo.String(), "cause", err.Error())
-			release()
-			continue
-		}
-		if err == nil && !has {
-			err = c.Store.RemovalOpenClean(ctx, id, repo)
-		}
-		release()
-		if err != nil {
-			return err
-		}
+// removalClean opens a repository that the removal does not change, if its copy
+// has none of the old objects.
+func (c *Copies) removalClean(ctx context.Context, id, repo format.RowID) error {
+	release, err := c.Maintenance(ctx, repo)
+	if err != nil {
+		return err
 	}
-	return nil
+	defer release()
+	old, err := c.Store.RemovalOldIDs(ctx, id)
+	if err != nil {
+		return err
+	}
+	has, err := c.holds(ctx, repo, old)
+	// One damaged copy must not stop the removal: its repository stays closed,
+	// and the switch gives it a new copy.
+	if err != nil && ctx.Err() == nil {
+		c.Log.Error("removal: the git copy cannot be read", "repo_id", repo.String(), "cause", err.Error())
+		return nil
+	}
+	if err != nil || has {
+		return err
+	}
+	return c.Store.RemovalOpenClean(ctx, id, repo)
 }
 
 // holds says whether a copy of the repository on this disk has one of the
@@ -102,6 +140,14 @@ func (c *Copies) holds(ctx context.Context, repo format.RowID, ids []format.GitI
 
 func (c *Copies) removalRun(ctx context.Context, id format.RowID) error {
 	for {
+		// Never beside a step.
+		left, err := c.Store.RemovalStepsLeft(ctx, id)
+		if err != nil {
+			return err
+		}
+		if left > 0 {
+			return errSteps
+		}
 		st, err := c.Store.RemovalStateOf(ctx, id)
 		if err != nil || st.State != "running" {
 			return err
@@ -114,12 +160,20 @@ func (c *Copies) removalRun(ctx context.Context, id format.RowID) error {
 		case "open":
 			err = c.removalOpen(ctx, id, st)
 		case "purge":
-			if err = c.removalPurge(ctx, st); err == nil {
-				return c.Store.RemovalPurge(ctx, id)
+			if !st.Purging {
+				var all []format.RowID
+				for _, x := range st.Repos {
+					all = append(all, x.ID)
+				}
+				if err = c.steps(ctx, id, "purge", all); err != nil {
+					break
+				}
 			}
+			// The new base has its row now; the old one has none.
+			c.dropBases(ctx)
+			return c.Store.RemovalPurge(ctx, id)
 		case "scan": // a restore
-			err = c.removalScan(ctx, id)
-			if err == nil {
+			if err = c.Store.RemovalScan(ctx, id); err == nil {
 				return nil // the scan added this job again
 			}
 		default:
@@ -129,6 +183,19 @@ func (c *Copies) removalRun(ctx context.Context, id format.RowID) error {
 			return err
 		}
 	}
+}
+
+// steps gives each repository one step at its home, which also writes the state
+// of the repository. It returns errSteps while one is left.
+func (c *Copies) steps(ctx context.Context, id format.RowID, step string, repos []format.RowID) error {
+	if err := c.Store.AddRemovalSteps(ctx, id, step, repos); err != nil {
+		return err
+	}
+	left, err := c.Store.RemovalStepsLeft(ctx, id)
+	if err == nil && left > 0 {
+		err = errSteps
+	}
+	return err
 }
 
 func (c *Copies) work(repo, removal format.RowID) string {
@@ -149,25 +216,31 @@ func (c *Copies) newest(repo format.RowID) string {
 	return out
 }
 
-// removalCopies builds the new base and the new copies beside the old ones, and
-// then exchanges the rows.
+// removalCopies builds the new base, lets each home build the new copy of its
+// repository beside the old one, and then exchanges the rows.
 func (c *Copies) removalCopies(ctx context.Context, id format.RowID, st store.RemovalState) error {
 	if err := c.Store.RemovalWriteFile(ctx, id); err != nil {
 		return err
+	}
+	var closed []format.RowID
+	for _, x := range st.Repos {
+		if x.State == "closed" {
+			closed = append(closed, x.ID)
+		}
+	}
+	// The steps build from the rows: one more round, so that they have what is
+	// there now.
+	if len(closed) > 0 {
+		if _, err := c.Store.RemovalRound(ctx, id); err != nil {
+			return err
+		}
 	}
 	base, err := c.removalNewBase(ctx, id, st.Pool)
 	if err != nil {
 		return err
 	}
-	for _, x := range st.Repos {
-		if x.State != "closed" {
-			continue
-		}
-		if err := c.removalBuild(ctx, id, x.ID, base); err != nil {
-			return fmt.Errorf("the new copy of %s: %w", x.ID, err)
-		}
-		fault.Point("removal.copies")
-		if err := c.Store.RemovalBuilt(ctx, id, x.ID); err != nil {
+	if len(closed) > 0 {
+		if err := c.steps(ctx, id, "copy", closed); err != nil {
 			return err
 		}
 	}
@@ -177,17 +250,47 @@ func (c *Copies) removalCopies(ctx context.Context, id format.RowID, st store.Re
 	return c.Store.RemovalSwitch(ctx, id, base)
 }
 
+// removalCopy is the step "copy".
+func (c *Copies) removalCopy(ctx context.Context, id, repo format.RowID) error {
+	base, err := c.Store.RemovalBase(ctx, id, nil)
+	if err != nil {
+		return err
+	}
+	if err := c.removalBuild(ctx, id, repo, base); err != nil {
+		return fmt.Errorf("the new copy of %s: %w", repo, err)
+	}
+	fault.Point("removal.copies")
+	return c.Store.RemovalBuilt(ctx, id, repo)
+}
+
+// fetchNewBase gets the base that another server built, before it has a row. It
+// does nothing without a bucket, or if the base is here.
+func (c *Copies) fetchNewBase(ctx context.Context, id format.RowID, base *store.NewBase) error {
+	bucket := c.Store.Bucket()
+	if bucket == nil {
+		return nil
+	}
+	no, err := c.Store.RemovalNextNo(ctx, id, base.Repo)
+	if err != nil {
+		return err
+	}
+	return c.fetchBase(ctx, bucket, &store.Base{ID: base.ID, Repo: base.Repo, Files: base.Files, Tips: base.Tips, RemovalNo: no})
+}
+
 // removalNewBase builds a base without the removed objects, if the one of the
 // pool holds one.
 func (c *Copies) removalNewBase(ctx context.Context, id, pool format.RowID) (*store.NewBase, error) {
-	if had, err := c.Store.RemovalBase(ctx, id, nil); err != nil || had != nil {
-		if had != nil {
-			if _, serr := os.Stat(filepath.Join(c.baseDir(had.ID), "r.git")); serr == nil {
-				return had, nil
-			}
+	had, err := c.Store.RemovalBase(ctx, id, nil)
+	if err != nil {
+		return nil, err
+	}
+	if had != nil {
+		// One that cannot be fetched is built again.
+		if err := c.fetchNewBase(ctx, id, had); err != nil && ctx.Err() == nil {
+			c.Log.Warn("removal: fetch the new base", "removal_id", id.String(), "cause", err.Error())
 		}
-		if err != nil {
-			return nil, err
+		if _, err := os.Stat(filepath.Join(c.baseDir(had.ID), "r.git")); err == nil {
+			return had, nil
 		}
 	}
 	old, _, err := c.Store.BaseOf(ctx, pool, format.RowID{})
@@ -210,7 +313,7 @@ func (c *Copies) removalNewBase(ctx context.Context, id, pool format.RowID) (*st
 			return nil, err
 		}
 	}
-	view, err := c.Store.RemovalRound(ctx, id)
+	view, err := c.Store.RemovalViewOf(ctx, id)
 	if err != nil {
 		return nil, err
 	}
@@ -226,6 +329,9 @@ func (c *Copies) removalNewBase(ctx context.Context, id, pool format.RowID) (*st
 	if !changes {
 		return nil, nil
 	}
+	// Held until the position names the base: dropBases keeps it from then on.
+	c.bases.Lock()
+	defer c.bases.Unlock()
 	var new format.RowID
 	rand.Read(new[:])
 	tmp := c.baseDir(new) + ".tmp"
@@ -246,13 +352,11 @@ func (c *Copies) removalNewBase(ctx context.Context, id, pool format.RowID) (*st
 			return nil, err
 		}
 	}
-	if err := os.WriteFile(filepath.Join(tmp, keepBase), nil, 0o600); err != nil {
-		return nil, busy("%w", err)
-	}
 	if err := os.Rename(tmp, c.baseDir(new)); err != nil {
 		return nil, busy("%w", err)
 	}
-	epoch, err := c.Store.Epoch(ctx, old.Repo, c.Server)
+	// Its home may be another server.
+	home, err := c.Store.HomeOf(ctx, old.Repo)
 	if err != nil {
 		return nil, err
 	}
@@ -261,7 +365,7 @@ func (c *Copies) removalNewBase(ctx context.Context, id, pool format.RowID) (*st
 		tips = append(tips, id)
 	}
 	slices.SortFunc(tips, func(a, b format.GitID) int { return bytes.Compare(a[:], b[:]) })
-	return c.Store.RemovalBase(ctx, id, &store.NewBase{ID: new, Repo: old.Repo, Epoch: epoch, Files: files, Tips: tips, Size: size})
+	return c.Store.RemovalBase(ctx, id, &store.NewBase{ID: new, Repo: old.Repo, Epoch: home.Epoch, Files: files, Tips: tips, Size: size})
 }
 
 // removalBuild builds the new copy of one repository beside the old one. A
@@ -290,7 +394,7 @@ func (c *Copies) removalBuild(ctx context.Context, id, repo format.RowID, base *
 	if err != nil {
 		return err
 	}
-	view, err := c.Store.RemovalRound(ctx, id)
+	view, err := c.Store.RemovalViewOf(ctx, id)
 	if err != nil {
 		return err
 	}
@@ -309,6 +413,9 @@ func (c *Copies) removalBuild(ctx context.Context, id, repo format.RowID, base *
 	var borrow *store.NewBase
 	if info.Access.ForkedFrom != nil && base != nil && base.Repo != repo {
 		borrow = base
+		if err := c.fetchNewBase(ctx, id, base); err != nil {
+			return err
+		}
 	}
 	if borrow == nil && info.Access.ForkedFrom != nil && base == nil {
 		old, _, err := c.Store.BaseOf(ctx, info.Pool, repo)
@@ -317,6 +424,11 @@ func (c *Copies) removalBuild(ctx context.Context, id, repo format.RowID, base *
 		}
 		if old != nil && old.Repo != repo {
 			borrow = &store.NewBase{ID: old.ID, Tips: old.Tips}
+			if bucket := c.Store.Bucket(); bucket != nil {
+				if err := c.fetchBase(ctx, bucket, old); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	work := c.work(repo, id)
@@ -539,16 +651,16 @@ func NoRetired(ctx context.Context, s *store.Store, dataDir string, report func(
 	return faults, nil
 }
 
-// removalOpen puts each new copy in the place of the old one.
+// removalOpen lets each home put its new copy in the place of the old one.
 func (c *Copies) removalOpen(ctx context.Context, id format.RowID, st store.RemovalState) error {
+	var shut []format.RowID
 	for _, x := range st.Repos {
-		if x.State == "open" {
-			continue
+		if x.State != "open" {
+			shut = append(shut, x.ID)
 		}
-		if err := c.removalSwap(ctx, id, x.ID); err != nil {
-			return fmt.Errorf("open %s: %w", x.ID, err)
-		}
-		if err := c.Store.RemovalOpened(ctx, id, x.ID); err != nil {
+	}
+	if len(shut) > 0 {
+		if err := c.steps(ctx, id, "open", shut); err != nil {
 			return err
 		}
 	}
@@ -588,10 +700,12 @@ func (c *Copies) removalSwap(ctx context.Context, id, repo format.RowID) error {
 		if err := os.WriteFile(filepath.Join(work, "removal_no"), []byte(strconv.FormatInt(removalNo, 10)+"\n"), 0o600); err != nil {
 			return busy("%w", err)
 		}
-		// What was landed since the copies were built.
+		// What was landed since the copies were built, or was too new for them. It
+		// is read past every block: a second removal that blocks some of it builds
+		// its own copy from this one, and this one would wait for it else.
 		// The check is against the refs that the copy got: a land moves the rows
 		// meanwhile, and its move reaches the copy afterwards.
-		tips, err := c.repair(ctx, dir, epoch, repo)
+		tips, err := c.repair(context.WithValue(ctx, rowsKey{}, true), dir, epoch, repo)
 		if err != nil {
 			return err
 		}
@@ -600,7 +714,6 @@ func (c *Copies) removalSwap(ctx context.Context, id, repo format.RowID) error {
 			return err
 		}
 		g.set("", 0)
-		g.head = ""
 		// Moved aside, not deleted: a land may write into it now. The purge
 		// deletes it.
 		final, aside := c.path(repo, epoch), c.path(repo, epoch)+".old"
@@ -618,54 +731,42 @@ func (c *Copies) removalSwap(ctx context.Context, id, repo format.RowID) error {
 	})
 }
 
-// removalPurge deletes the old git directories and the old base.
-func (c *Copies) removalPurge(ctx context.Context, st store.RemovalState) error {
-	for _, x := range st.Repos {
-		release, err := c.Maintenance(ctx, x.ID)
-		if err != nil {
-			return err
-		}
-		err = c.with(ctx, x.ID, func(ctx context.Context, g *gitCopy) error {
-			epoch, err := c.Store.Epoch(ctx, x.ID, c.Server)
-			if err != nil {
-				return err
-			}
-			removalNo, err := c.Store.RemovalNo(ctx, x.ID)
-			if err != nil {
-				return err
-			}
-			dir := filepath.Join(c.DataDir, "git", x.ID.String())
-			entries, err := os.ReadDir(dir)
-			if err != nil && !errors.Is(err, fs.ErrNotExist) {
-				return busy("%w", err)
-			}
-			for _, e := range entries {
-				path := filepath.Join(dir, e.Name())
-				if path == c.path(x.ID, epoch) && usable(path, removalNo) {
-					continue
-				}
-				g.set("", 0)
-				if err := os.RemoveAll(path); err != nil {
-					return busy("%w", err)
-				}
-			}
-			return nil
-		})
-		release()
-		if err != nil {
-			return err
-		}
-	}
-	// The new base has its row now; the old one has none and nobody borrows it.
-	marks, err := filepath.Glob(filepath.Join(c.DataDir, "git", "base", "*", keepBase))
+// removalDropDirs is the step "purge": it deletes the old git directories of one
+// repository.
+func (c *Copies) removalDropDirs(ctx context.Context, repo format.RowID) error {
+	release, err := c.Maintenance(ctx, repo)
 	if err != nil {
 		return err
 	}
-	for _, m := range marks {
-		if err := os.Remove(m); err != nil {
+	err = c.with(ctx, repo, func(ctx context.Context, g *gitCopy) error {
+		epoch, err := c.Store.Epoch(ctx, repo, c.Server)
+		if err != nil {
+			return err
+		}
+		removalNo, err := c.Store.RemovalNo(ctx, repo)
+		if err != nil {
+			return err
+		}
+		dir := filepath.Join(c.DataDir, "git", repo.String())
+		entries, err := os.ReadDir(dir)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return busy("%w", err)
 		}
+		for _, e := range entries {
+			path := filepath.Join(dir, e.Name())
+			if path == c.path(repo, epoch) && usable(path, removalNo) {
+				continue
+			}
+			g.set("", 0)
+			if err := os.RemoveAll(path); err != nil {
+				return busy("%w", err)
+			}
+		}
+		return nil
+	})
+	release()
+	if err == nil {
+		c.dropBases(ctx) // the old base, which the deleted copies borrowed from
 	}
-	c.dropBases(ctx)
-	return nil
+	return err
 }

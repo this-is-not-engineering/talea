@@ -38,6 +38,9 @@ func TestMain(m *testing.M) {
 	if IsHook(os.Args[0]) {
 		os.Exit(RunHook(os.Args[0], os.Stdin, os.Stdout, os.Stderr))
 	}
+	// These tests run on any disk, also one with little free space. The limit of
+	// an import stays as it is.
+	diskShare = func(string) (float64, error) { return 1, nil }
 	code := m.Run()
 	taltest.StopPostgres()
 	os.Exit(code)
@@ -1072,6 +1075,27 @@ func FuzzWants(f *testing.F) {
 	})
 }
 
+// A request that read the repository before a change of the default branch, and
+// then waited for the copy, does not set HEAD back.
+func TestStaleRequestKeepsHead(t *testing.T) {
+	eachServed(t, func(t *testing.T, e *served) {
+		repo := e.repo("ana/r")
+		e.set(repo, "refs/heads/main", format.ID{}, e.commit(repo, "one", map[string]string{"a": "1\n"}))
+		dir := e.copyDir(repo)
+		before, err := e.c.info(bg, repo)
+		e.must(err)
+		trunk := "refs/heads/trunk"
+		_, err = e.s.RepoSet(bg, e.ana, store.RepoSetInput{Repo: "ana/r", DefaultBranch: &trunk})
+		e.must(err)
+		e.copyDir(repo)
+		_, err = e.c.ready(bg, before)
+		e.must(err)
+		if got := trimmed(t, dir, "symbolic-ref", "HEAD"); got != trunk {
+			t.Error("HEAD is", got)
+		}
+	})
+}
+
 // repo_set changes HEAD of an open copy, and the copy of a deleted repository
 // still gets its moves.
 func TestCopyFollowsRepoChanges(t *testing.T) {
@@ -1287,5 +1311,95 @@ func TestCopyForkBorrows(t *testing.T) {
 		if bases() != 0 {
 			t.Error("an unused base stays")
 		}
+	})
+}
+
+// A move that comes after a request has asked does not hold it back
+// (events.md, "Is the copy current?"): under load such moves never stop.
+func TestReadyLeavesLaterMoves(t *testing.T) {
+	eachServed(t, func(t *testing.T, e *served) {
+		repo := e.repo("ana/shop")
+		first := e.commit(repo, "one", map[string]string{"a": "1\n"})
+		e.set(repo, "refs/heads/main", format.ID{}, first)
+		info, err := e.c.info(bg, repo)
+		e.must(err)
+		want := e.refs(repo, nil, move("refs/heads/old", format.ID{}, first))
+		g := e.c.copyOf(repo)
+		g.mu.Lock()
+		ready := make(chan error, 1)
+		go func() { _, err := e.c.ready(bg, info); ready <- err }()
+		// The run is registered after ready has read what it waits for.
+		for queued := false; !queued; time.Sleep(time.Millisecond) {
+			g.at.Lock()
+			queued = len(g.live) > 0
+			g.at.Unlock()
+		}
+		// What a call ahead in the queue does: it shows the move that ready wants.
+		e.must(e.c.sync(bg, g, repo, want))
+		e.refs(repo, nil, move("refs/heads/later", format.ID{}, first))
+		g.mu.Unlock()
+		e.must(<-ready)
+		if _, shown, _, err := e.s.Hidden(bg, repo); err != nil || shown != want {
+			t.Error("shown", shown, "want", want, err)
+		}
+		// The next request gets the later move.
+		_, err = e.c.ready(bg, info)
+		e.must(err)
+		if last, shown, _, err := e.s.Hidden(bg, repo); err != nil || shown != last || last == want {
+			t.Error("shown", shown, "last", last, err)
+		}
+	})
+}
+
+// A copy that needs no work is given while another holds its mutex; every other
+// one waits for it.
+func TestReadyCurrentCopyDoesNotWait(t *testing.T) {
+	eachServed(t, func(t *testing.T, e *served) {
+		repo := e.repo("ana/shop")
+		first := e.commit(repo, "one", map[string]string{"a": "1\n"})
+		e.set(repo, "refs/heads/main", format.ID{}, first)
+		dir := e.copyDir(repo)
+		info, err := e.c.info(bg, repo)
+		e.must(err)
+		g := e.c.copyOf(repo)
+		g.mu.Lock()
+		got, err := e.c.ready(bg, info)
+		g.mu.Unlock()
+		if err != nil || got != dir {
+			t.Fatal("ready of a current copy:", got, err)
+		}
+		waits := func(why string) {
+			t.Helper()
+			info, err := e.c.info(bg, repo)
+			e.must(err)
+			g.mu.Lock()
+			ready := make(chan error, 1)
+			go func() { _, err := e.c.ready(bg, info); ready <- err }()
+			// Only a ready that queues for the mutex registers a run.
+			for queued := false; !queued; time.Sleep(time.Millisecond) {
+				select {
+				case err := <-ready:
+					g.mu.Unlock()
+					t.Fatal(why, "did not wait:", err)
+				default:
+				}
+				g.at.Lock()
+				queued = len(g.live) > 0
+				g.at.Unlock()
+			}
+			g.mu.Unlock()
+			e.must(<-ready)
+		}
+		e.exec(`UPDATE repos SET mode='removing' WHERE repo_id=$1`, repo[:])
+		waits("a removal")
+		e.exec(`UPDATE repos SET mode='normal' WHERE repo_id=$1`, repo[:])
+		trunk := "refs/heads/trunk"
+		_, err = e.s.RepoSet(bg, e.ana, store.RepoSetInput{Repo: "ana/shop", DefaultBranch: &trunk})
+		e.must(err)
+		waits("a new default branch")
+		e.refs(repo, nil, move("refs/heads/old", format.ID{}, first))
+		waits("a hidden move")
+		e.exec(`UPDATE homes SET epoch=epoch+1 WHERE repo_id=$1`, repo[:])
+		waits("another epoch")
 	})
 }

@@ -112,7 +112,7 @@ func TestBucketRestoreAfterRemoval(t *testing.T) {
 		fake.Set(oldKey, oldData, 0) // the operator puts the old version back
 		must(t, again.RemovalRestore(ctx))
 		id := format.RowID(one[[]byte](t, again, `SELECT removal_id FROM removals WHERE state='running'`))
-		must(t, again.RemovalScan(ctx, id, nil))
+		must(t, again.RemovalScan(ctx, id))
 		must(t, again.RemovalRewrite(ctx, id))
 		must(t, again.RemovalWriteFile(ctx, id))
 		must(t, again.RemovalSwitch(ctx, id, nil))

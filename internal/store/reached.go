@@ -20,18 +20,25 @@ type span struct{ chain, low, high int64 }
 // release calls rebuild after this many steps. Only the tests change it.
 var releaseLimit = 1000
 
-const otherChainParents = `SELECT p.chain_id, max(p.depth) FROM changesets c CROSS JOIN changeset_parents e CROSS JOIN changesets p
-WHERE c.pool_id=$1 AND c.chain_id=$2 AND c.depth>$3 AND c.depth<=$4
-  AND e.pool_id=c.pool_id AND e.changeset_id=c.changeset_id
-  AND p.pool_id=e.pool_id AND p.changeset_id=e.parent_id AND p.chain_id<>c.chain_id
+// MATERIALIZED, here and in the statements that TestStatementsOfAMove lists:
+// each step reads the pool at most once for each row before it, whatever
+// PostgreSQL expects of it. TestStatementsOfAMove counts that.
+const otherChainParents = `WITH span_rows AS MATERIALIZED (SELECT pool_id, changeset_id FROM changesets
+  WHERE pool_id=$1 AND chain_id=$2 AND depth>$3 AND depth<=$4),
+span_parents AS MATERIALIZED (SELECT e.pool_id, e.parent_id FROM span_rows CROSS JOIN changeset_parents e
+  WHERE e.pool_id=span_rows.pool_id AND e.changeset_id=span_rows.changeset_id)
+SELECT p.chain_id, max(p.depth) FROM span_parents CROSS JOIN changesets p
+WHERE p.pool_id=span_parents.pool_id AND p.changeset_id=span_parents.parent_id AND p.chain_id<>$2
 GROUP BY p.chain_id`
 
 const highestHeld = `SELECT c.depth FROM changesets c WHERE c.pool_id=$1 AND c.chain_id=$2 AND c.depth<=$3 AND (
   EXISTS (SELECT 1 FROM refs r WHERE r.pool_id=c.pool_id AND r.changeset_id=c.changeset_id AND r.repo_id=$4)
-  OR EXISTS (SELECT 1 FROM changeset_parents e CROSS JOIN changesets k CROSS JOIN reached h
-    WHERE e.pool_id=c.pool_id AND e.parent_id=c.changeset_id
-      AND k.pool_id=e.pool_id AND k.changeset_id=e.changeset_id AND k.chain_id<>c.chain_id
-      AND h.repo_id=$4 AND h.chain_id=k.chain_id AND h.depth>=k.depth))
+  OR EXISTS (WITH kids AS MATERIALIZED (SELECT pool_id, changeset_id FROM changeset_parents
+      WHERE pool_id=c.pool_id AND parent_id=c.changeset_id),
+    kid_rows AS MATERIALIZED (SELECT k.chain_id, k.depth FROM kids CROSS JOIN changesets k
+      WHERE k.pool_id=kids.pool_id AND k.changeset_id=kids.changeset_id)
+    SELECT 1 FROM kid_rows CROSS JOIN reached h
+    WHERE kid_rows.chain_id<>c.chain_id AND h.repo_id=$4 AND h.chain_id=kid_rows.chain_id AND h.depth>=kid_rows.depth))
 ORDER BY c.depth DESC LIMIT 1`
 
 const setReached = `INSERT INTO reached (repo_id, chain_id, depth) VALUES ($1,$2,$3)

@@ -239,3 +239,17 @@ func TestJobGivenBack(t *testing.T) {
 		}
 	})
 }
+
+// An error may hold what git printed. PostgreSQL takes only UTF-8 without NUL,
+// and tal db copy takes the text there.
+func TestJobErrorIsText(t *testing.T) {
+	eachStore(t, func(t *testing.T, s *Store) {
+		add(t, s, "a", "test", 0)
+		_ = s.RunJob(ctx, take(t, s, "test"), func(context.Context, *Job) (time.Duration, error) {
+			return 0, errors.New("git: \xff and \x00")
+		})
+		if got, want := one[string](t, s, `SELECT coalesce(last_error, '') FROM jobs`), "git: \uFFFD and \uFFFD"; got != want {
+			t.Errorf("last_error %q, want %q", got, want)
+		}
+	})
+}

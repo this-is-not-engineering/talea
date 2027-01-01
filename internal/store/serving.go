@@ -80,8 +80,12 @@ func (s *Store) StopRemoving(ctx context.Context) error {
 	return err
 }
 
-// Blocked says whether a removal ended what ctx of Serving was sending.
-func Blocked(ctx context.Context) bool { return errors.Is(context.Cause(ctx), ErrBlocked) }
+// Blocked says whether what ctx of Serving was sending must end: a removal
+// blocks the repository, or this server lost its home (ErrNotHome).
+func Blocked(ctx context.Context) bool {
+	cause := context.Cause(ctx)
+	return errors.Is(cause, ErrBlocked) || errors.Is(cause, ErrNotHome)
+}
 
 // Cuttable is w, which takes no more once a removal blocks the repository of
 // ctx: also not from a client that reads slowly. stop is called before the

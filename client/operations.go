@@ -175,6 +175,20 @@ func (c *Client) RepoRestore(ctx context.Context, in RepoRestoreInput) (Reposito
 	return out, err
 }
 
+// ServerList is the operation server_list.
+func (c *Client) ServerList(ctx context.Context, in ServerListInput) (ServerListOutput, error) {
+	var out ServerListOutput
+	_, err := c.Call(ctx, "server_list", in, &out)
+	return out, err
+}
+
+// RepoPlace is the operation repo_place.
+func (c *Client) RepoPlace(ctx context.Context, in RepoPlaceInput) (RepoPlaceOutput, error) {
+	var out RepoPlaceOutput
+	_, err := c.Call(ctx, "repo_place", in, &out)
+	return out, err
+}
+
 // Whoami is the operation whoami.
 func (c *Client) Whoami(ctx context.Context, in WhoamiInput) (WhoamiOutput, error) {
 	var out WhoamiOutput
@@ -1574,6 +1588,21 @@ type RepoListOutput struct {
 	Cursor string       `json:"cursor,omitempty"`
 }
 
+type RepoPlaceInput struct {
+	Repo string `json:"repo"`
+	// the name of the server that shall be the home
+	Home string `json:"home,omitempty"`
+	// 0 to 5
+	ReadCopies *int64 `json:"read_copies,omitempty"`
+}
+
+type RepoPlaceOutput struct {
+	Home       string   `json:"home"`
+	Epoch      int64    `json:"epoch"`
+	Copies     []string `json:"copies"`
+	SnapshotAt int64    `json:"snapshot_at,omitempty"`
+}
+
 type RepoRenameInput struct {
 	Repo string `json:"repo"`
 	To   string `json:"to"`
@@ -1734,6 +1763,24 @@ type SearchOutput struct {
 	ScannedFiles int          `json:"scanned_files"`
 	Skipped      []Skipped    `json:"skipped,omitempty"`
 	Cursor       string       `json:"cursor,omitempty"`
+}
+
+type ServerInfo struct {
+	Name      string `json:"name"`
+	Addr      string `json:"addr"`
+	Release   int64  `json:"release"`
+	Live      bool   `json:"live"`
+	DiskFree  int64  `json:"disk_free"`
+	Homes     int64  `json:"homes"`
+	Copies    int64  `json:"copies"`
+	StartedAt int64  `json:"started_at"`
+}
+
+type ServerListInput struct {
+}
+
+type ServerListOutput struct {
+	Servers []ServerInfo `json:"servers"`
 }
 
 type Skipped struct {

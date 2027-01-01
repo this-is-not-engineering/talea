@@ -196,6 +196,7 @@ func (s *Store) tree(ctx context.Context, pool format.RowID, id format.ID) (*for
 	key := treeKey{pool, id}
 	s.mu.Lock()
 	n := s.trees[key]
+	drops := s.treeDrops
 	s.mu.Unlock()
 	if n != nil {
 		return n, nil
@@ -234,6 +235,9 @@ func (s *Store) tree(ctx context.Context, pool format.RowID, id format.ID) (*for
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.treeDrops != drops { // a removal may have deleted the row meanwhile
+		return n, nil
+	}
 	if s.treeBytes+size > treeCacheBytes {
 		clear(s.trees)
 		s.treeBytes = 0
@@ -315,4 +319,5 @@ func (s *Store) dropTrees() {
 	defer s.mu.Unlock()
 	clear(s.trees)
 	s.treeBytes = 0
+	s.treeDrops++
 }

@@ -70,6 +70,7 @@ While a hook works, git itself sends a sign of life to the client every 5 second
 
 - The handler calls `http.ResponseController.EnableFullDuplex`, because git sends and receives at once with HTTP/1.1. The limits of the table are read and write deadlines, set again for each block.
 - Before a large push git sends a test request with the body `0000`. The answer is 200 and empty, without a slot. A push with `Content-Encoding` is refused; git never sends one.
+- After a refusal the rest of a compressed request is dropped without unpacking it.
 - A failure after the first byte of an answer cuts the connection (`http.ErrAbortHandler`).
 - A reverse proxy in front must pass bodies of any size, must not store them first, and must allow 60 seconds without data in both directions.
 
@@ -189,7 +190,7 @@ Without a `pre-receive` file git goes on in silence. The state check in step 6 c
 
 **Why step 4.2.** A client can send a difference against an object that it does not have. Git then takes that object from the shared store and completes the pack. In a probe a push copied a private file in this way, and the copy could then be read. With the count from step 2 it was refused, and normal pushes with differences passed `[P]`.
 
-**Two clients push one branch.** One wins the compare-and-swap in step 7. The other gets `fetch first` `[P]`.
+**Two clients push one branch.** One wins the compare-and-swap in step 7. The other gets `fetch first` `[P]`. A ref that already stands at the pushed value is answered `ok`: a push can arrive twice.
 
 ### Atomic pushes
 
@@ -262,6 +263,8 @@ With the list of refs:
 | Removal | 503, `Retry-After: 600` | `data is being removed from this repository; try again in 10 minutes` |
 | Copy behind, no slot, no home | 503, `Retry-After: 10` | `the server is busy; try again in a moment` |
 | `git_at_once`, too many calls | 429 with `Retry-After` | `too many git operations at once for this account` |
+
+If the server stops between its first 401 and the second request of git, git says `Authentication failed`, although no server refused the token. The user tries again. `[P]`
 
 A push without a login to a public repository gets 401, because git asks for a password only then. A key that no account has gets OpenSSH's own `Permission denied (publickey)`.
 
@@ -365,6 +368,6 @@ The first ten run with git 2.43 and the newest git, over HTTPS and SSH.
 
 **Read:** the source of `golang.org/x/crypto/ssh` 0.62.0 for the window, the number of login attempts and the lists of algorithms.
 
-**Not checked:** conversion, `land`, `RefuseRemoved` and `CheckPointers` behind these hooks, so the time of a large push is unknown. The limits for quiet clients, except the 30 s for a login. The limit of unfinished logins. Two servers; only the late reading of the body was run on its own (`servers.md`). A reverse proxy. SSH over a slow line. Other clients: PuTTY, JGit, libgit2, go-git. The count of sent objects over SSH (only HTTPS was run), a gzip body, and `Reachable` for tag objects, for `have` lines and after a force push. The first push of `master`. Pushes of thousands of refs. The numbers 6 hours, 10 minutes, 10,000 commands and 100 connections are guesses.
+**Not checked:** conversion, `land`, `RefuseRemoved` and `CheckPointers` behind these hooks, so the time of a large push is unknown. The limits for quiet clients, except the 30 s for a login. The limit of unfinished logins. Two machines; two servers were run on one (`servers.md`). A reverse proxy. SSH over a slow line. Other clients: PuTTY, JGit, libgit2, go-git. The count of sent objects over SSH (only HTTPS was run), a gzip body, and `Reachable` for tag objects, for `have` lines and after a force push. The first push of `master`. Pushes of thousands of refs. The numbers 6 hours, 10 minutes, 10,000 commands and 100 connections are guesses.
 
 **Built (2026-12-29):** the limits of logged-in connections and the check of the key while a connection is open, with tests on both databases on one machine. The numbers 500, 20, 10 and 30 seconds are guesses too.

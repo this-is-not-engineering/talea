@@ -21,12 +21,15 @@ import (
 )
 
 const (
-	scanStep  = 200        // contents between two stored positions
-	scanSlack = 60_000_000 // µs: a transaction can commit this long after it took its time
+	scanStep = 200 // contents between two stored positions
+	// µs: a row can commit 60 s after it took its time, and its time is from the
+	// clock of one server, which can be 120 s behind that of another.
+	scanSlack = 180_000_000
 )
 
 // progress is removals.position.
 type progress struct {
+	Purging bool         `json:"purging,omitempty"` // the steps "purge" were added
 	Scanned []byte       `json:"scanned,omitempty"` // the last content that was searched
 	Since   int64        `json:"since,omitempty"`   // what is newer is not searched yet
 	Plan    *RemovalPlan `json:"plan,omitempty"`
@@ -77,6 +80,7 @@ type RemovalState struct {
 	State, Phase string
 	Pool         format.RowID
 	Repos        []RemovalRepo
+	Purging      bool // the steps "purge" were added
 }
 
 // RemovalRepo is one repository that a removal holds.
@@ -93,6 +97,13 @@ func (s *Store) RemovalStateOf(ctx context.Context, id format.RowID) (RemovalSta
 	}
 	repos, err := removalRepos(ctx, s.db.Read, id)
 	out := RemovalState{State: r.state, Phase: r.phase, Pool: r.pool}
+	if len(r.position) > 0 {
+		var p progress
+		if err := json.Unmarshal(r.position, &p); err != nil {
+			return out, err
+		}
+		out.Purging = p.Purging
+	}
 	for _, x := range repos {
 		out.Repos = append(out.Repos, RemovalRepo{x.repo, x.state})
 	}
@@ -143,13 +154,12 @@ func (s *Store) contentsSince(ctx context.Context, pool format.RowID, since int6
 }
 
 // searchFile gives the place in ns of a needle that the content holds, or -1.
+// It reads past the cache: a removal must not fill it again with what goes.
 func (s *Store) searchFile(ctx context.Context, c *Content, ns needles) (int, error) {
-	r, err := s.open(ctx, c)
-	if err != nil {
-		return -1, disk(err)
+	found, damaged, err := s.searchStored(ctx, c, ns)
+	if err == nil && damaged {
+		err = fmt.Errorf("%w: content %s", format.ErrDamaged, c.ID)
 	}
-	defer r.Close()
-	found, err := ns.inReader(r)
 	return found, disk(err)
 }
 
@@ -212,9 +222,10 @@ func (s *Store) search(ctx context.Context, j *job, since int64) error {
 				continue
 			}
 			// Also one that its record cannot name, as a file that came during the
-			// removal: the bytes are gone, so it goes whole. In a bucket also an older one
-			// that no path keeps.
-			late := gone && j.startedAt.Valid && c.created >= j.startedAt.Int64
+			// removal: the bytes are gone, so it goes whole. Two servers, whose clocks may
+			// differ, can have given the two times. In a bucket also an older one that no
+			// path keeps.
+			late := gone && j.startedAt.Valid && c.created >= j.startedAt.Int64-scanSlack
 			if gone && !late && s.bucket != nil {
 				if !c.pointerOnly {
 					// As a version that came after the plan: only if no path keeps it.
@@ -602,12 +613,10 @@ func (s *Store) reachedBy(ctx context.Context, repo format.RowID, g *graph) (map
 // ErrEarlier says that another removal of the pool runs first.
 var ErrEarlier = fmt.Errorf("%w: an earlier removal of the pool runs first", db.ErrUnavailable)
 
-// RemovalScan is the job removal_scan. open gets the repositories that have no
-// affected changeset, and the git ids that their copies must not have before
-// they open again. It runs before the phase is ready: after a crash the job
-// does it once more.
-func (s *Store) RemovalScan(ctx context.Context, id format.RowID,
-	open func(clean []format.RowID, old []format.GitID) error) error {
+// RemovalScan is the job removal_scan. With the phase ready it gives each
+// repository without an affected changeset the step "clean", which opens it at
+// its home.
+func (s *Store) RemovalScan(ctx context.Context, id format.RowID) error {
 	j, err := s.loadJob(ctx, id)
 	if err != nil || !j.open() || j.phase != "scan" {
 		return err
@@ -664,23 +673,10 @@ func (s *Store) RemovalScan(ctx context.Context, id format.RowID,
 		return err
 	}
 	var clean []format.RowID
-	var old []format.GitID
 	for i, x := range repos {
 		// A path or a literal that the whole repository hides stays hidden.
 		if x.state == "closed" && !j.whole && !reach[i] {
 			clean = append(clean, x.repo)
-		}
-	}
-	for c := range changed {
-		old = append(old, g.nodes[c].git)
-	}
-	for t := range tagged {
-		old = append(old, tags[t].git)
-	}
-	// A restore does not wait for removal_start, and opens with its own phase.
-	if j.state != "running" && open != nil {
-		if err := open(clean, old); err != nil {
-			return err
 		}
 	}
 	plan2 := planID(all, repos)
@@ -690,27 +686,56 @@ func (s *Store) RemovalScan(ctx context.Context, id format.RowID,
 		return err
 	}
 	err = s.update(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, `UPDATE removals SET phase='ready', position=$1, plan_id=$2, last_error=NULL
-			WHERE removal_id=$3 AND phase='scan' AND state IN ('blocked','running')`, position, plan2[:], j.id[:]); err != nil {
+		res, err := tx.ExecContext(ctx, `UPDATE removals SET phase='ready', position=$1, plan_id=$2, last_error=NULL
+			WHERE removal_id=$3 AND phase='scan' AND state IN ('blocked','running')`, position, plan2[:], j.id[:])
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil || n == 0 {
 			return err
 		}
 		if j.state != "running" { // a restore does not wait for removal_start
-			return nil
+			// The steps of a scan before this one go: what was clean then may not
+			// be now.
+			if err := dropSteps(ctx, tx, j.id); err != nil {
+				return err
+			}
+			return s.addSteps(ctx, tx, j.id, "clean", clean)
 		}
 		return s.begin(ctx, tx, j.removalRow, nil, repos)
 	})
 	return err
 }
 
-// RemovalOpenClean opens a repository that the removal does not change, while
-// it is still blocked or runs.
+// RemovalOpenClean opens a repository that the removal does not change, between
+// the scan and the copies.
 func (s *Store) RemovalOpenClean(ctx context.Context, removal, repo format.RowID) error {
 	err := s.removalTx(ctx, func(tx *sql.Tx) error {
 		r, err := readRemoval(ctx, tx, removal)
-		if err != nil || !r.open() || r.phase != "scan" {
+		if err != nil || !r.open() || r.phase != "ready" && r.phase != "rewrite" {
 			return err
 		}
-		return s.openRepo(ctx, tx, removal, repo)
+		var state string
+		err = tx.QueryRowContext(ctx, `SELECT state FROM removal_repos WHERE removal_id=$1 AND repo_id=$2`,
+			removal[:], repo[:]).Scan(&state)
+		if errors.Is(err, sql.ErrNoRows) || err == nil && state != "closed" {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if err := s.openRepo(ctx, tx, removal, repo); err != nil {
+			return err
+		}
+		// A snapshot of the copy from before can hold what a repack has pruned
+		// since.
+		if _, err := tx.ExecContext(ctx, `DELETE FROM snapshots WHERE repo_id=$1 AND kind='copy'`, repo[:]); err != nil {
+			return err
+		}
+		if s.bucket == nil {
+			return nil
+		}
+		return s.due(ctx, tx, "snapshot/"+repo.String(), "snapshot", repo, 0)
 	})
 	if err == nil {
 		s.Wake(repo)

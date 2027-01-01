@@ -18,10 +18,12 @@ func positionOf(ctx context.Context, q querier, pool format.RowID, id format.ID)
 }
 
 // The first parent of the lowest changeset of a chain.
-const belowChain = `SELECT p.chain_id, p.depth FROM changesets c CROSS JOIN changeset_parents e CROSS JOIN changesets p
-WHERE c.pool_id=$1 AND c.chain_id=$2 AND c.depth=(SELECT min(depth) FROM changesets WHERE pool_id=$1 AND chain_id=$2)
-  AND e.pool_id=c.pool_id AND e.changeset_id=c.changeset_id AND e.position=0
-  AND p.pool_id=e.pool_id AND p.changeset_id=e.parent_id`
+const belowChain = `WITH low AS MATERIALIZED (SELECT pool_id, changeset_id FROM changesets
+  WHERE pool_id=$1 AND chain_id=$2 ORDER BY depth LIMIT 1),
+up AS MATERIALIZED (SELECT e.pool_id, e.parent_id FROM low CROSS JOIN changeset_parents e
+  WHERE e.pool_id=low.pool_id AND e.changeset_id=low.changeset_id AND e.position=0)
+SELECT p.chain_id, p.depth FROM up CROSS JOIN changesets p
+WHERE p.pool_id=up.pool_id AND p.changeset_id=up.parent_id`
 
 // down walks the first parents of from, one chain at a time: f gets the highest
 // changeset of each chain that the walk meets, until it says stop or the root

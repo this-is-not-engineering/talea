@@ -275,7 +275,20 @@ func TestRestoreStoppedInScan(t *testing.T) {
 		removed(t, s, repo, secondSecret)
 
 		again := restoredStore(t, s, dsn, backup)
+		// A step "clean" from before the backup, as of a removal that was planned: it
+		// would open a repository that the run again has to keep closed.
+		waiting, err := rowIDs(ctx, s.db.Read, `SELECT removal_id FROM removals`)
+		must(t, err)
+		for _, id := range waiting {
+			must(t, again.AddRemovalSteps(ctx, id, "clean", []format.RowID{repo}))
+		}
+		if n := one[int](t, again, `SELECT count(*) FROM jobs WHERE job_key LIKE '% clean'`); n != 2 {
+			t.Fatal("steps:", n)
+		}
 		must(t, again.RemovalRestore(ctx))
+		if n := one[int](t, again, `SELECT count(*) FROM jobs WHERE job_key LIKE '% clean'`); n != 0 {
+			t.Error(n, "steps of before stay")
+		}
 		// Every read of the row would parse them.
 		must(t, each(ctx, again.db.Read, func(rows *sql.Rows) error {
 			var request []byte
@@ -287,7 +300,7 @@ func TestRestoreStoppedInScan(t *testing.T) {
 		}, `SELECT request FROM removals WHERE state='running'`))
 		ids, err := rowIDs(ctx, again.db.Read, `SELECT removal_id FROM removals WHERE state='running' ORDER BY started_at, removal_id`)
 		must(t, err)
-		must(t, again.RemovalScan(ctx, ids[0], nil))
+		must(t, again.RemovalScan(ctx, ids[0]))
 		must(t, again.RemovalRewrite(ctx, ids[0]))
 		must(t, again.RemovalSwitch(ctx, ids[0], nil))
 		ended(t, again, repo, ids[0])
@@ -302,7 +315,7 @@ func TestRestoreStoppedInScan(t *testing.T) {
 				fault.Hook = nil
 				stopped = recover() != nil
 			}()
-			_ = again.RemovalScan(ctx, ids[1], nil)
+			_ = again.RemovalScan(ctx, ids[1])
 		}()
 		if !stopped {
 			t.Fatal("the scan passed no fault point")
@@ -323,7 +336,7 @@ func TestRestoreOfBackupDuringCopies(t *testing.T) {
 		inBucket(t, s)
 		repo, id, head := removalOf(t, s, map[string]string{"a": bucketSecret}, RemovalCreateInput{
 			Literals: []RemovalLiteral{{Find: bucketSecret}}})
-		must(t, s.RemovalScan(ctx, id, nil))
+		must(t, s.RemovalScan(ctx, id))
 		startNow(t, s, id)
 		must(t, s.RemovalRewrite(ctx, id))
 		must(t, s.RemovalWriteFile(ctx, id))

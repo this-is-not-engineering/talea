@@ -10,7 +10,6 @@ import (
 	"strings"
 
 	"github.com/this-is-not-engineering/talea/internal/access"
-	"github.com/this-is-not-engineering/talea/internal/db"
 	"github.com/this-is-not-engineering/talea/internal/format"
 )
 
@@ -135,7 +134,7 @@ func (s *Store) RefList(ctx context.Context, c *access.Caller, in RefListInput) 
 				out.Cursor = nextPage(out.Refs[limit-1].Ref)
 				return nil
 			}
-			row.ChangesetID, row.GitID, row.TagID = format.ID(changeset), format.GitID(git), eitherID(tag, nil)
+			row.ChangesetID, row.GitID, row.TagID = format.ID(changeset), format.GitID(git), EitherID(tag, nil)
 			out.Refs = append(out.Refs, row)
 			return nil
 		}, stmt+` ORDER BY r.name LIMIT $`+strconv.Itoa(len(args)), args...)
@@ -216,7 +215,7 @@ func (s *Store) RefLog(ctx context.Context, c *access.Caller, in RefLogInput) (m
 				if id == nil {
 					return nil
 				}
-				v := &RefValue{ChangesetID: format.ID(id), TagID: eitherID(tag, nil)}
+				v := &RefValue{ChangesetID: format.ID(id), TagID: EitherID(tag, nil)}
 				if git != nil {
 					g := format.GitID(git)
 					v.GitID = &g
@@ -271,7 +270,7 @@ func (s *Store) Behind(ctx context.Context, server format.RowID) (repos []format
 func (s *Store) Epoch(ctx context.Context, repo, server format.RowID) (epoch int64, err error) {
 	err = s.db.Read.QueryRowContext(ctx, `SELECT epoch FROM homes WHERE repo_id=$1 AND server_id=$2`, repo[:], server[:]).Scan(&epoch)
 	if errors.Is(err, sql.ErrNoRows) {
-		return 0, fmt.Errorf("%w: this server is not the home of the repository", db.ErrUnavailable)
+		return 0, ErrNotHome
 	}
 	return epoch, err
 }

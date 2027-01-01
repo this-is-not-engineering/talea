@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 
 	"github.com/this-is-not-engineering/talea/internal/db"
@@ -31,6 +32,7 @@ On the machine of the server, each with [--config file]:
   restore <dir>
   verify [--rebuild]
   db restored
+  db copy --to <database>      sqlite or a postgres:// URL, as in "database"
   contents copy --to <file>    the file holds the wanted value of "contents"
 
 Sign in at the identity provider of a server (or set TAL_TOKEN):
@@ -76,6 +78,8 @@ With TAL_SERVER, and TAL_TOKEN or a sign-in:
   repo set <repo> [--public|--private] [--confirm-forks <id,id>] [--default-branch <branch>] [--archive|--unarchive] [--unfork]
   repo delete <repo>
   repo restore <repo>
+  repo place <repo> [--home <server>] [--read-copies <n>] [--json]
+  server list [--json]
   member set <group> <account> [--remove]
   trust add <service> --issuer <url> --claim <name=value>... --in <place> --right <right>...
       [--ref <pattern>]... [--path <path>]... [--check <pattern>]...
@@ -163,11 +167,11 @@ func run(ctx context.Context, args []string) error {
 		return errUsage
 	}
 	name, rest := args[0], args[1:]
-	if (name == "admin" || name == "db" || name == "contents" || name == "changeset" || name == "ssh-key" || name == "check" || name == "repo" || name == "follow" || name == "member" || name == "principal" || name == "grant" || name == "agent" || name == "trust" || name == "removal" || name == "identity") && len(rest) > 0 {
+	if (name == "admin" || name == "db" || name == "contents" || name == "changeset" || name == "ssh-key" || name == "check" || name == "repo" || name == "follow" || name == "member" || name == "principal" || name == "grant" || name == "agent" || name == "trust" || name == "removal" || name == "identity" || name == "server") && len(rest) > 0 {
 		name, rest = name+" "+rest[0], rest[1:]
 	}
 	switch name {
-	case "serve", "admin init", "admin key-new", "admin key-revoke", "backup", "restore", "verify", "db restored", "contents copy":
+	case "serve", "admin init", "admin key-new", "admin key-revoke", "backup", "restore", "verify", "db restored", "db copy", "contents copy":
 		return local(ctx, name, rest)
 	case "upload":
 		return upload(ctx, rest)
@@ -239,6 +243,10 @@ func run(ctx context.Context, args []string) error {
 		return repoDelete(ctx, rest)
 	case "repo restore":
 		return repoRestore(ctx, rest)
+	case "repo place":
+		return repoPlace(ctx, rest)
+	case "server list":
+		return serverList(ctx, rest)
 	case "member set":
 		return memberSet(ctx, rest)
 	case "mcp":
@@ -264,7 +272,7 @@ func local(ctx context.Context, name string, args []string) error {
 		account = c.String("name", "", "")
 	case "verify":
 		rebuild = c.Bool("rebuild", false, "")
-	case "contents copy":
+	case "db copy", "contents copy":
 		to = c.String("to", "", "")
 	case "backup", "restore", "admin key-revoke":
 		want = 1
@@ -276,7 +284,7 @@ func local(ctx context.Context, name string, args []string) error {
 		return fmt.Errorf("%w: admin init needs --name", errUsage)
 	}
 	if to != nil && *to == "" {
-		return fmt.Errorf("%w: contents copy needs --to", errUsage)
+		return fmt.Errorf("%w: %s needs --to", errUsage, name)
 	}
 	cfg, err := server.Load(*config)
 	if err != nil {
@@ -336,7 +344,7 @@ func local(ctx context.Context, name string, args []string) error {
 			fmt.Fprintf(os.Stderr, "%d lost files of %d pools are not counted as faults, because a removal has not ended there; run \"tal verify\" when it has ended: a file it reports then was lost. A removal that runs again erases those for which no bytes are left.\n", sum.LeftOut, sum.LeftOutPools)
 		}
 		return verified(sum, err)
-	case "db restored":
+	case "db copy", "db restored":
 		lock, err := server.Lock(cfg.DataDir, 0)
 		if err != nil {
 			return err
@@ -361,6 +369,8 @@ func local(ctx context.Context, name string, args []string) error {
 	switch name {
 	case "contents copy":
 		return copyContents(ctx, cfg, s, *to)
+	case "db copy":
+		return copyDatabase(ctx, cfg, d, *to)
 	case "backup":
 		path, err := s.Backup(ctx, cfg.DSN(), c.arg(0))
 		if err != nil {
@@ -387,6 +397,29 @@ func local(ctx context.Context, name string, args []string) error {
 	default: // db restored
 		return s.DBRestored(ctx)
 	}
+}
+
+// copyDatabase is tal db copy: to is the wanted value of the setting database.
+func copyDatabase(ctx context.Context, cfg *server.Config, d *db.DB, to string) error {
+	wanted := *cfg
+	wanted.Database = to
+	if to != "sqlite" && !strings.HasPrefix(to, "postgres://") && !strings.HasPrefix(to, "postgresql://") {
+		return fmt.Errorf(`%w: --to is sqlite or a postgres:// URL`, errUsage)
+	}
+	name, err := server.ServerName(cfg.DataDir)
+	if err != nil {
+		return err
+	}
+	if err := store.CopyDatabase(ctx, d, wanted.DSN(), name); err != nil {
+		return err
+	}
+	old := "drop the old PostgreSQL database"
+	if !d.Postgres() {
+		old = "delete tal.db, tal.db-wal and tal.db-shm in " + cfg.DataDir
+	}
+	fmt.Fprintf(os.Stderr, "The database is copied. Set \"database\" and start the server.\n"+
+		"When tal verify passes, %s: no removal reaches what is left there.\n", old)
+	return nil
 }
 
 // copyContents is tal contents copy: the file at to holds the value of the

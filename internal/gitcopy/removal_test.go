@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -24,16 +25,59 @@ import (
 	"github.com/this-is-not-engineering/talea/internal/store"
 )
 
-// removalJobs runs the jobs of removals that are due.
-func (e *served) removalJobs() {
+// removalJob takes the next job of a removal as the runner of this server does:
+// a step of a repository whose home it is, or another one. nil: none is due.
+func (e *served) removalJob() *store.Job {
 	e.t.Helper()
-	for {
-		j, err := e.s.TakeJob(bg, RemovalKinds...)
+	j, err := e.s.TakeHomeJob(bg, e.server, HomeRemovalKinds...)
+	e.must(err)
+	if j == nil {
+		j, err = e.s.TakeJob(bg, RemovalKinds...)
 		e.must(err)
-		if j == nil {
+	}
+	return j
+}
+
+// atHomes runs a phase of removal_run, and the steps that it waits for.
+func (e *served) atHomes(id format.RowID, phase func(context.Context, format.RowID, store.RemovalState) error) {
+	e.t.Helper()
+	for range 10 {
+		st, err := e.s.RemovalStateOf(bg, id)
+		e.must(err)
+		err = phase(bg, id, st)
+		if !errors.Is(err, errSteps) {
+			e.must(err)
 			return
 		}
+		for {
+			j, err := e.s.TakeHomeJob(bg, e.server, HomeRemovalKinds...)
+			e.must(err)
+			if j == nil {
+				break
+			}
+			e.must(e.s.RunJob(bg, j, e.c.Removal))
+		}
+	}
+	e.t.Fatal("the steps are not done")
+}
+
+// removalJobs runs the jobs of removals that are due. A job that waited for
+// steps that are done runs at once.
+func (e *served) removalJobs() {
+	e.t.Helper()
+	stepped := false
+	for {
+		j := e.removalJob()
+		if j == nil {
+			if !stepped {
+				return
+			}
+			stepped = false
+			e.exec(`UPDATE jobs SET run_after=0 WHERE kind='removal_run' AND attempts=0`)
+			continue
+		}
 		e.must(e.s.RunJob(bg, j, e.c.Removal))
+		stepped = stepped || j.Kind == "removal_repo"
 	}
 }
 
@@ -449,12 +493,8 @@ func TestRemovalDamagedOldCopy(t *testing.T) {
 		e.startRemoval(id)
 		// A clone works before the purge too.
 		e.must(e.s.RemovalRewrite(bg, id))
-		st, err := e.s.RemovalStateOf(bg, id)
-		e.must(err)
-		e.must(e.c.removalCopies(bg, id, st))
-		st, err = e.s.RemovalStateOf(bg, id)
-		e.must(err)
-		e.must(e.c.removalOpen(bg, id, st))
+		e.atHomes(id, e.c.removalCopies)
+		e.atHomes(id, e.c.removalOpen)
 		trimmed(t, t.TempDir(), "clone", "--quiet", e.url("ana/app"), "before-purge")
 		e.removalJobs()
 		e.removalDone(id)
@@ -785,5 +825,98 @@ func TestRemovalForkWithoutABaseTip(t *testing.T) {
 		if found := holding(t, e.c.DataDir, secret); len(found) > 0 {
 			t.Error("the text is still in", found)
 		}
+	})
+}
+
+// A repository that the removal does not change stays closed while its copy
+// holds one of the old objects, whatever brought it there.
+func TestRemovalCleanKeepsOldObjectsClosed(t *testing.T) {
+	eachServed(t, func(t *testing.T, e *served) {
+		const secret = "leaked-0123456789-abcdefgh"
+		app, fork, _ := e.forkOfClean(secret)
+		trimmed(t, e.copyDir(fork), "fetch", "--quiet", "--no-tags", e.copyDir(app), "refs/heads/main")
+		id := e.block(secret)
+		if mode := e.repoNow("ana/fork").Mode; mode != "removing" {
+			t.Error("the fork with the old objects is", mode)
+		}
+		e.startRemoval(id)
+		e.removalJobs()
+		e.removalDone(id)
+		now := t.TempDir()
+		trimmed(t, now, "clone", "--quiet", e.url("ana/fork"), "now")
+		if found := holding(t, filepath.Join(e.data, "git", fork.String()), secret); len(found) > 0 {
+			t.Error("the fork still has the text in", found)
+		}
+	})
+}
+
+// A commit of just before the first removal was not searched by it, so its new
+// copy gets the commit only as it opens, also while a second removal of the pool
+// blocks it. The second builds its own copy afterwards.
+func TestRemovalOpensBesideASecondBlock(t *testing.T) {
+	eachServed(t, func(t *testing.T, e *served) {
+		const one, two = "first-secret-0123456789", "other-secret-9876543210"
+		app := e.repo("ana/app")
+		a := e.commit(app, "one", map[string]string{"a": one})
+		e.set(app, "refs/heads/main", format.ID{}, a)
+		// No child of the first: one would be rewritten, and so be in the view.
+		e.set(app, "refs/heads/side", format.ID{}, e.commit(app, "two", map[string]string{"b": two}))
+		e.copyDir(app)
+		first := e.block(one)
+		e.startRemoval(first)
+		second := e.block(two) // before the first has run
+		e.removalDone(first)
+		if _, err := stock(t, t.TempDir(), "clone", "--quiet", e.url("ana/app"), "now"); err == nil {
+			t.Error("a clone while the second removal blocks")
+		}
+		e.startRemoval(second)
+		e.removalJobs()
+		e.removalDone(second)
+		now := t.TempDir()
+		trimmed(t, now, "clone", "--quiet", "--mirror", e.url("ana/app"), "now")
+		if log := trimmed(t, now+"/now", "log", "--all", "-p"); strings.Contains(log, one) || strings.Contains(log, two) || !strings.Contains(log, "two") {
+			t.Error("the clone:", log)
+		}
+	})
+}
+
+// A text that may come again lands between the switch and the opening, and the
+// copy is not open, as after a start. The own block of the removal does not stop
+// it from opening.
+func TestRemovalOpensWithATextThatMayComeAgain(t *testing.T) {
+	eachServed(t, func(t *testing.T, e *served) {
+		app := e.repo("ana/app")
+		e.set(app, "refs/heads/main", format.ID{}, e.commit(app, "one", map[string]string{"a": "hunter2\n"}))
+		e.copyDir(app)
+		no := false
+		made, err := e.s.RemovalCreate(bg, e.ana, store.RemovalCreateInput{Repo: "ana/app", Literals: []store.RemovalLiteral{{Find: "hunter2", KeepOut: &no}}})
+		e.must(err)
+		id := made.RemovalID
+		until := func(phase string) {
+			for range 50 {
+				st, err := e.s.RemovalStateOf(bg, id)
+				e.must(err)
+				if st.Phase == phase {
+					return
+				}
+				e.exec("UPDATE jobs SET run_after=0, lease_until=0 WHERE kind LIKE 'removal%'")
+				if j := e.removalJob(); j != nil {
+					e.must(e.s.RunJob(bg, j, e.c.Removal))
+				}
+			}
+			t.Fatal("never", phase)
+		}
+		until("ready")
+		e.startRemoval(id)
+		until("open")
+		e.c.copyOf(app).set("", 0)
+		late := e.commit(app, "two", map[string]string{"b": "the old one was hunter2\n"})
+		epoch, err := e.s.Epoch(bg, app, e.server)
+		e.must(err)
+		out, err := e.s.MoveRefs(bg, store.MoveCall{Repo: app, Caller: e.ana, Epoch: epoch, Via: "ref_set", Moves: []store.Move{move("refs/heads/side", format.ID{}, late)}})
+		e.must(err)
+		e.must(out[0].Refused)
+		e.removalJobs()
+		e.removalDone(id)
 	})
 }

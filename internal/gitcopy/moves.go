@@ -119,6 +119,12 @@ func (c *Copies) movePushed(ctx context.Context, run *pushRun, atomic bool, refs
 			continue
 		}
 		cur, ok := now[p.Ref]
+		// The push may be a second one of the same: libcurl sends a request again
+		// if the connection ends before an answer, also after the refs moved, as
+		// when this server or another lost the home. What is done stays done.
+		if isZero(p.New) && !ok || ok && cur.Git.String() == p.New {
+			continue
+		}
 		if isZero(p.Old) == ok || ok && cur.Git.String() != p.Old {
 			p.result.Refusal = "fetch first"
 			continue
@@ -271,7 +277,7 @@ func (c *Copies) landPushed(ctx context.Context, run *pushRun, p *pushed, messag
 		return false
 	case err != nil:
 		c.Log.Error("push: land", "repo", run.repo.Name, "cause", err.Error())
-		p.result.Refusal = faultText
+		p.result.Refusal = failedPush(err)
 		return false
 	}
 	if landed.Head.String() != p.New && landed.Merged {
@@ -363,7 +369,7 @@ func (c *Copies) moveRefusal(ctx context.Context, run *pushRun, m store.Move, er
 		if !errors.Is(err, context.Canceled) {
 			c.Log.Error("push: move", "repo", run.repo.Name, "ref", m.Ref, "cause", err.Error())
 		}
-		return faultText
+		return failedPush(err)
 	}()
 	return clean(line), messages
 }

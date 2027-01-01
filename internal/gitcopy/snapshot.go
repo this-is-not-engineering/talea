@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -27,11 +28,17 @@ import (
 
 const fetchAtOnce = 8
 
-// Snapshot is the job "snapshot". It runs as long as the repository lives.
+// Snapshot is the job "snapshot". It runs as long as the repository lives. With
+// a server in its payload it then gives the home away (servers.md, "Moving a
+// home on purpose").
 func (c *Copies) Snapshot(ctx context.Context, j *store.Job) (time.Duration, error) {
 	bucket := c.Store.Bucket()
 	if bucket == nil {
 		return store.Once, nil
+	}
+	var work store.SnapshotWork
+	if err := json.Unmarshal(j.Payload, &work); err != nil {
+		return 0, err
 	}
 	info, err := c.info(ctx, j.Repo)
 	switch {
@@ -42,15 +49,28 @@ func (c *Copies) Snapshot(ctx context.Context, j *store.Job) (time.Duration, err
 	case info.Mode == "removing":
 		return repackRetry, nil
 	}
+	// Events may wait that the home before did not show.
+	c.CatchUp(j.Repo)
 	var repacked time.Time
 	if epoch, err := c.Store.Epoch(ctx, j.Repo, c.Server); err == nil {
 		if marker, err := os.Stat(filepath.Join(c.path(j.Repo, epoch), lastFull)); err == nil {
 			repacked = marker.ModTime()
 		}
 	}
-	wanted, wait, err := c.Store.SnapshotWanted(ctx, j.Repo, info.Pool, repacked)
-	if err != nil || !wanted {
+	wanted, wait, err := c.Store.SnapshotWanted(ctx, j.Repo, info.Pool, repacked, work.To != nil)
+	if err != nil {
 		return wait, err
+	}
+	if !wanted {
+		if work.To == nil {
+			return wait, nil
+		}
+		// Nothing moved since the last one.
+		epoch, err := c.Store.Epoch(ctx, j.Repo, c.Server)
+		if err != nil {
+			return 0, err
+		}
+		return wait, c.give(ctx, j.Repo, epoch, *work.To)
 	}
 	if _, err := c.Open(ctx, j.Repo); err != nil {
 		return 0, err
@@ -104,7 +124,19 @@ func (c *Copies) Snapshot(ctx context.Context, j *store.Job) (time.Duration, err
 	if added, err := c.Store.AddSnapshot(ctx, sn, c.Server, size); err != nil || !added {
 		return repackRetry, err
 	}
-	return wait, c.Store.SweepSnapshotFiles(ctx, j.Repo)
+	if err := c.Store.SweepSnapshotFiles(ctx, j.Repo); err != nil || work.To == nil {
+		return wait, err
+	}
+	return wait, c.give(ctx, j.Repo, sn.Epoch, *work.To)
+}
+
+// give moves the home, and then treats the repository as lost.
+func (c *Copies) give(ctx context.Context, repo format.RowID, epoch int64, to format.RowID) error {
+	given, err := c.Store.GiveHome(ctx, repo, c.Server, epoch, to)
+	if given {
+		c.Lose(repo)
+	}
+	return err
 }
 
 // snapshotNames are the files of the complete packs below dir.

@@ -27,6 +27,7 @@ The module path is `github.com/this-is-not-engineering/talea`. `go.mod` and `go_
 
 | Package | Holds | Main text |
 |---|---|---|
+| `internal/internalpb` | Generated from `internal.proto` | |
 | `internal/format` | `ID` and `RowID`, encoder, decoder, tree application, git bytes, checks of paths, refs and idents, erasure, `ToStored`, `ParsePointer`. No files, no SQL. The client uses it too. | `format.md`, `large-files.md` |
 | `internal/fault` | `Point(name)` and `Hook`. Ten lines. | here |
 | `internal/db` | Open either database, the transaction helper, migrations, `schema.sql` | `storage.md` |
@@ -37,7 +38,6 @@ The module path is `github.com/this-is-not-engineering/talea`. `go.mod` and `go_
 | `internal/merge` | `Create`, `ApplyEdits`, `combine`, `land`, versions of a change | `writing.md`, `merging.md` |
 | `internal/api` | The table of operations, HTTP, MCP, the OpenAPI text | the operation tables |
 | `internal/server` | Configuration, start and stop, homes, gRPC, the listeners for HTTPS and SSH, the job loop | `servers.md` |
-| `internal/internalpb` | Generated from `internal.proto` | |
 
 Beside them: `cmd/tal` (the program), `client` (the public Go package, generated from the operation table), `internal/taltest` (test helpers), and `tools/` (load, build, comparison scripts, and `clientgen`). Large files, removal and required checks are files inside `store`, `gitcopy` and `api`. They become packages only if they get too large to read.
 
@@ -202,7 +202,8 @@ The probe did this with 12 points, a real git copy and real pushes. In three com
 | `push.accepted`, `push.between_refs` | Changesets as drafts, no ref; one of two refs moved | 4 |
 | `fork.committed` | A repository without a git copy | 5 |
 | `split.batch`, `split.before_switch` | Half a pool | 5 |
-| `removal.scan`, `removal.rewrite`, `removal.searched`, `removal.copies`, `removal.switch_round`, `removal.switch_searched`, `removal.in_switch`, `removal.open_repaired`, `removal.open_renamed`, `removal.purge_files` | As in `removal.md` | 5 |
+| `removal.scan`, `removal.rewrite`, `removal.searched`, `removal.copies`, `removal.switch_round`, `removal.switch_searched`, `removal.in_switch`, `removal.open_repaired`, `removal.open_renamed`, `removal.purge_files`, `removal.step` | As in `removal.md` | 5 |
+| `dbcopy.table` | A target database without a row | 6 |
 | `snapshot.put`, `home.claimed`, `home.given` | Files without a row; a home without a copy; a home that moved | 6 |
 
 `Attributes` and the strict check have no point, because they write nothing that stays.
@@ -690,6 +691,8 @@ jobs:
       - run: go vet ./...
       - run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
       - run: go test -count=1 -race ./...
+      # The 1 s of servers.md, test 16, holds only without -race.
+      - run: go test -count=1 -run '^TestBusyRepository$' ./internal/server
       - run: ./tools/compat.sh
       - run: ./tools/build.sh dist && cat dist/SHA256SUMS
 
@@ -824,12 +827,14 @@ All on 2026-12-27, with Go 1.27.5, git 2.43.0, PostgreSQL 16.16, `modernc.org/sq
 
 - The commands against GitHub and GitLab. The addresses in the GitLab line for pipelines and merge requests, `retract` and `apidiff` are from memory.
 - The workflow on GitHub, the container job, and the build of the newest git.
-- The power test. The scripts `compat.sh`, `repos.sh` and `newest-git.sh` do not exist.
+- The power test. `tools/` holds only `clientgen` so far. The scripts `build.sh`, `compat.sh`, `fuzz.sh`, `repos.sh` and `newest-git.sh`, the program `tools/load`, the file `tools/repos.txt` and the workflow `.github/workflows/test.yml` do not exist.
 - The load program. Only the way of measuring was tried.
-- The points of steps 3, 5 and 6, and the rules for removal, erasure and homes on real data: only their damages were tried.
+- The rules for removal, erasure and homes on the data of a real team: only their damages and made repositories were tried. The points of steps 3, 5 and 6 are now used in tests, but not 20 times each at night.
 - The two races with the weekly repack. Only the damage without the maintenance lock was seen, in the probes of `merging.md`, `git-side.md` and `events.md`.
 - The rules after `erased_known`, and the present text of `event_of_move`, beside a working server.
 - `other_repo_sees_nothing` as code. `no_erased_text` and `no_retired` are in the code since 2026-12-29 (`removal.md`). `copy_refs` and `copy_objects` are there since the same day, tested on both databases on one machine, not beside heavy traffic. `erased_place` is in the code since 2026-12-31, tested on both databases.
 - In the probe `advance` and `release` were replaced by a complete computation, a changeset had one parent, and all files were in one directory.
 - All limits in the gates without `=` are proposals, and nothing of ours was measured against them.
 - Each rule was tried with one damage only. A rule with several conditions can still have one that never fires.
+
+Since 2026-12-31 the test of the shapes kills `tal db copy` at `dbcopy.table` and finds the target without a row.

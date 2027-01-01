@@ -97,6 +97,9 @@ type LandOutput struct {
 // Keeps tells whether source landed before as it is, or merged.
 func (o LandOutput) Keeps() bool { return o.keeps }
 
+// SetDryRun marks the answer of a dry run that another server made, for Text.
+func (o *LandOutput) SetDryRun() { o.dryRun = true }
+
 // Cleanup deletes the files that no row needs. Call it after the answer is sent.
 func (o LandOutput) Cleanup() {
 	for _, f := range o.cleanups {
@@ -157,30 +160,30 @@ type lander struct {
 	held   []func() // releases of the maintenance lock, until the call ends
 }
 
-// Land puts source, and what is below it and not on the branch yet, on a
-// branch. It is safe to call again: what has landed does not land twice.
-func (m *Merger) Land(ctx context.Context, c *access.Caller, in Land) (out LandOutput, err error) {
+// prepare is what land does before it writes anything: it checks the input, the
+// right and the mode, and finds what the input names.
+func (m *Merger) prepare(ctx context.Context, c *access.Caller, in Land) (*lander, error) {
 	how := How(cmp.Or(in.How, string(Rebase)))
 	if in.Ref != "" && !strings.HasPrefix(in.Ref, "refs/") {
 		in.Ref = "refs/heads/" + in.Ref
 	}
 	switch {
 	case in.Ref == "":
-		return out, badField("ref", "required", "ref is required")
+		return nil, badField("ref", "required", "ref is required")
 	case !strings.HasPrefix(in.Ref, "refs/heads/") || format.CheckRefName(in.Ref) != nil:
-		return out, badField("ref", "ref", "ref is the name of a branch")
+		return nil, badField("ref", "ref", "ref is the name of a branch")
 	case in.Source == "":
-		return out, badField("source", "required", "source is required")
+		return nil, badField("source", "required", "source is required")
 	case how != Rebase && how != Merge && how != Squash && how != Exact:
-		return out, badField("how", "how", "how is rebase, merge, squash or exact; for pick and revert, make a draft with changeset_combine")
+		return nil, badField("how", "how", "how is rebase, merge, squash or exact; for pick and revert, make a draft with changeset_combine")
 	case in.Message != "" && (how == Rebase || how == Exact):
-		return out, badField("message", "message", "rebase and exact keep the message of each changeset")
+		return nil, badField("message", "message", "rebase and exact keep the message of each changeset")
 	case in.Message == "" && how == Squash:
-		return out, badField("message", "required", "a squash needs a message")
+		return nil, badField("message", "required", "a squash needs a message")
 	case in.Message != "" && format.CheckMessage(in.Message) != nil:
-		return out, badField("message", "message", "a message is at most 64 KiB of UTF-8 without NUL")
+		return nil, badField("message", "message", "a message is at most 64 KiB of UTF-8 without NUL")
 	case len(in.RequestKey) > maxKey || !utf8.ValidString(in.RequestKey) || strings.ContainsRune(in.RequestKey, 0):
-		return out, badField("request_key", "request_key", "request_key is at most 255 bytes of text")
+		return nil, badField("request_key", "request_key", "request_key is at most 255 bytes of text")
 	}
 	l := &lander{m: m, c: c, in: in, how: how, left: combineTime,
 		o: Options{Caller: c, Key: m.key, Into: in.Ref, Message: in.Message}}
@@ -191,17 +194,44 @@ func (m *Merger) Land(ctx context.Context, c *access.Caller, in Land) (out LandO
 		l.o.Name, l.o.Email, err = access.Ident(ctx, tx, c.Principal)
 		return err
 	}); err != nil {
-		return out, err
+		return nil, err
 	}
+	var err error
 	l.from = l.repo
 	if in.SourceRepo != "" {
 		if l.from, err = m.forkOf(ctx, c, l.repo, in.SourceRepo); err != nil {
-			return out, err
+			return nil, err
 		}
 	}
 	if l.source, err = m.store.ResolveParent(ctx, l.from, in.Source); err != nil {
-		return out, revisionError(err, "source", "")
+		return nil, revisionError(err, "source", "")
 	}
+	return l, nil
+}
+
+// ResolveLand is land's first look, with the names of in turned into ids, so that
+// the home of the repository finds the same things even after a rename.
+func (m *Merger) ResolveLand(ctx context.Context, c *access.Caller, in Land) (Land, error) {
+	l, err := m.prepare(ctx, c, in)
+	if err != nil {
+		return in, err
+	}
+	out := l.in
+	out.Repo, out.Source = l.repo.Access.ID.String(), l.source.ID().String()
+	if in.SourceRepo != "" {
+		out.SourceRepo = l.from.Access.ID.String()
+	}
+	return out, nil
+}
+
+// Land puts source, and what is below it and not on the branch yet, on a
+// branch. It is safe to call again: what has landed does not land twice.
+func (m *Merger) Land(ctx context.Context, c *access.Caller, in Land) (out LandOutput, err error) {
+	l, err := m.prepare(ctx, c, in)
+	if err != nil {
+		return out, err
+	}
+	in = l.in
 	defer func() {
 		if err != nil {
 			l.out.Cleanup()
@@ -542,8 +572,13 @@ func (l *lander) plan(ctx context.Context, onto format.ID) (plan *Plan, exists b
 // conflict stores what is done below the conflict, unless this is a dry run,
 // and gives the answer with the call that goes on.
 func (l *lander) conflict(ctx context.Context, plan *Plan, conflict *Conflict, onto format.ID) error {
-	next := Combine{Repo: l.in.Repo, How: string(l.how), Source: l.in.Source, SourceRepo: l.in.SourceRepo,
+	// With the names as the repository has them now: the call may have arrived
+	// from another server, with ids in their place.
+	next := Combine{Repo: l.repo.Name, How: string(l.how), Source: l.source.ID().String(),
 		Onto: onto.String(), Message: l.in.Message}
+	if l.in.SourceRepo != "" {
+		next.SourceRepo = l.from.Name
+	}
 	var done []store.Pair
 	if !l.in.DryRun {
 		if l.from != l.repo {

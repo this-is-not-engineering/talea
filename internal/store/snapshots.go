@@ -91,8 +91,9 @@ func (s *Store) SnapshotState(ctx context.Context, repo format.RowID) (st Snapsh
 
 // SnapshotWanted tells whether something has moved since the last snapshot and
 // enough time has passed or changesets have come. repacked is the time of the
-// last full repack. wait: when to look again.
-func (s *Store) SnapshotWanted(ctx context.Context, repo, pool format.RowID, repacked time.Time) (now bool, wait time.Duration, err error) {
+// last full repack. moving: the home shall move, so what moved does not wait.
+// wait: when to look again.
+func (s *Store) SnapshotWanted(ctx context.Context, repo, pool format.RowID, repacked time.Time, moving bool) (now bool, wait time.Duration, err error) {
 	all, err := s.CopySnapshots(ctx, repo)
 	if err != nil {
 		return false, 0, err
@@ -111,7 +112,7 @@ func (s *Store) SnapshotWanted(ctx context.Context, repo, pool format.RowID, rep
 		return true, snapshotAfter, nil
 	case st.Shown <= last.EventNo:
 		return false, snapshotAfter, nil
-	case age >= snapshotAfter:
+	case moving || age >= snapshotAfter:
 		return true, snapshotAfter, nil
 	}
 	// shortcut: a look at the whole pool, only while something moved in the last
@@ -127,7 +128,8 @@ func (s *Store) SnapshotWanted(ctx context.Context, repo, pool format.RowID, rep
 
 // AddSnapshot writes the row of a snapshot of a copy and keeps the newest two.
 // It writes nothing, and says so, if a removal has begun since the copy was
-// read: the files hold what it removes. server must still be the home.
+// read: the files hold what it removes. server must still be the home, else
+// ErrNotHome.
 func (s *Store) AddSnapshot(ctx context.Context, sn Snapshot, server format.RowID, bytes int64) (added bool, err error) {
 	b, err := json.Marshal(snapshotFiles{sn.Files, sn.Tips, sn.Base})
 	if err != nil {
@@ -140,7 +142,17 @@ func (s *Store) AddSnapshot(ctx context.Context, sn Snapshot, server format.RowI
 			WHERE repo_id=$7 AND removal_no=$8 AND mode<>'removing' AND EXISTS
 			(SELECT 1 FROM homes h WHERE h.repo_id=repos.repo_id AND h.server_id=$9 AND h.epoch=$2)`,
 			sn.ID[:], sn.Epoch, sn.EventNo, string(b), bytes, now(), sn.Repo[:], sn.RemovalNo, server[:])
-		if added = n == 1; err != nil || !added {
+		if added = n == 1; err != nil {
+			return err
+		}
+		if !added {
+			// A removal costs this snapshot only; another home is an error.
+			var here int
+			err := tx.QueryRowContext(ctx, `SELECT count(*) FROM homes WHERE repo_id=$1 AND server_id=$2 AND epoch=$3`,
+				sn.Repo[:], server[:], sn.Epoch).Scan(&here)
+			if err == nil && here == 0 {
+				err = ErrNotHome
+			}
 			return err
 		}
 		old, err := readSnapshots(ctx, tx, `WHERE repo_id=$1 AND kind='copy' ORDER BY created_at DESC`, sn.Repo[:])

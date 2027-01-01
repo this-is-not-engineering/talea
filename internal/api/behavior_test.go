@@ -62,6 +62,8 @@ var inputs = map[string]string{
 	"grant_list":         `{"in":"$R"}`,
 	"limit_set":          `{"principal":"ana","name":"calls_per_minute","value":1}`,
 	"access_change_list": `{"repo":"$R"}`,
+	"server_list":        `{}`,
+	"repo_place":         `{"repo":"$R"}`,
 	"email_set":          `{"principal":"ana","email":"eve@example.com","primary":false,"remove":false}`,
 	"search":             `{"repo":"$R","pattern":"one"}`,
 	"history":            `{"repo":"$R"}`,
