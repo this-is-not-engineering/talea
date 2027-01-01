@@ -529,6 +529,19 @@ func TestReadCopyRepack(t *testing.T) {
 			info, err := os.Stat(marker)
 			return err == nil && time.Since(info.ModTime()) < time.Hour
 		})
+
+		// A repack that takes long holds back no follow, and no round drops the copy
+		// under it.
+		g := p.reader.c.copyOf(repo)
+		p.until("the repack does not end", func() {}, g.read.repack.TryLock)
+		defer g.read.repack.Unlock()
+		forwards := p.forwards.Load()
+		follow("beside a repack")
+		p.want(repo, 0)
+		e.must(p.reader.c.SweepReadCopies(bg))
+		if p.forwards.Load() != forwards || !p.there(repo) {
+			t.Error("forwards", p.forwards.Load()-forwards, "the copy is there:", p.there(repo))
+		}
 	})
 }
 

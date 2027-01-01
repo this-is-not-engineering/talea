@@ -47,7 +47,10 @@ func (c *Copies) FollowWith(f FollowFunc) { c.follower = f }
 
 // readCopy is what this process knows of a read copy.
 type readCopy struct {
-	mu sync.Mutex // held while the directory changes: built, followed, repacked, deleted
+	// repack is held while the copy is repacked, which follows go on beside;
+	// whoever deletes or renames the directory takes it too, before mu.
+	repack sync.Mutex
+	mu     sync.Mutex // held while the directory changes: built, followed, deleted
 
 	// Guarded by gitCopy.at. known is false until the first follow of this
 	// process: applied is in memory only.
@@ -305,17 +308,18 @@ func (c *Copies) catchUp(repo format.RowID) *following {
 		c.background(func() {
 			ctx, cancel := context.WithTimeout(c.ctx, runLimit)
 			defer cancel()
-			g.read.mu.Lock()
-			defer g.read.mu.Unlock()
 			top := c.readPath(repo)
+			g.read.mu.Lock()
 			f.err = c.bring(ctx, repo, top, nil)
+			g.read.mu.Unlock()
 			g.at.Lock()
 			g.read.follow = nil
 			g.at.Unlock()
 			close(f.done)
 			err := f.err
-			if err == nil {
+			if err == nil && g.read.repack.TryLock() {
 				err = c.repackRead(ctx, repo, top)
+				g.read.repack.Unlock()
 			}
 			if err != nil && c.ctx.Err() == nil {
 				c.Log.Warn("follow the home", "repo_id", repo.String(), "cause", err.Error())
@@ -363,6 +367,8 @@ func (c *Copies) readDir(ctx context.Context, repo *store.Repo) (string, error) 
 	for try := 0; ; try++ {
 		if !usable(top, removalNo) {
 			c.background(func() {
+				g.read.repack.Lock()
+				defer g.read.repack.Unlock()
 				g.read.mu.Lock()
 				defer g.read.mu.Unlock()
 				if no, err := c.Store.RemovalNo(c.ctx, id); err == nil && !usable(top, no) {
@@ -425,7 +431,19 @@ func forHome(ctx context.Context, dir, command string, body []byte, ids []asked)
 	return err != nil || slices.ContainsFunc(wants, func(id format.GitID) bool { return !here[id] })
 }
 
-// dropRead deletes the read copy of repo. g.read.mu is held.
+// tryRead takes both locks of the read copy, if they are free.
+func (r *readCopy) tryRead() (unlock func(), ok bool) {
+	if !r.repack.TryLock() {
+		return nil, false
+	}
+	if !r.mu.TryLock() {
+		r.repack.Unlock()
+		return nil, false
+	}
+	return func() { r.mu.Unlock(); r.repack.Unlock() }, true
+}
+
+// dropRead deletes the read copy of repo. Both locks of it are held.
 func (c *Copies) dropRead(repo format.RowID) error {
 	c.packs.forget(repo) // they may hold what a removal took
 	g := c.copyOf(repo)
@@ -444,10 +462,11 @@ func (c *Copies) dropRead(repo format.RowID) error {
 // a new home that no other was the home of.
 func (c *Copies) adoptRead(ctx context.Context, repo format.RowID, final string, removalNo int64) (bool, error) {
 	g := c.copyOf(repo)
-	if !g.read.mu.TryLock() { // a repack may take long: the copy is built instead
+	unlock, ok := g.read.tryRead()
+	if !ok { // a repack may take long: the copy is built instead
 		return false, nil
 	}
-	defer g.read.mu.Unlock()
+	defer unlock()
 	top := c.readPath(repo)
 	if !usable(top, removalNo) {
 		return false, nil
@@ -485,11 +504,11 @@ func (c *Copies) SweepReadCopies(ctx context.Context) error {
 }
 
 func (c *Copies) sweep(ctx context.Context, repo format.RowID) error {
-	g := c.copyOf(repo)
-	if !g.read.mu.TryLock() {
+	unlock, free := c.copyOf(repo).read.tryRead()
+	if !free {
 		return nil // it is being made, followed or repacked: the next time
 	}
-	defer g.read.mu.Unlock()
+	defer unlock()
 	row, ok, err := c.Store.ReadCopyOf(ctx, repo, c.Server)
 	if err != nil {
 		return err
@@ -582,9 +601,11 @@ func (c *Copies) makeRead(ctx context.Context, repo format.RowID) error {
 	if err != nil || info.Mode == "removing" || info.Mode == "deleted" {
 		return err // later: the home sends nothing now
 	}
-	g := c.copyOf(repo)
-	g.read.mu.Lock()
-	defer g.read.mu.Unlock()
+	unlock, free := c.copyOf(repo).read.tryRead()
+	if !free {
+		return nil // the next time
+	}
+	defer unlock()
 	removalNo, err := c.Store.RemovalNo(ctx, repo)
 	if err != nil {
 		return err
@@ -675,7 +696,7 @@ func (c *Copies) buildRead(ctx context.Context, info *store.Repo, removalNo int6
 }
 
 // repackRead keeps the rules of the home's repack after a follow, without a row
-// in jobs. g.read.mu is held.
+// in jobs. g.read.repack is held.
 func (c *Copies) repackRead(ctx context.Context, repo format.RowID, top string) error {
 	dir := filepath.Join(top, "r.git")
 	packs, err := packsOf(dir)
@@ -691,7 +712,12 @@ func (c *Copies) repackRead(ctx context.Context, repo format.RowID, top string) 
 			return err
 		}
 	}
-	if err := Run(ctx, Command{GitDir: dir, Args: []string{"pack-refs", "--all"}, ExtraFiles: c.held()}); err != nil {
+	// Not beside a follow, which deletes the locks of refs that it finds.
+	g := c.copyOf(repo)
+	g.read.mu.Lock()
+	err = Run(ctx, Command{GitDir: dir, Args: []string{"pack-refs", "--all"}, ExtraFiles: c.held()})
+	g.read.mu.Unlock()
+	if err != nil {
 		return err
 	}
 	return c.repackDir(ctx, dir, full)
