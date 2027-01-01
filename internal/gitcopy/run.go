@@ -186,7 +186,7 @@ func Run(ctx context.Context, c Command) error {
 // serviceOf is the git program of a command line, without the settings before it.
 func serviceOf(args []string) string {
 	for i := 0; i < len(args); i++ {
-		if args[i] == "-c" {
+		if args[i] == "-c" || args[i] == "--shallow-file" {
 			i++
 		} else {
 			return args[i]

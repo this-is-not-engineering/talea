@@ -6,6 +6,7 @@ package gitcopy
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -13,13 +14,16 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 
 	"github.com/this-is-not-engineering/talea/internal/internalpb"
 )
@@ -27,12 +31,15 @@ import (
 // IsHook says whether git started this program as a hook.
 func IsHook(arg0 string) bool {
 	name := filepath.Base(arg0)
-	return name == "pre-receive" || name == "proc-receive"
+	return name == "pre-receive" || name == "proc-receive" || name == "pack-objects"
 }
 
 // RunHook does the work of the hook arg0 and gives the exit status. msg goes to
 // the person who pushes.
 func RunHook(arg0 string, in io.Reader, out, msg io.Writer) int {
+	if filepath.Base(arg0) == "pack-objects" {
+		return packObjectsHook(os.Args[1:], in, out, msg)
+	}
 	var err error
 	if filepath.Base(arg0) == "pre-receive" {
 		var accepted bool
@@ -51,7 +58,7 @@ func RunHook(arg0 string, in io.Reader, out, msg io.Writer) int {
 }
 
 // callServer makes one call over the socket of the server that started git.
-func callServer(call func(context.Context, internalpb.GitHookServiceClient) error) error {
+func callServer(limit time.Duration, call func(context.Context, internalpb.GitHookServiceClient) error) error {
 	sock := os.Getenv("TAL_SOCK")
 	conn, err := grpc.NewClient("passthrough:///hook", grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithNoProxy(),
 		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(maxHookCall), grpc.MaxCallSendMsgSize(maxHookCall)),
@@ -63,7 +70,7 @@ func callServer(call func(context.Context, internalpb.GitHookServiceClient) erro
 		return err
 	}
 	defer conn.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), hookTime+time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
 	defer cancel()
 	return call(ctx, internalpb.NewGitHookServiceClient(conn))
 }
@@ -97,7 +104,7 @@ func preReceiveHook(in io.Reader, msg io.Writer) (accepted bool, err error) {
 		return false, err
 	}
 	var res *internalpb.PreReceiveResponse
-	if err := callServer(func(ctx context.Context, server internalpb.GitHookServiceClient) (err error) {
+	if err := callServer(hookTime+time.Minute, func(ctx context.Context, server internalpb.GitHookServiceClient) (err error) {
 		res, err = server.PreReceive(ctx, req)
 		return err
 	}); err != nil {
@@ -177,7 +184,7 @@ func procReceiveHook(in io.Reader, out, msg io.Writer) error {
 		req.Commands = append(req.Commands, c)
 	}
 	var res *internalpb.ProcReceiveResponse
-	if err := callServer(func(ctx context.Context, server internalpb.GitHookServiceClient) (err error) {
+	if err := callServer(hookTime+time.Minute, func(ctx context.Context, server internalpb.GitHookServiceClient) (err error) {
 		res, err = server.ProcReceive(ctx, req)
 		return err
 	}); err != nil {
@@ -202,4 +209,54 @@ func procReceiveHook(in io.Reader, out, msg io.Writer) error {
 	w.WriteString("0000")
 	_, err = io.WriteString(out, w.String())
 	return err
+}
+
+// packObjectsHook stands for git pack-objects (uploadpack.packObjectsHook):
+// args are "git" and what follows it, in the pack goes out. The pack comes from
+// the server, or from a git pack-objects that the hook starts itself.
+func packObjectsHook(args []string, in io.Reader, out, msg io.Writer) int {
+	input, err := io.ReadAll(in)
+	if err != nil || len(args) < 2 || args[0] != "git" {
+		fmt.Fprintln(msg, "The request for a pack cannot be read.")
+		return 1
+	}
+	args = args[1:]
+	var wrote, own bool
+	err = callServer(runLimit, func(ctx context.Context, server internalpb.GitHookServiceClient) error {
+		stream, err := server.PackObjects(ctx, &internalpb.PackObjectsRequest{RunId: os.Getenv("TAL_RUN"), Args: args, Input: input})
+		if err != nil {
+			return err
+		}
+		for {
+			res, err := stream.Recv()
+			switch {
+			case err == io.EOF:
+				return nil
+			case err != nil:
+				return err
+			case res.GetRunYourself():
+				own = true
+			default:
+				wrote = true
+				if _, err := out.Write(res.GetData()); err != nil {
+					return err
+				}
+			}
+		}
+	})
+	// Aborted is the server's word for a git that failed. A server that did not
+	// answer at all is no reason to fail the fetch.
+	if err != nil && (wrote || status.Code(err) == codes.Aborted) {
+		fmt.Fprintln(msg, "The server could not make the pack. Try again.")
+		return 1
+	}
+	if err == nil && !own {
+		return 0
+	}
+	cmd := exec.Command("git", args...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = bytes.NewReader(input), out, msg
+	if err := cmd.Run(); err != nil {
+		return 1
+	}
+	return 0
 }

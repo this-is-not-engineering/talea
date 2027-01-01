@@ -294,8 +294,14 @@ func (x *one) fetch(ctx context.Context) (int, []byte, error) {
 	serving, cancel := context.WithCancel(serving)
 	defer cancel()
 	out := &answered{w: x.Out, cancel: cancel}
-	err = Run(serving, Command{Args: uploadArgs(shown, "--stateless-rpc", x.dir), Protocol: x.Protocol,
-		Stdin: bytes.NewReader(body), Stdout: out, Timeout: runLimit})
+	var cache, env []string
+	if command != "ls-refs" {
+		var ended func()
+		cache, env, ended = x.packing(serving, x.repo.Access.ID, x.dir)
+		defer ended()
+	}
+	err = Run(serving, Command{Args: uploadArgs(append(shown, cache...), "--stateless-rpc", x.dir), Protocol: x.Protocol,
+		Env: env, Stdin: bytes.NewReader(body), Stdout: out, Timeout: runLimit})
 	switch {
 	case err == nil:
 		return 0, nil, nil
@@ -389,7 +395,9 @@ func (x *one) session(ctx context.Context) (int, []byte, error) {
 		return body, nil
 	}}
 	out := &answered{w: x.Out, cancel: cancel}
-	err := Run(ctx, Command{Args: uploadArgs(nil, x.dir), Protocol: x.Protocol, Stdin: in, Loose: true,
+	cache, env, ran := x.packing(ctx, x.repo.Access.ID, x.dir)
+	defer ran()
+	err := Run(ctx, Command{Args: uploadArgs(cache, x.dir), Protocol: x.Protocol, Env: env, Stdin: in, Loose: true,
 		Stdout: out, Timeout: runLimit})
 	mu.Lock()
 	no := refused

@@ -67,7 +67,7 @@ func TestHookCallsTakeLargePushes(t *testing.T) {
 	})
 }
 
-// There is no pack cache yet, and a hook without a run gets nothing.
+// A hook without a run gets nothing.
 func TestHookService(t *testing.T) {
 	eachServed(t, func(t *testing.T, e *served) {
 		e.must(e.c.Hooks())
@@ -77,7 +77,7 @@ func TestHookService(t *testing.T) {
 		server := internalpb.NewGitHookServiceClient(conn)
 		stream, err := server.PackObjects(context.Background(), &internalpb.PackObjectsRequest{})
 		e.must(err)
-		if _, err := stream.Recv(); status.Code(err) != codes.Unimplemented {
+		if _, err := stream.Recv(); status.Code(err) != codes.NotFound {
 			t.Error("PackObjects:", err)
 		}
 		if _, err := server.PreReceive(bg, &internalpb.PreReceiveRequest{RunId: "x"}); status.Code(err) != codes.NotFound {

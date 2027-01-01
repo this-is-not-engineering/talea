@@ -686,6 +686,8 @@ func (c *Copies) removalSwap(ctx context.Context, id, repo format.RowID) error {
 	if err := c.earlierRuns(ctx, repo); err != nil {
 		return busy("%w", err)
 	}
+	// A run that began before may have made a pack under the new number.
+	c.packs.forget(repo)
 	return c.with(ctx, repo, func(ctx context.Context, g *gitCopy) error {
 		ctx = context.WithValue(ctx, heldKey{}, true)
 		epoch, err := c.Store.Epoch(ctx, repo, c.Server)
@@ -732,8 +734,9 @@ func (c *Copies) removalSwap(ctx context.Context, id, repo format.RowID) error {
 }
 
 // removalDropDirs is the step "purge": it deletes the old git directories of one
-// repository.
+// repository, and its packs in the cache.
 func (c *Copies) removalDropDirs(ctx context.Context, repo format.RowID) error {
+	c.packs.forget(repo) // packs of the old history
 	release, err := c.Maintenance(ctx, repo)
 	if err != nil {
 		return err

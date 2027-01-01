@@ -495,7 +495,7 @@ An access token of the identity provider has no row (`access.md`). For it, `Call
 | `MoveRef` | 15 s | The same |
 | `PreReceive` | 10 min | Never. The push fails and the person pushes again. |
 | `ProcReceive` | 10 min | Never |
-| `PackObjects` | that of the run | Never. The hook runs git itself. |
+| `PackObjects` | that of the run | Never. The hook runs git itself, but not when the server says that git failed. |
 
 - A refusal such as `conflict` is a normal answer and is never repeated.
 - "Not home" is the gRPC code `FAILED_PRECONDITION`. A connection fault is `UNAVAILABLE`. Only these two are tried again. After the last try the caller gets `unavailable` with `retry: true`.
@@ -565,11 +565,11 @@ CI is the case that matters: many jobs fetch the same commit at the same moment,
 
 Git has a setting for this, `uploadpack.packObjectsHook`: a program that runs in place of `git pack-objects`. Ours is again a link to `tal`. It sends its arguments and its input to `PackObjects`.
 
-1. If the arguments contain neither `--shallow` nor `--filter=…` `[P]`, answer `run_yourself`. The hook then replaces itself with `git pack-objects`.
+1. If the arguments contain neither `--shallow` nor `--filter=…` `[P]`, answer `run_yourself`. The hook then starts `git pack-objects` itself.
 2. The key is the SHA-256 of the repository id, the removal number, the arguments, and the input. The input names every wanted id and every id that the client has. So two requests share an entry only when they are equal.
-3. If the key is new, start `git pack-objects`, with the settings of all programs, **as a child of the server**, write its output to `cache/packs/<key>`, and give the bytes to all who wait, as they come.
-4. If the key is known, read the file from the start, and follow it while it grows.
-5. An entry lives for 5 minutes after it is complete. If git fails, everybody gets the error and the entry goes. The cache takes at most a tenth of the disk. When there is no room, the answer is `run_yourself`. So a full disk makes fetches slower and does not stop them.
+3. If the key is new, start `git pack-objects`, with the settings of all programs, **as a child of the server**, write its output to `cache/packs/<key>`, and give the file to all who wait, when git has ended. No byte goes out before: `git pack-objects` does not promise the same bytes twice, so who has a part could not get the rest from its own git. Until then `git upload-pack` sends its keepalives.
+4. If the key is known, wait for its git as in 3, or read the complete file.
+5. An entry lives for 5 minutes after it is complete. If git fails, everybody gets the error and the entry goes. The cache takes at most a tenth of the disk. When there is no room, before a pack or in the middle of one, the answer is `run_yourself`. So a full cache makes fetches slower and does not stop them.
 
 A pack may hold a tag that was deleted less than 5 minutes ago, because git adds tags by itself (`--include-tag`). That is accepted. A removal changes the key.
 
@@ -584,7 +584,18 @@ The arguments are compared with the list that git 2.43 and the newest git really
 | 6 real `git clone --depth 1` | 17.0 s | 4.5 s |
 | 4 full clones (333 MB) | 6.4 s | 16.9 s: **worse** |
 
-The last line is the reason for step 1. For a full clone git sends the existing pack almost unchanged, so the cache adds only copying. The cache must live in the server and not in the hook: when the first client leaves, its processes are killed, and the others would lose their pack. In the probe the first client left early and the second got the whole pack `[P]`.
+**Measured on the built server (2027-01-01)**, without the cache and with it. The repository: 5,000 source files of the Go tree and 301 commits, 100 files changed in each, 22 MiB packed; a shallow clone gets 14.6 MB. `tal serve` with SQLite, stock `git clone --no-checkout` over HTTPS on the same machine with one token, `git_at_once` raised. Processor time is that of the server and of all its git programs and hooks, from `/proc`. Three rounds, the two builds in turn, on 4 processors that also ran other tests (load 2 to 10), so the wall times are rough.
+
+| Requests | Without cache | With cache |
+|---|---|---|
+| 1 clone with `--depth 1` | 3.8 to 4.0 s of CPU, 3.7 to 4.2 s | the first: 4.2 to 4.4 s of CPU, 3.6 to 4.8 s |
+| the same again | 3.7 to 4.1 s of CPU | 0.1 to 0.2 s of CPU, 0.7 to 0.9 s |
+| 16 at once, same request | 30.9 to 33.4 s of CPU, 13.9 to 18.6 s; **only 8 or 9 of 16 got a pack**, the others "the server is busy" | 7.1 to 7.7 s of CPU, 7.7 to 12.0 s, one pack made; 16, 16 and 15 of 16 |
+| 4 full clones (23 MB) | 2.0 to 2.3 s of CPU, 5.6 to 7.5 s | 2.0 to 2.2 s of CPU, 4.2 to 6.8 s |
+
+The one refusal with the cache comes from the limit of runs: a run that waits for a pack holds its slot, one repository gets 4 of the 8 here, and a run waits 10 seconds for one.
+
+The last line of the first table is the reason for step 1. For a full clone git sends the existing pack almost unchanged, so the cache adds only copying. The cache must live in the server and not in the hook: when the first client leaves, its processes are killed, and the others would lose their pack. In the probe the first client left early and the second got the whole pack `[P]`.
 
 A cached checkout still costs about 0.3 s of processor time. A figure from `proposal.md` is 290 checkouts a second at one large company. At 14 MB each this would be 4 GB a second. No single server sends that. Then read copies are needed.
 
@@ -927,8 +938,12 @@ All on 2026-12-27, on Linux with 4 processors that other work loaded heavily (lo
 
 **Also run once (2026-12-30), by hand, against an S3 service in a cloud that keeps no versions:** upload with the condition, upload in parts with a lowered limit, partial read, a list of 1,010 names, copy, delete and a wrong secret; the removal, backup and restore tests of the store, a base that was lost, and the restore of removals through the commands, all on both databases; a server killed while it sent a snapshot. They passed after the repair for a service without versions. Tests that need faults, counts of requests or older dates did not run there. Against a second service without versions only the single calls ran, before that repair.
 
-**Built (2026-12-31):** homes and leases, the gRPC service and the certificates between servers, `land` and `ref_set` forwarded to the home, git traffic and bundles passed on to it, git copies that follow their home, the steps of a removal on the home of each repository, and `tal db copy`. `tal serve` takes `internal_addr`, and `repo_place` and `server_list` are built. Several servers ran only on one machine, over one PostgreSQL. `tal verify` sees the disk of one server: run it on each. Not built: the pack cache and read copies. `read_copies` is stored, and `copies[]` is empty.
+**Built (2026-12-31):** homes and leases, the gRPC service and the certificates between servers, `land` and `ref_set` forwarded to the home, git traffic and bundles passed on to it, git copies that follow their home, the steps of a removal on the home of each repository, and `tal db copy`. `tal serve` takes `internal_addr`, and `repo_place` and `server_list` are built. Several servers ran only on one machine, over one PostgreSQL. `tal verify` sees the disk of one server: run it on each. Not built: read copies. The pack cache came after it, see below. `read_copies` is stored, and `copies[]` is empty.
 
 What ran for it, on both databases where SQL is involved: kills and pauses of the home around the commits of `land` and `ref_set`, with each move once and no gap; an answer lost after the commit; clones, fetches and pushes over HTTPS and SSH through a server that is not the home, also with the home stopped or killed inside them; six pushes at once through such a server; a proxy of the database that was cut and stalled, with no change of epoch; refusals of a certificate and of a forwarded caller without the right. Three real servers ran for one hour over three repositories, with random kills, pauses and moves: 97 kills, 23 moves, 200 takeovers, the longest 16.3 seconds. No acknowledged `ref_set` or push was lost, and `tal verify` and `git fsck` found nothing. A review ran three servers with the real lease for 7 minutes, with `land` too: nothing was lost or landed twice. Test 19 ran (`tal db copy` for all four pairs of databases, and A, B, C and back), and parts of 6, 7 and 20.
 
 Not checked: two machines, a real partition of the network and clocks that really differ; a suspended machine and a really full disk; more than 1,000 streams on one connection; the speed of a forwarded push over a real network with 64 KiB for each stream; more than 63 unread streams from one server to a home, which stall each other; `tal db copy` over TLS or with a password, and a server that starts during a copy. A copied `data_dir` with the same `server_name` can run `tal db copy` while the original runs.
+
+**Built (2027-01-01):** the pack cache (`internal/gitcopy/packcache.go`): the hook `pack-objects`, `PackObjects` on the socket of the hooks, and `cache/packs`. Fetches over HTTPS and over SSH use it. Beyond the text above: the hook also starts `git pack-objects` itself when the server does not answer the call, but not when the server says that git failed; and a pack from the server comes without git's progress lines, which the call does not carry.
+
+What ran for it, on both databases: test 12, with 16 clones, one `pack-objects`, the first client killed, and a caller without `read`; an unknown argument, a wrong or used run name; a git that fails, for two who wait; the last who waits leaves, and git is stopped; a reader that does not read beside one that does; no room, before a pack and inside one, where nothing is sent and the caller runs git itself; expiry, with 100 ms for the 5 minutes; a removal while one entry is made and another is complete. The argument lists of the installed git 2.43.0 for shallow, `blob:none`, `blob:limit`, `tree:0` and full clones are read in a test. A script in place of git stands for a slow and a failing one. The measure is the three rounds told above, taken when the server still sent a pack while git wrote it. A review repeated it with the code as it is now, on an idle machine and a similar repository: a first clone took 2.0 to 2.1 s with the cache and 1.5 to 1.6 s without it, and 16 at once took 3.9 to 4.2 s of CPU with it and 22 s without it, all 16 served both times. Another measured, on a repository of 5,000 files, 301 commits and 20 MiB whose changes only append lines: one shallow clone 0.2 to 0.3 s without the cache, and 16 clones 2.1 s without it and 2.4 to 2.7 s with it, so no gain there. Not checked: any newer git; a file system that is really full, with a test that stays, since the tests lower the limit of the cache instead (the step "fill the disk" of test 12 ran in this way; a 4 MB `tmpfs` that filled in the middle of a pack was tried once, and the clone worked); a clone through another server with the cache. Tried by hand in a review, with no test that stays: SSH, a lost home while a pack is made, and a repack or a push beside an entry.

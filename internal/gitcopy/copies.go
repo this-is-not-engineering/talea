@@ -59,6 +59,7 @@ type Copies struct {
 	touched map[format.RowID]time.Time // when a token was last noted as used
 	blocked map[string]time.Time       // who has used up unknown_ids_per_day, and until when
 	push    receiver                   // receive.go
+	packs   packCache                  // packcache.go
 	bases   sync.Mutex                 // held while a base is made or old ones are deleted
 }
 
