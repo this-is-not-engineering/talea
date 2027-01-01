@@ -90,7 +90,7 @@ func TestPublicKeys(t *testing.T) {
 		s, _ := line(t, &k.PublicKey)
 		return s
 	}
-	cert := &ssh.Certificate{Key: edKey, CertType: ssh.UserCert, ValidBefore: ssh.CertTimeInfinity}
+	cert := &ssh.Certificate{Key: edKey, CertType: ssh.UserCert, ValidPrincipals: []string{"ana"}, ValidBefore: ssh.CertTimeInfinity}
 	signer, err := ssh.NewSignerFromSigner(ed25519.NewKeyFromSeed(make([]byte, 32)))
 	if err != nil {
 		t.Fatal(err)
