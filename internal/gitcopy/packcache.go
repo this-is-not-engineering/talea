@@ -57,14 +57,14 @@ type packRun struct {
 	dir  string
 }
 
-// packEntry is one pack, complete or growing. The mutex of the cache guards it.
+// packEntry is one pack, complete or being made. The mutex of the cache guards it.
 type packEntry struct {
 	key     [32]byte
 	repo    format.RowID
 	path    string
 	file    *os.File
 	stop    context.CancelFunc // of its git
-	changed chan struct{}      // closed, and made anew, when size or done changes
+	changed chan struct{}      // closed, and made anew, when noRoom or done may have changed
 	size    int64
 	waiters int
 	done    bool
@@ -172,39 +172,43 @@ func (s hookService) PackObjects(in *internalpb.PackObjectsRequest, stream grpc.
 	}
 	defer f.Close()
 	defer p.leave(e)
-	// A slow reader holds up nobody: each reads the file for itself.
-	buf := make([]byte, packPiece)
-	var sent int64
+	// Nothing goes out before the pack is complete: git pack-objects does not
+	// make the same bytes twice, so who has got a part cannot make the rest.
 	for {
 		p.mu.Lock()
-		size, done, failed, noRoom, changed := e.size, e.done, e.err, e.noRoom, e.changed
+		done, noRoom, changed := e.done, e.noRoom, e.changed
 		p.mu.Unlock()
-		switch {
-		case noRoom && sent == 0:
+		if noRoom {
 			return own()
-		case noRoom || failed != nil:
-			return status.Error(codes.Aborted, "the pack could not be made")
-		case sent < size:
-			n, err := f.ReadAt(buf[:min(size-sent, packPiece)], sent)
-			if n == 0 {
-				return status.Error(codes.Aborted, err.Error())
-			}
-			if err := stream.Send(&internalpb.PackObjectsResponse{Part: &internalpb.PackObjectsResponse_Data{Data: buf[:n]}}); err != nil {
-				return err
-			}
-			sent += int64(n)
-		case done:
-			return nil
-		default:
-			select {
-			case <-changed:
-			case <-stream.Context().Done():
-				return status.FromContextError(stream.Context().Err()).Err()
-			case <-run.ctx.Done():
-				return status.Error(codes.Aborted, "the run has ended")
-			}
+		}
+		if done {
+			break
+		}
+		select {
+		case <-changed:
+		case <-stream.Context().Done():
+			return status.FromContextError(stream.Context().Err()).Err()
+		case <-run.ctx.Done():
+			return status.Error(codes.Aborted, "the run has ended")
 		}
 	}
+	// A done entry does not change. A slow reader holds up nobody: each reads
+	// the file for itself.
+	if e.err != nil {
+		return status.Error(codes.Aborted, "the pack could not be made")
+	}
+	buf := make([]byte, packPiece)
+	for sent := int64(0); sent < e.size; {
+		n, err := f.ReadAt(buf[:min(e.size-sent, packPiece)], sent)
+		if n == 0 {
+			return status.Error(codes.Aborted, err.Error())
+		}
+		if err := stream.Send(&internalpb.PackObjectsResponse{Part: &internalpb.PackObjectsResponse_Data{Data: buf[:n]}}); err != nil {
+			return err
+		}
+		sent += int64(n)
+	}
+	return nil
 }
 
 // joinPack gives the entry of key and the caller's own handle on its file. It
@@ -303,12 +307,12 @@ func (w packWriter) Write(b []byte) (int, error) {
 	wrote, err := e.file.WriteAt(b, at)
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if e.dropped { // drop has given back what the readers could see, not this
+	if e.dropped { // drop has given back e.size, not this
 		p.used -= n
 		return 0, errNoRoom
 	}
 	p.used -= n - int64(wrote)
-	e.size += int64(wrote) // only now may the readers read it
+	e.size += int64(wrote)
 	e.noRoom = err != nil
 	e.wake()
 	return wrote, err

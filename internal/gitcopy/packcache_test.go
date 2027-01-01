@@ -371,16 +371,33 @@ func TestPackObjectsCall(t *testing.T) {
 		}
 		p.c.packs.forget(p.repo)
 
-		// No room in the middle of a pack: who has got a part gets an error.
+		// No room in the middle of a pack: no part of it was sent, so who
+		// asked runs git itself.
 		p.c.packs.room = 1000
 		p.flag("hold", true)
 		stream, _ = p.call(bg, shallowList...)
-		if res, err := stream.Recv(); err != nil || string(res.GetData()) != "0123456789" {
-			t.Fatal("the first part:", res, err)
+		first := make(chan *internalpb.PackObjectsResponse, 1)
+		go func() {
+			res, _ := stream.Recv()
+			first <- res
+		}()
+		p.until("git has written a part", func() bool {
+			c := &p.c.packs
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			return c.used == 10
+		})
+		select {
+		case res := <-first:
+			t.Fatal("a part of a pack that may not fit:", res)
+		case <-time.After(time.Second):
 		}
 		p.flag("hold", false)
-		if _, _, err := drain(stream); status.Code(err) != codes.Aborted {
-			t.Error("no room within a pack:", err)
+		if res := <-first; !res.GetRunYourself() {
+			t.Fatal("no room within a pack:", res)
+		}
+		if n, _, err := drain(stream); err != nil || n != 0 {
+			t.Error("after it:", n, err)
 		}
 		p.until("the entry goes", func() bool { n, _ := p.entries(); return n == 0 })
 		if p.files() != 0 || p.c.packs.used != 0 {
@@ -388,7 +405,7 @@ func TestPackObjectsCall(t *testing.T) {
 		}
 		p.flag("fake", false)
 
-		// Who has got nothing yet runs git itself: the clone works.
+		// No room for any byte: the clone works.
 		p.c.packs.room = 1
 		before := len(p.made())
 		p.ok(p.clone(p.url("ana/app")))
