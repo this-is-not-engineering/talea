@@ -188,7 +188,10 @@ func (c *Copies) dropForeign(ctx context.Context, repo format.RowID) error {
 	epoch, err := c.Store.Epoch(ctx, repo, c.Server)
 	if errors.Is(err, store.ErrNotHome) {
 		g.set("", 0)
-		g.head = ""
+		// ready does not wait for mu: it may have given the directory since.
+		if g.used() {
+			return nil
+		}
 		return os.RemoveAll(filepath.Join(c.DataDir, "git", repo.String()))
 	}
 	if err != nil {
@@ -197,6 +200,9 @@ func (c *Copies) dropForeign(ctx context.Context, repo format.RowID) error {
 	// An epoch that rose by two takes the open directory too.
 	if _, open := g.opened(); open != epoch {
 		g.set("", 0)
+		if g.used() {
+			return nil
+		}
 	}
 	paths, err := c.foreign(repo, epoch)
 	for _, path := range paths {

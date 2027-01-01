@@ -65,11 +65,11 @@ type Copies struct {
 // gitCopy is what this process knows of one copy.
 type gitCopy struct {
 	mu   sync.Mutex // the mutex of the repository in events.md
-	head string     // what HEAD was last set to
+	head string     // what HEAD was last set to; written under mu and at
 
 	maint chan struct{} // the maintenance lock: holds one (maintain.go)
 
-	at    sync.Mutex // guards the four below; a writer of objects does not wait for mu
+	at    sync.Mutex // guards head and the four below; a writer of objects does not wait for mu
 	dir   string     // the git directory; "" while not open
 	epoch int64
 	runs  *sync.WaitGroup  // of Reading
@@ -86,7 +86,7 @@ func (g *gitCopy) opened() (dir string, epoch int64) {
 func (g *gitCopy) set(dir string, epoch int64) {
 	g.at.Lock()
 	defer g.at.Unlock()
-	g.dir, g.epoch = dir, epoch
+	g.dir, g.epoch, g.head = dir, epoch, ""
 	if dir != "" {
 		g.lost = false
 	}
@@ -389,7 +389,6 @@ func (c *Copies) open(ctx context.Context, g *gitCopy, repo format.RowID) error 
 	c.drop(filepath.Dir(final), epoch)
 	// Set what differs by now and show the events that waited.
 	dir := filepath.Join(final, "r.git")
-	g.head = ""
 	if _, err := c.repair(ctx, dir, epoch, repo); err != nil {
 		return err
 	}
@@ -674,7 +673,9 @@ func (c *Copies) setHead(ctx context.Context, g *gitCopy, branch string) error {
 	}
 	err := Run(ctx, Command{GitDir: dir, Args: []string{"symbolic-ref", "HEAD", branch}, ExtraFiles: c.held()})
 	if err == nil {
+		g.at.Lock()
 		g.head = branch
+		g.at.Unlock()
 	}
 	return err
 }

@@ -712,7 +712,6 @@ func (c *Copies) removalSwap(ctx context.Context, id, repo format.RowID) error {
 			return err
 		}
 		g.set("", 0)
-		g.head = ""
 		// Moved aside, not deleted: a land may write into it now. The purge
 		// deletes it.
 		final, aside := c.path(repo, epoch), c.path(repo, epoch)+".old"
