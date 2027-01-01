@@ -488,7 +488,7 @@ To drop an old backup, delete its directory. A backup must end within 14 days, o
 2. Copy missing files to `contents/` and `removals/`. Never delete one there.
 3. SQLite: copy to a temporary name, `fsync`, rename. PostgreSQL: `pg_restore --single-transaction --exit-on-error` into an empty database.
 4. Do what `tal db restored` does (`servers.md`), and set `lease_until = 0` in `jobs`.
-5. Run `tal verify`. Start the server only if it passes. A missing file is not a fault if a removal of `removals/` that goes on by itself names it as a target, or made it for a target and no changeset has it, or if a removal runs again in its pool. The command prints how many it left out for the second reason (`removal.md`).
+5. Run `tal verify`. Start the server only if it passes. A missing file is not a fault in a pool in which a removal of `removals/` has not ended. A damaged file is one. The command prints how many missing files of how many pools it left out (`removal.md`).
 
 ## How large, how fast
 

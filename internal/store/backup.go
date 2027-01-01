@@ -411,18 +411,7 @@ func (s *Store) verifyRestored(ctx context.Context, report func(Fault)) (Summary
 	if err != nil {
 		return Summary{}, err
 	}
-	older, err := s.beforeSome(ctx, records)
-	if err != nil {
-		return Summary{}, err
-	}
-	again := map[format.RowID]bool{} // the pools in which a removal runs again
-	type file struct {
-		pool format.RowID
-		id   format.ID
-	}
-	// What a removal that goes on by itself replaces, and what it makes of that:
-	// its purge wipes both, the second only where no changeset has it.
-	replaced, made := map[file]bool{}, map[file]bool{}
+	heals := map[format.RowID]bool{} // the pools in which a removal has not ended
 	for _, f := range records {
 		// Also one that goes on by itself: a backup made during it names files that
 		// its purge deleted afterwards.
@@ -437,68 +426,26 @@ func (s *Store) verifyRestored(ctx context.Context, report func(Fault)) (Summary
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return Summary{}, err
 		}
-		runs, err := s.runsAgain(ctx, f.RemovalID, older)
-		if err != nil {
-			return Summary{}, err
-		}
-		targets := slices.Clone(f.Targets)
-		if !runs {
-			// The rows also have what was found after the record was written.
-			rows, err := removalTargets(ctx, s.db.Read, f.RemovalID)
-			if err != nil {
-				return Summary{}, err
-			}
-			for _, t := range rows {
-				targets = append(targets, fileTarget{Kind: t.kind, ID: slices.Clone(t.id[:]), Replacement: t.replacement})
-			}
-		}
-		// f.Pool can be half made.
-		for _, pool := range []format.RowID{pool, f.Pool} {
-			if runs {
-				again[pool] = true
-				continue
-			}
-			for _, t := range targets {
-				if t.Kind == "content" || t.Kind == "lfs" {
-					replaced[file{pool, format.ID(t.ID)}] = true
-				}
-				if t.Kind == "content" && len(t.Replacement) == len(format.ID{}) {
-					made[file{pool, format.ID(t.Replacement)}] = true
-				}
-			}
-		}
+		heals[pool], heals[f.Pool] = true, true // f.Pool can be half made
 	}
-	excused, left, pools := 0, 0, map[format.RowID]bool{}
+	left, pools := 0, map[format.RowID]bool{}
 	sum, err := s.Verify(ctx, false, func(f Fault) {
 		var pool format.RowID
 		var id format.ID
-		if f.Rule == "content_bytes" && pool.UnmarshalText([]byte(f.Object[0])) == nil &&
-			id.UnmarshalText([]byte(f.Object[1])) == nil && (again[pool] || replaced[file{pool, id}] ||
-			made[file{pool, id}] && !s.inHistory(ctx, pool, id)) {
+		if f.Rule == "content_bytes" && pool.UnmarshalText([]byte(f.Object[0])) == nil && heals[pool] &&
+			id.UnmarshalText([]byte(f.Object[1])) == nil {
 			// A damaged file stays a fault.
 			if lost, _, err := s.lostContent(ctx, pool, id); err == nil && lost {
-				excused++
-				// No record says which of these the removal wiped.
-				if again[pool] {
-					left++
-					pools[pool] = true
-				}
+				left++
+				pools[pool] = true
 				return
 			}
 		}
 		report(f)
 	})
-	sum.Faults -= excused
+	sum.Faults -= left
 	sum.LeftOut, sum.LeftOutPools = left, len(pools)
 	return sum, err
-}
-
-// inHistory also says yes when it cannot tell: the fault stays.
-func (s *Store) inHistory(ctx context.Context, pool format.RowID, id format.ID) bool {
-	var n int
-	err := s.db.Read.QueryRowContext(ctx, `SELECT count(*) FROM changeset_files WHERE pool_id=$1 AND content_id=$2`,
-		pool[:], id[:]).Scan(&n)
-	return err != nil || n > 0
 }
 
 // emptyTarget refuses a target that has a database. An old -wal beside a new

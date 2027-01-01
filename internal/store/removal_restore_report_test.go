@@ -2,6 +2,7 @@ package store
 
 import (
 	"crypto/sha256"
+	"fmt"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -12,20 +13,20 @@ import (
 )
 
 // loseFile deletes the file of a text in every pool, as an accident does.
-func loseFile(t *testing.T, s *Store, text string) {
+func loseFile(t *testing.T, s *Store, text string) (names []string) {
 	t.Helper()
 	id := sha256.Sum256([]byte(text))
-	n := 0
 	must(t, s.objects().List(ctx, "contents/", func(object string, _ int64, _ time.Time) error {
 		if c, ok := fileContent(object); ok && c.ID == id {
-			n++
+			names = append(names, object)
 			return s.objects().Delete(ctx, object, true)
 		}
 		return nil
 	}))
-	if n == 0 {
+	if len(names) == 0 {
 		t.Fatal("no file of", text)
 	}
+	return names
 }
 
 // warnings gives those of all removals of the ids that still have a plan.
@@ -49,8 +50,8 @@ func runAgain(t *testing.T, s *Store, repo, id format.RowID) {
 	ended(t, s, repo, id)
 }
 
-// A file that no removal had to do with is lost. Beside a removal that goes on
-// by itself tal restore reports it. Where one runs again it counts it.
+// A file that no removal had to do with is lost. Beside a removal that has not
+// ended tal restore counts it. A damaged one stays a fault.
 func TestRestoreTellsOfLostFile(t *testing.T) {
 	quick(t)
 	for _, how := range []string{"runs again", "goes on by itself"} {
@@ -82,17 +83,23 @@ func TestRestoreTellsOfLostFile(t *testing.T) {
 					must(t, s.RemovalSwitch(ctx, id, nil))
 					ended(t, s, repo, id)
 				}
-				loseFile(t, s, "nobody has this later")
+				lost := loseFile(t, s, "nobody has this later")
 				var rules []string
 				sum, err := Restore(ctx, target(t, s, dsn), t.TempDir(), s.bucket, backup, func(f Fault) { rules = append(rules, f.Rule) })
 				must(t, err)
-				want, left, pools := []string{"content_bytes"}, 0, 0
-				if how == "runs again" {
-					// The masked file and the lost one.
-					want, left, pools = nil, 2, 1
-				}
-				if !slices.Equal(rules, want) || sum.Faults != len(want) || sum.LeftOut != left || sum.LeftOutPools != pools {
+				// The masked file and the lost one.
+				if len(rules) != 0 || sum.Faults != 0 || sum.LeftOut != 2 || sum.LeftOutPools != 1 {
 					t.Errorf("faults %v (%d), left out %d of %d pools", rules, sum.Faults, sum.LeftOut, sum.LeftOutPools)
+				}
+
+				for _, name := range lost {
+					must(t, putBytes(ctx, t, s.objects(), name, "wrong"))
+				}
+				rules = nil
+				sum, err = Restore(ctx, target(t, s, dsn), t.TempDir(), s.bucket, backup, func(f Fault) { rules = append(rules, f.Rule) })
+				must(t, err)
+				if !slices.Equal(rules, []string{"content_bytes"}) || sum.Faults != 1 || sum.LeftOut != 1 {
+					t.Errorf("damaged: faults %v (%d), left out %d", rules, sum.Faults, sum.LeftOut)
 				}
 			})
 		})
@@ -157,12 +164,17 @@ func TestRestoreDoesNotWarnOfATokenOfTheRecord(t *testing.T) {
 
 // A backup made after the rewrite, before the purge, names files that the purge
 // wipes and that the record does not: the masked form of an unused upload, and
-// after the switch a version of an erased path that came after the record. The
-// masked form that history holds is not excused.
+// after the switch a version of an erased path that came after the record. All
+// are counted, also a masked file of history that is lost by accident.
 func TestRestoreBesideALaterWipe(t *testing.T) {
 	quick(t)
-	for _, at := range []string{"copies", "open", "purge", "purge, a masked file is lost"} {
-		t.Run(at, func(t *testing.T) {
+	for _, c := range []struct {
+		at   string
+		lose bool // the masked file of history, after the removal
+		left int
+	}{{"copies", false, 4}, {"copies", true, 5}, {"open", false, 5}, {"purge", false, 5}, {"purge", true, 6}} {
+		at := c.at
+		t.Run(fmt.Sprint(at, " lost=", c.lose), func(t *testing.T) {
 			eachBackup(t, func(t *testing.T, s *Store, dsn string) {
 				inBucket(t, s)
 				repo := appRepo(t, s)
@@ -179,18 +191,21 @@ func TestRestoreBesideALaterWipe(t *testing.T) {
 				must(t, s.RemovalRewrite(ctx, id))
 				must(t, s.RemovalWriteFile(ctx, id))
 				var backup string
+				var masked string
 				save := func() {
 					backup, err = s.Backup(ctx, dsn, filepath.Join(t.TempDir(), "backups"))
 					must(t, err)
 				}
 				if at == "copies" {
+					masked = one[string](t, s, `SELECT c.file_name FROM removal_targets t JOIN changeset_files f
+						ON f.pool_id=t.pool_id AND f.content_id=t.target_id JOIN contents c
+						ON c.pool_id=t.pool_id AND c.content_id=t.replacement WHERE t.kind='content' AND f.path=$1 LIMIT 1`, []byte("a"))
 					save()
 				} else {
 					next := commit(t, s, repo, "two", map[string]string{".env": "late"}, head)
 					move(t, s, repo, main_, next)
 				}
 				must(t, s.RemovalSwitch(ctx, id, nil))
-				var masked string
 				if at != "copies" {
 					st, err := s.RemovalStateOf(ctx, id)
 					must(t, err)
@@ -214,16 +229,14 @@ func TestRestoreBesideALaterWipe(t *testing.T) {
 				} else {
 					must(t, s.RemovalPurge(ctx, id))
 				}
-				want := 0
-				if at == "purge, a masked file is lost" {
+				if c.lose {
 					must(t, s.deleteFile(ctx, poolID(t, s, repo), masked, true))
-					want = 1
 				}
 				var faults []Fault
 				sum, err := Restore(ctx, target(t, s, dsn), t.TempDir(), s.bucket, backup, func(f Fault) { faults = append(faults, f) })
 				must(t, err)
-				if sum.Faults != want || len(faults) != want {
-					t.Errorf("faults %v (%d), want %d", faults, sum.Faults, want)
+				if len(faults) != 0 || sum.Faults != 0 || sum.LeftOut != c.left || sum.LeftOutPools != 1 {
+					t.Errorf("faults %v (%d), left out %d of %d pools, want %d", faults, sum.Faults, sum.LeftOut, sum.LeftOutPools, c.left)
 				}
 			})
 		})

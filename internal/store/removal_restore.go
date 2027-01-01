@@ -56,9 +56,15 @@ func (s *Store) RemovalRestore(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	older, err := s.beforeSome(ctx, files)
-	if err != nil {
-		return err
+	// A removal that runs again by this: the database is from before what it
+	// wiped, which an earlier one in copies or hold still reads.
+	older := false
+	for _, f := range files {
+		again, err := s.runsAgain(ctx, f.RemovalID, false)
+		if err != nil {
+			return err
+		}
+		older = older || again
 	}
 	again := map[format.RowID][]RemovalRecord{} // by the pool in which they run
 	for _, f := range files {
@@ -86,21 +92,6 @@ func (s *Store) RemovalRestore(ctx context.Context) error {
 		}
 	}
 	return nil
-}
-
-// beforeSome tells whether a removal runs again by what its own row says: the
-// database is from before what it wiped, which an earlier one in copies or hold
-// still reads.
-func (s *Store) beforeSome(ctx context.Context, files []RemovalRecord) (bool, error) {
-	older := false
-	for _, f := range files {
-		again, err := s.runsAgain(ctx, f.RemovalID, false)
-		if err != nil {
-			return false, err
-		}
-		older = older || again
-	}
-	return older, nil
 }
 
 // runsAgain tells whether the database is from before the removal: else it goes

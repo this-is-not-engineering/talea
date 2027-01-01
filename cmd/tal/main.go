@@ -333,7 +333,7 @@ func local(ctx context.Context, name string, args []string) error {
 		}
 		sum, err := store.Restore(ctx, cfg.DSN(), cfg.DataDir, bucket, c.arg(0), printFault)
 		if err == nil && sum.LeftOut > 0 {
-			fmt.Fprintf(os.Stderr, "%d lost files of %d pools are left out: a removal runs there again at the start of the server and erases those for which no bytes are left.\n", sum.LeftOut, sum.LeftOutPools)
+			fmt.Fprintf(os.Stderr, "%d lost files of %d pools are not counted as faults, because a removal has not ended there; run \"tal verify\" when it has ended: a file it reports then was lost. A removal that runs again erases those for which no bytes are left.\n", sum.LeftOut, sum.LeftOutPools)
 		}
 		return verified(sum, err)
 	case "db restored":

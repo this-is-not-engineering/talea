@@ -530,7 +530,10 @@ func restoreRemovals(t *testing.T, dsn string, fake *taltest.S3) {
 		inFake()
 		parts = parts[:1] // the records are in the bucket
 	}
-	ok(t, nil, "restore", "--config", f.in.config, backup)
+	_, errs, code := tal(t, nil, "", "", "restore", "--config", f.in.config, backup)
+	if code != 0 || fake != nil && !strings.Contains(errs, "not counted as faults") {
+		t.Fatalf("restore: exit %d\n%s", code, errs)
+	}
 	for _, part := range parts {
 		must(t, filepath.WalkDir(filepath.Join(old, part), func(path string, d fs.DirEntry, err error) error {
 			if err != nil || d.IsDir() {
