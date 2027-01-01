@@ -169,6 +169,13 @@ func (c *Copies) removalRun(ctx context.Context, id format.RowID) error {
 					break
 				}
 			}
+			// A read copy of a live server still holds the old history: its server
+			// drops it at its next round (readcopy.go).
+			if n, err := c.Store.StaleReadCopies(ctx, id); err != nil {
+				return err
+			} else if n > 0 {
+				return errSteps
+			}
 			// The new base has its row now; the old one has none.
 			c.dropBases(ctx)
 			return c.Store.RemovalPurge(ctx, id)

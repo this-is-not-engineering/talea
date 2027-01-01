@@ -213,10 +213,24 @@ func (c *Copies) Repack(ctx context.Context, j *store.Job) (time.Duration, error
 	}); err != nil {
 		return 0, err
 	}
+	if err := c.repackDir(ctx, dir, full); err != nil {
+		return 0, err
+	}
+	if full {
+		if err := c.Store.SnapshotDue(ctx, j.Repo); err != nil {
+			return 0, err
+		}
+	}
+	return repackEvery, nil
+}
+
+// repackDir repacks the copy at dir; full is the repack that prunes. The caller
+// lets no other repack run on it.
+func (c *Copies) repackDir(ctx context.Context, dir string, full bool) error {
 	// What a killed repack left. Only a repack writes these, and this one has the lock.
 	for _, name := range []string{"objects/info/commit-graph.lock", "objects/pack/multi-pack-index.lock"} {
 		if err := os.Remove(filepath.Join(dir, name)); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return 0, unavailable(err)
+			return unavailable(err)
 		}
 	}
 	// -l keeps the objects of the base of a pool out of a fork.
@@ -227,26 +241,23 @@ func (c *Copies) Repack(ctx context.Context, j *store.Job) (time.Duration, error
 	threads := "pack.threads=" + strconv.Itoa(max(1, runtime.NumCPU()/2))
 	args := append([]string{"-c", threads, "repack", "-d", "-l", "-q"}, how...)
 	if err := c.maintain(ctx, dir, append(args, "--write-midx", "--write-bitmap-index")...); err != nil {
-		return 0, err
+		return err
 	}
 	if full {
 		if err := c.maintain(ctx, dir, "commit-graph", "write", "--reachable", "--no-progress"); err != nil {
-			return 0, err
+			return err
 		}
 		marker := filepath.Join(filepath.Dir(dir), lastFull)
 		// The time of the end: what the repack wrote itself is not new next week.
 		now := time.Now()
 		if err := errors.Join(os.WriteFile(marker, nil, 0o600), os.Chtimes(marker, now, now)); err != nil {
-			return 0, unavailable(err)
-		}
-		if err := c.Store.SnapshotDue(ctx, j.Repo); err != nil {
-			return 0, err
+			return unavailable(err)
 		}
 	}
 	if err := dropTemporary(dir); err != nil {
-		return 0, unavailable(err)
+		return unavailable(err)
 	}
-	return repackEvery, nil
+	return nil
 }
 
 // maintain runs one program of a repack. It inherits the lock of data_dir,

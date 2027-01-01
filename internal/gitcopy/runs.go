@@ -6,6 +6,7 @@ package gitcopy
 import (
 	"context"
 	"errors"
+	"io"
 	"io/fs"
 	"maps"
 	"math"
@@ -54,6 +55,90 @@ func (c *Copies) running(ctx context.Context, repo format.RowID, push bool) (con
 	})
 }
 
+// readRun is a fetch from a read copy, which began with this removal number.
+type readRun struct {
+	no   int64
+	stop context.CancelCauseFunc
+}
+
+// readRunning registers a fetch from the read copy of repo. Its context ends
+// with ErrBlocked, which cuts the client, when the copy may not be sent any
+// more: a removal gave the repository a new number, or the lease was lost.
+func (c *Copies) readRunning(ctx context.Context, repo format.RowID) (context.Context, func(), error) {
+	no, err := c.Store.RemovalNo(ctx, repo)
+	if err != nil {
+		return ctx, nil, err
+	}
+	g := c.copyOf(repo)
+	ctx, stop := context.WithCancelCause(ctx)
+	run := &readRun{no, stop}
+	g.at.Lock()
+	defer g.at.Unlock()
+	if g.reads == nil {
+		g.reads = map[*readRun]bool{}
+	}
+	g.reads[run] = true
+	return ctx, func() {
+		stop(nil)
+		g.at.Lock()
+		defer g.at.Unlock()
+		delete(g.reads, run)
+	}, nil
+}
+
+// stopReads ends the fetches from the read copy that began with another removal
+// number than now, and counts those that are still in the register. No number
+// is -1: with it, all of them end.
+func (g *gitCopy) stopReads(now int64) (left int) {
+	g.at.Lock()
+	defer g.at.Unlock()
+	for run := range g.reads {
+		if run.no != now {
+			run.stop(store.ErrBlocked)
+			left++
+		}
+	}
+	return left
+}
+
+func (c *Copies) stopOldReads(ctx context.Context, repo format.RowID) (left int, err error) {
+	g := c.copyOf(repo)
+	g.at.Lock()
+	none := len(g.reads) == 0
+	g.at.Unlock()
+	if none {
+		return 0, nil
+	}
+	now, err := c.Store.RemovalNo(ctx, repo)
+	if err != nil {
+		return 0, err
+	}
+	return g.stopReads(now), nil
+}
+
+// StopReads ends the fetches from all read copies: the lease was not kept, so a
+// removal may be done without this server.
+func (c *Copies) StopReads() {
+	for _, g := range c.all() {
+		g.stopReads(-1)
+	}
+}
+
+// leasedOut takes nothing more once the lease is not good: also before the timer
+// or the renewal that ends the fetch has run, as after a pause of the process.
+type leasedOut struct {
+	w      io.Writer
+	ctx    context.Context
+	leased func() bool // nil: there is no lease
+}
+
+func (o leasedOut) Write(p []byte) (int, error) {
+	if store.Blocked(o.ctx) || o.leased != nil && !o.leased() {
+		return 0, store.ErrBlocked
+	}
+	return o.w.Write(p)
+}
+
 // end stops the runs of one copy and counts those that are still in the
 // register: the pushes only, or all of them because the home is lost.
 func (g *gitCopy) end(pushesOnly bool) (left int) {
@@ -93,11 +178,13 @@ func (c *Copies) all() map[format.RowID]*gitCopy {
 	return maps.Clone(c.repos)
 }
 
-// StopPushes ends the running pushes: the lease was not renewed in time.
+// StopPushes ends the running pushes, and the fetches from read copies: the
+// lease was not renewed in time.
 func (c *Copies) StopPushes() {
 	for _, g := range c.all() {
 		g.end(true)
 	}
+	c.StopReads()
 }
 
 // Lose ends all runs on a repository whose home this server is no more, and
@@ -192,7 +279,7 @@ func (c *Copies) dropForeign(ctx context.Context, repo format.RowID) error {
 		if g.used() {
 			return nil
 		}
-		return os.RemoveAll(filepath.Join(c.DataDir, "git", repo.String()))
+		return c.dropAllButRead(repo)
 	}
 	if err != nil {
 		return err
@@ -268,4 +355,25 @@ func (c *Copies) HomeJob(work func(context.Context, *store.Job) (time.Duration, 
 		defer done()
 		return work(ctx, j)
 	}
+}
+
+// restDropped runs between the two removals of dropAllButRead. A test sets it.
+var restDropped = func() {}
+
+// dropAllButRead deletes all of git/<repo> but the read copy of this server,
+// which SweepReadCopies looks after.
+func (c *Copies) dropAllButRead(repo format.RowID) error {
+	dir := filepath.Join(c.DataDir, "git", repo.String())
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	for _, e := range entries {
+		if e.Name() != "read" && e.Name() != "read.tmp" {
+			err = errors.Join(err, os.RemoveAll(filepath.Join(dir, e.Name())))
+		}
+	}
+	restDropped()
+	os.Remove(dir) // fails while a read copy is in it, also one made meanwhile
+	return err
 }

@@ -193,7 +193,7 @@ CREATE INDEX homes_by_server ON homes (server_id);
 CREATE TABLE copies (                    -- read copies: git copies outside the home
   repo_id    BYTEA  NOT NULL REFERENCES repos (repo_id) ON DELETE CASCADE,
   server_id  BYTEA  NOT NULL,
-  ready      BIGINT NOT NULL,            -- 1: can serve reads
+  ready      BIGINT NOT NULL,            -- 1: can serve reads; -1: a removal took from it
   created_at BIGINT NOT NULL,
   PRIMARY KEY (repo_id, server_id)
 ) /*sqlite STRICT */;
@@ -222,7 +222,7 @@ In the SQL below, `:now` is `(extract(epoch FROM clock_timestamp()) * 1000000)::
 
 - At start the server inserts its row, with a lease of 15 seconds.
 - Every 5 seconds: `UPDATE servers SET lease_until = :now + 15000000, disk_free = :free WHERE server_id = :me`.
-- The server notes its own monotonic time **before** it sends the update. When 12 seconds have passed since the last update that succeeded, it acts as if it had no lease: `/readyz` fails, git requests get 503, running pushes are stopped, no job starts.
+- The server notes its own monotonic time **before** it sends the update. When 12 seconds have passed since the last update that succeeded, it acts as if it had no lease: `/readyz` fails, git requests get 503, running pushes are stopped, the fetches from its read copies end, no job starts.
 - If the update finds no row, the process ends. Somebody ran `tal db restored`, or removed the server.
 - When the update succeeds again, it goes on. A lease may be renewed after it ran out. If the old lease had ended, the server then reads which homes still name it with the same epoch, and drops the others.
 
@@ -310,7 +310,7 @@ After a claim, the server makes the copy ready. Requests that need it wait up to
 1. Make `git/<repo>/<epoch>.tmp/r.git` with `git init --bare --object-format=sha1 --ref-format=files`; git 2.43 does not know the second option and gets none. For a fork whose pool has a base, fetch the base first if it is not here, and write `objects/info/alternates`. If the pool has none yet, wait for the job `base`.
 2. Choose the source:
    - the directory `git/<repo>/<epoch - 1>/`, if its `removal_no` is right: nobody else was the home in between. This is a restart. Rename it, and go to step 6;
-   - else the read copy on this server, if it has one with the right `removal_no`: rename it;
+   - else the read copy on this server, if it has one with the right `removal_no` that is free within 2 seconds: rename it;
    - else the newest row in `snapshots` with `kind = 'copy'` and the present `removal_no`: download its files into `objects/pack/`, eight at once, and check every hash;
    - else nothing: everything is derived from the rows.
 3. Read all rows of `refs`. For each tip whose git id is not in the copy, walk the parents in the rows until a commit that is in the copy. Derive the git objects of the commits found, oldest first, in packs of at most 10,000 commits, each written with `git index-pack --stdin --fix-thin`. `land`, `ref_set` and the repair in `events.md` use the code of this step too.
@@ -603,15 +603,17 @@ A cached checkout still costs about 0.3 s of processor time. A figure from `prop
 
 `homes.read_copies` says how many further servers keep a copy. The operator sets it with `repo_place`.
 
-**Getting one.** Every 10 seconds a server looks for repositories with fewer live copies than wanted. It locks the row in `repos` with `FOR KEY SHARE`, then the row in `homes`, counts again, and inserts its row in `copies` with `ready = 0`. It opens the copy from the newest snapshot (steps 1 and 2 of "Opening"), follows the home once, and sets `ready = 1`. A row of a server whose lease ended more than 5 minutes ago is deleted.
+**Getting one.** Every 10 seconds a server looks for repositories with fewer live copies than wanted, that are not its own and whose home is live. It locks the row in `repos` with `FOR SHARE`, then the row in `homes` with `FOR NO KEY UPDATE`, counts again, and inserts its row in `copies` with `ready = 0`. The lock on `repos` is not only `KEY SHARE`: the switch of a removal changes that row, and must see the new row of `copies` or be seen. The server opens the copy from the newest snapshot (steps 1 and 2 of "Opening"), follows the home once, and sets `ready = 1`. A copy that cannot be made loses its row and files, and is tried again at a later round. A server takes no further copy while less than a tenth of its disk is free, or while it stops. A row of a server whose lease ended more than 5 minutes ago is deleted.
+
+**Dropping one.** At the same rounds a server deletes the read copies that it may not keep: of a deleted or purged repository, beyond `read_copies` (the newest rows go first, after the fetches that run), of a repository whose home it has become, and with an old removal number. A copy that borrows from a base without a row is made anew: a removal replaced the base, and the copy of a fork that had left the pool gets no new number from it. With a copy goes the base that only it borrowed.
 
 **Following the home.** A copy knows the event number up to which it is current, `applied`, and its removal number. `applied` is in memory only, so after a restart the first fetch follows the home.
 
-1. The reader sends `POST /git/<repo_id>/follow` to the home, with the distinct ids of its own refs.
-2. The home takes the mutex of `syncCopy`, notes `event_shown`, `removal_no` and all refs, and releases it.
+1. The reader sends `POST /git/<repo_id>/follow` to the home, with the distinct ids of its own refs, at most 16 MiB of them. It goes to the port of git traffic, which only a server with its certificate reaches.
+2. The home takes the mutex of `syncCopy`, notes `event_shown`, `removal_no`, and all branches and tags, reads its epoch again, and releases it. With another epoch it refuses: the two numbers would be those of a new home, and the refs its own.
 3. It drops from the reader's list what it does not have. It runs `git pack-objects --revs --thin --stdout --delta-base-offset` with the new tips and, with `^` before each, the rest of the list.
-4. It answers with the number, the refs, and the pack.
-5. The reader runs `git index-pack --stdin --fix-thin`, then `git update-ref --stdin` for the refs that differ, and sets `applied`. It does not use `--strict`: an import may have old commits that this option refuses, and the home has checked them.
+4. It answers with the number, the refs, and the pack. The reader takes at most 64 MiB of refs and a pack of at most 16 GiB.
+5. The reader runs `git index-pack --stdin --fix-thin`, then `git update-ref --stdin` for the refs that differ, and sets `applied`. `index-pack` writes into a directory of the follow. The files then move into the copy under a name that no pack had: a repack that runs deletes the packs that were there when it began, and one of them can have the same content. A pack that is not taken in whole leaves no file; one stays if the refs then fail. The reader does not use `--strict`: an import may have old commits that this option refuses, and the home has checked them.
 
 With 30 pushes on git's own repository, the pack had 6 KB. Making it took 0.16 s, and taking it in took 0.03 s `[P]`. The two HTTP parts are not probed.
 
@@ -624,7 +626,11 @@ With 30 pushes on git's own repository, the pack had 6 KB. Making it took 0.16 s
 5. If the request asks for names under `refs/changes/`, or wants an id that this copy does not have, forward it to the home. Only the home makes the objects of drafts (`merging.md`). An HTTPS fetch has the name in its first request and only the id in its second, and each can reach another server.
 6. Run `git upload-pack` with the same checks as on the home. The modes `normal`, `following` and `archived` serve reads; `removing`, `deleted` and `purging` refuse.
 
+A session of protocol 0 or 1 over SSH is one process that reads and writes for its whole time. It goes to the home. A server without a copy sends a fetch to a server that has one, and that one forwards to the home what it cannot answer.
+
 So a read copy never shows an older branch than the home, and a land followed by a fetch works on every server. A move costs each read copy one follow, at the next fetch and not before.
+
+**A removal.** The switch that raises `removal_no` also sets `ready = -1` in all rows of `copies` of the repository. The server of such a row ends the fetches from that copy that began with an older number, and cuts their clients. When they have ended, it deletes the directory at its next round and then sets `ready = 0`, and the copy is made again. The purge of the removal waits while a live server has a row with -1 (`removal.md`).
 
 ## Git programs on the server
 
@@ -707,7 +713,7 @@ PrivateTmp=yes
 
 ### Repack and prune
 
-The home does this as the job `repack`, under the maintenance lock of the repository. That is one lock in the memory of the server for each git copy. A server with a read copy follows the same rules after each follow, without a row in `jobs`.
+The home does this as the job `repack`, under the maintenance lock of the repository. That is one lock in the memory of the server for each git copy. A server with a read copy follows the same rules after each follow, without a row in `jobs`. Follows go on beside the repack; only `pack-refs` holds them back.
 
 | When | What |
 |---|---|
@@ -930,7 +936,7 @@ All on 2026-12-27, on Linux with 4 processors that other work loaded heavily (lo
 
 **From documentation, not run:** Google's S3 interface has its own header for conditional writes. Reports say that Backblaze B2 has none. Both work here, because nothing depends on it.
 
-**Not checked:** object storage in a cloud other than the one run below; read copies over HTTP; real servers on several machines; a failover of PostgreSQL; the systemd unit and the first start; `oom_score_adj` in real shortage; the memory limit with an import of ten million objects; `core.bigFileThreshold` and the memory settings; a whole land or push with real conversion, and so every number about them; the pack cache with git 2.98; the slot limits and the machine sizes, which are guesses.
+**Not checked:** object storage in a cloud other than the one run below; real servers on several machines; a failover of PostgreSQL; the systemd unit and the first start; `oom_score_adj` in real shortage; the memory limit with an import of ten million objects; `core.bigFileThreshold` and the memory settings; a whole land or push with real conversion, and so every number about them; the pack cache with git 2.98; the slot limits and the machine sizes, which are guesses.
 
 **Built (2026-12-29):** the base of a pool and `unborrow` with git on one machine.
 
@@ -938,7 +944,7 @@ All on 2026-12-27, on Linux with 4 processors that other work loaded heavily (lo
 
 **Also run once (2026-12-30), by hand, against an S3 service in a cloud that keeps no versions:** upload with the condition, upload in parts with a lowered limit, partial read, a list of 1,010 names, copy, delete and a wrong secret; the removal, backup and restore tests of the store, a base that was lost, and the restore of removals through the commands, all on both databases; a server killed while it sent a snapshot. They passed after the repair for a service without versions. Tests that need faults, counts of requests or older dates did not run there. Against a second service without versions only the single calls ran, before that repair.
 
-**Built (2026-12-31):** homes and leases, the gRPC service and the certificates between servers, `land` and `ref_set` forwarded to the home, git traffic and bundles passed on to it, git copies that follow their home, the steps of a removal on the home of each repository, and `tal db copy`. `tal serve` takes `internal_addr`, and `repo_place` and `server_list` are built. Several servers ran only on one machine, over one PostgreSQL. `tal verify` sees the disk of one server: run it on each. Not built: read copies. The pack cache came after it, see below. `read_copies` is stored, and `copies[]` is empty.
+**Built (2026-12-31):** homes and leases, the gRPC service and the certificates between servers, `land` and `ref_set` forwarded to the home, git traffic and bundles passed on to it, git copies that follow their home, the steps of a removal on the home of each repository, and `tal db copy`. `tal serve` takes `internal_addr`, and `repo_place` and `server_list` are built. Several servers ran only on one machine, over one PostgreSQL. `tal verify` sees the disk of one server: run it on each. Not built then: the pack cache and read copies, which came after it, see below.
 
 What ran for it, on both databases where SQL is involved: kills and pauses of the home around the commits of `land` and `ref_set`, with each move once and no gap; an answer lost after the commit; clones, fetches and pushes over HTTPS and SSH through a server that is not the home, also with the home stopped or killed inside them; six pushes at once through such a server; a proxy of the database that was cut and stalled, with no change of epoch; refusals of a certificate and of a forwarded caller without the right. Three real servers ran for one hour over three repositories, with random kills, pauses and moves: 97 kills, 23 moves, 200 takeovers, the longest 16.3 seconds. No acknowledged `ref_set` or push was lost, and `tal verify` and `git fsck` found nothing. A review ran three servers with the real lease for 7 minutes, with `land` too: nothing was lost or landed twice. Test 19 ran (`tal db copy` for all four pairs of databases, and A, B, C and back), and parts of 6, 7 and 20.
 
@@ -947,3 +953,22 @@ Not checked: two machines, a real partition of the network and clocks that reall
 **Built (2027-01-01):** the pack cache (`internal/gitcopy/packcache.go`): the hook `pack-objects`, `PackObjects` on the socket of the hooks, and `cache/packs`. Fetches over HTTPS and over SSH use it. Beyond the text above: the hook also starts `git pack-objects` itself when the server does not answer the call, but not when the server says that git failed; and a pack from the server comes without git's progress lines, which the call does not carry.
 
 What ran for it, on both databases: test 12, with 16 clones, one `pack-objects`, the first client killed, and a caller without `read`; an unknown argument, a wrong or used run name; a git that fails, for two who wait; the last who waits leaves, and git is stopped; a reader that does not read beside one that does; no room, before a pack and inside one, where nothing is sent and the caller runs git itself; expiry, with 100 ms for the 5 minutes; a removal while one entry is made and another is complete. The argument lists of the installed git 2.43.0 for shallow, `blob:none`, `blob:limit`, `tree:0` and full clones are read in a test. A script in place of git stands for a slow and a failing one. The measure is the three rounds told above, taken when the server still sent a pack while git wrote it. A review repeated it with the code as it is now, on an idle machine and a similar repository: a first clone took 2.0 to 2.1 s with the cache and 1.5 to 1.6 s without it, and 16 at once took 3.9 to 4.2 s of CPU with it and 22 s without it, all 16 served both times. Another measured, on a repository of 5,000 files, 301 commits and 20 MiB whose changes only append lines: one shallow clone 0.2 to 0.3 s without the cache, and 16 clones 2.1 s without it and 2.4 to 2.7 s with it, so no gain there. Not checked: any newer git; a file system that is really full, with a test that stays, since the tests lower the limit of the cache instead (the step "fill the disk" of test 12 ran in this way; a 4 MB `tmpfs` that filled in the middle of a pack was tried once, and the clone worked); a clone through another server with the cache. Tried by hand in a review, with no test that stays: SSH, a lost home while a pack is made, and a repack or a push beside an entry.
+
+**Built (2027-01-01):** read copies (`internal/gitcopy/readcopy.go`, `internal/server/readcopies.go`): the job every 10 seconds, the follow between two servers, the six steps of "Serving a read" over HTTPS and SSH, a fetch passed to a read copy by a server that has none, the drop after a removal, a move, a deletion or a surplus, the repack after a follow, and `copies[]` of `repo_place`. No new setting, table or column. Beyond the text above as first written: the value -1 of `copies.ready`, without which the purge did not wait for a read copy; the lock `FOR SHARE` on `repos`; and a session of protocol 0 or 1 over SSH goes to the home.
+
+What ran for it: in one test program on both databases, two servers with the follow through a pipe: the rows of dead servers and the surplus; shared and slow follows; the default branch; drafts by name and by id; the removal number, and a removal that waits; a move of the home with the rename of the copy; a restart; a fork with a base; a copy made from a snapshot in MinIO; the repack, and a follow beside it; the three limits of a follow. Most of these were also run with their code taken out, and failed. `internal/gitcopy`, `internal/store` and `internal/server` pass with `-race`, in 12, 30 and 34 minutes on 4 processors; test 13 alone is 23 of the last, and 4 without the detector. Over PostgreSQL, with two or three server processes on one machine: test 13, with 1,000 lands, each fetched from 3 servers at once, in 4 minutes without `-race`, and the draft with each request at another server; clones and pushes through a server with a read copy over HTTPS (without TLS in front) and SSH; a restart of a reader; a move and a killed home; a removal of which no byte stayed on either server; a fetch at a third server, and with the reader killed.
+
+Measured once, on 4 processors that other tests used too (load 1 to 5), with two servers on one machine and a repository of 5,000 files, 301 commits and a pack of 22 MiB, with the pack cache on and a new commit pushed before each round. Times are of 16 clones at once without checkout, and processor time is that of each server with its git programs, without PostgreSQL and MinIO:
+
+| | Wall | Home | Second server |
+|---|---|---|---|
+| 16 full clones, home alone | 4.5 s | 4.20 s | 0.04 s |
+| 16 full clones, 8 at a read copy | 3.7 s | 1.86 s | 1.92 s |
+| 16 shallow clones, home alone | 0.4 s | 0.59 s | 0.02 s |
+| 16 shallow clones, 8 at a read copy | 0.4 s | 0.31 s | 0.33 s |
+
+A read copy took about half of the work from the home. With the pack cache the total stayed about the same. The clients ran on the same machine, and no network lay between.
+
+Not checked: two machines and a real network, so also the cost of a follow over one; more than one read copy under load; a read copy of a large repository, and how long it takes to make; `tal verify` after faults on a server with a read copy. No week of real use asked for read copies, as step 6 in `quality.md` wants: the project owner asked for the whole plan. They stay off until `read_copies` is set for a repository. A server takes each copy that is wanted while it has the disk: nothing spreads them. A copy that cannot be made is made again from its start at the next round. While a full repack of a read copy runs, its removal waits.
+
+After a review, the same day, each with a test in one program that failed before: a fetch from a read copy went on after a removal was done, if its client or the server had stood still; a home that lost its role while a follow waited answered with old refs; a follow that broke off left its temporary pack; a follow beside a full repack could lose objects of the copy; and a base with removed text stayed on a read server. A later review ran them with four real servers on one machine, with moves and kills: in 330 s, 866 writes, 3,250 reads of refs and 2,237 clones, and none was wrong. Reads were not checked while a move waited, hidden, for its dead home. The same review filled a disk and removed contents while a client stood still: no removed text was sent afterwards. By reading only: a read copy that lost a pack answers "busy" and is not made again. The copy of a fork that had left the pool loses the old base only at the next round after the removal is done. A home that is only cut off from the database still finishes a running clone after a removal. A new home waits up to 2 seconds for a round or a follow that holds its read copy, and then renames it. Before, it built its copy at once when a round held the read copy, and `TestReadCopyAndHomes` failed then, in 6 of 160 runs with `-race`. A repack, or a follow that waits for a lost home, can hold it longer; the home then builds its copy.

@@ -52,6 +52,25 @@ func absent(path string) bool {
 	return errors.Is(err, fs.ErrNotExist)
 }
 
+// A read copy that is made while the old home copy is dropped stays.
+func TestDropKeepsNewReadCopy(t *testing.T) {
+	c := &Copies{DataDir: t.TempDir()}
+	repo := format.RowID{1}
+	old, made := c.path(repo, 1), c.readPath(repo)
+	if err := os.MkdirAll(old, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	defer func(f func()) { restDropped = f }(restDropped)
+	restDropped = func() {
+		if err := os.MkdirAll(made, 0o700); err != nil {
+			t.Error(err)
+		}
+	}
+	if err := c.dropAllButRead(repo); err != nil || !absent(old) || absent(made) {
+		t.Fatal("drop:", err, "old gone:", absent(old), "read copy gone:", absent(made))
+	}
+}
+
 // elsewhere makes another server the home.
 func (e *served) elsewhere(repo format.RowID) {
 	e.t.Helper()

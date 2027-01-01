@@ -107,14 +107,32 @@ func (s *instance) forwardGit(local gitcopy.GitRunner) gitcopy.GitRunner {
 	return gitForward{s, local}
 }
 
+// A fetch goes to the server itself if it has a copy, else to a read copy, else
+// to the home (servers.md, "Which server does what").
 func (g gitForward) Run(ctx context.Context, r gitcopy.GitRun) (exit int, stderr []byte, err error) {
+	if exit, stderr, err = g.s.copies.ReadRun(ctx, &r); !errors.Is(err, gitcopy.ErrToHome) {
+		return exit, stderr, err
+	}
+	if at, ok := g.s.readCopyFor(ctx, r); ok {
+		exit, err = g.s.gitAt(ctx, at, r, true)
+		if err == nil || errors.Is(err, gitcopy.ErrCut) {
+			return exit, nil, err
+		}
+		// Nothing was read or written: the home takes it.
+		g.s.log.Warn("git at a read copy", "repo_id", r.Repo.String(), "cause", err.Error())
+	}
+	return g.atHome(ctx, r)
+}
+
+// atHome makes the run on the home.
+func (g gitForward) atHome(ctx context.Context, r gitcopy.GitRun) (exit int, stderr []byte, err error) {
 	err = g.s.toHome(ctx, "git", r.Repo,
 		func() (err error) {
 			exit, stderr, err = g.local.Run(ctx, r)
 			return err
 		},
 		func(home store.Home) (err error) {
-			exit, err = g.s.gitAt(ctx, home, r)
+			exit, err = g.s.gitAt(ctx, home, r, false)
 			return err
 		})
 	if err == nil || errors.Is(err, gitcopy.ErrCut) {
@@ -126,9 +144,13 @@ func (g gitForward) Run(ctx context.Context, r gitcopy.GitRun) (exit int, stderr
 	return 1, nil, gitcopy.Busy(err)
 }
 
-// gitAt makes the run r on the server of home.
-func (s *instance) gitAt(ctx context.Context, home store.Home, r gitcopy.GitRun) (int, error) {
+// gitAt makes the run r on the server of home, or with asCopy on one that has a
+// read copy.
+func (s *instance) gitAt(ctx context.Context, home store.Home, r gitcopy.GitRun, asCopy bool) (int, error) {
 	header := http.Header{}
+	if asCopy {
+		header.Set("Tal-Copy", "1")
+	}
 	if r.Protocol != "" {
 		header.Set("Git-Protocol", r.Protocol)
 	}
@@ -370,6 +392,7 @@ func (g gitHome) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /git/{repo}/{service}", g.run)
 	mux.HandleFunc("PUT /git/{repo}/import", g.take)
+	mux.HandleFunc("POST /git/{repo}/follow", g.follow)
 	return mux
 }
 
@@ -418,7 +441,11 @@ func (g gitHome) run(w http.ResponseWriter, r *http.Request) {
 	if !advertise {
 		run.In = h
 	}
-	exit, stderr, err := g.local.Run(r.Context(), run)
+	local := g.local
+	if r.Header.Get("Tal-Copy") != "" {
+		local = asReadCopy{g.s, g.local}
+	}
+	exit, stderr, err := local.Run(r.Context(), run)
 	switch {
 	case errors.Is(err, gitcopy.ErrCut) || h.Broken():
 		g.log.Info("git for a server", "repo_id", repo.String(), "result", "cut",

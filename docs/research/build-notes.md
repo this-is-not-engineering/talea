@@ -86,7 +86,7 @@ Found while the code was written, from 2026-12-29 on. Each line is a place where
 | `events.md`, "Phase B: one run" | After a removal the mirror cannot name a deleted branch whose name held the text. It stays on the forge until a person deletes it there. | As the design says now. Open, low |
 | `events.md`, "Living beside another forge" | Nothing ran against a real forge or LFS server, and `tal follow start` and `switch` did not run to their end against a forge. | Open, before first use |
 | `quality.md`, `client` | `Event.Data`, `Import.Report` and `Progress`, and `Follow.Problem` and `Skipped` are raw JSON. Most methods have no description but the name of their operation. | As built. Decide before `v1` |
-| `quality.md`, the workflow | With `-race`, `internal/store` took 630 s and `cmd/tal` 1,486 s on a shared machine, above Go's default limit of 10 minutes for a package. | The step has no `-timeout`; `CONTRIBUTING.md` says `-timeout 30m` |
+| `quality.md`, the workflow | With `-race`, `internal/store` took 630 s and `cmd/tal` 1,486 s on a shared machine, above Go's default limit of 10 minutes for a package. On 2027-01-01, on 4 processors: `internal/gitcopy` 732 s, `internal/store` 1,777 s, `internal/server` 2,066 s, of which 1,382 s are test 13 of `servers.md`. | The step has no `-timeout`; `CONTRIBUTING.md` says `-timeout 30m` |
 | `large-files.md`, "The pointer rule" | `land` and `changeset_combine` inside one repository do not check pointers. | As the design says. Open, low |
 | `large-files.md`, "How an agent writes a large file" | No rule for `from` that copies an ordinary file onto an LFS path. | It is copied as it is, so history gets the file and no pointer |
 | `large-files.md`, "Limits", with `access.md` | Each LFS batch and download counts for `calls_per_minute`, so a large clone may meet the limit. Not tried. | As the design says |
@@ -136,6 +136,8 @@ Found while the code was written, from 2026-12-29 on. Each line is a place where
 | `servers.md`, "Snapshots" | A copy with nothing new is looked at again after an hour, so 1,000 new changesets hardly ever make a snapshot earlier. Read in the code, not run. | Open, low |
 | `servers.md`, "Start" | A server with a bucket does not start while the bucket is away. Read in the code, not run. | Open, low |
 | `quality.md`, databases | The design names PostgreSQL 16. The tests ran on PostgreSQL 19.0 too: all packages, without the race detector, at commit 4f4abea. | No change |
+| `servers.md`, "Read copies" | Nothing spreads the copies: a server takes each one that is wanted while it has the disk. A copy that cannot be made is made again from its start 10 seconds later, with its download. | As told; open, low |
+| `servers.md`, "Read copies", with `removal.md` | A full repack of a read copy is not stopped by a removal, so the purge waits for its end. Read in the code, not run. | Open, low |
 
 ## Settled in the code
 
@@ -158,3 +160,6 @@ Found while the code was written, from 2026-12-29 on. Each line is a place where
 | `servers.md`, "Snapshots" | The packs of a fork lack what its base holds. With no base they would pass for complete. | The snapshot is skipped, and the rows stand in |
 | `storage.md`, "Split" | "In a bucket, copy" inside the batch would keep a transaction and its locks open for the time of the copies. | The batch rolls back, copies, and runs again |
 | `removal.md`, "`purge`" | A base row can keep an older `removal_no`, so the old number is not a prefix that can be deleted as a whole. | All versions of the files that no row names, except under the present number |
+| `removal.md`, "`purge`", with `servers.md`, "Read copies" | A removal raised `removal_no`, and nothing told it when a read copy was gone, so it could be `done` while another server still had the old history. | `copies.ready = -1` at the switch; the purge waits for the rows of live servers |
+| `servers.md`, "Read copies" | With `FOR KEY SHARE` the switch of a removal does not see a row of `copies` that is being inserted. | `FOR SHARE` |
+| `servers.md`, "Read copies" | A fetch with protocol 0 or 1 over SSH is one process: nothing in it can be passed on. | It goes to the home |

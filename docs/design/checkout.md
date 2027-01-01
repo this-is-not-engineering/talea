@@ -77,6 +77,8 @@ At the start of step 6, build the client if one of these is true for one week. C
 
 If none is true, build only `tal mcp` without the `wc_` tools, and look again after a year. Expected size of the client: about 2,500 lines with tests. The client half of the probe has about 1,000.
 
+**State on 2027-01-01:** step 6 is at this gate. No week of real use exists yet, so none of the three was measured, and the client is not built. `tal mcp` is built without the `wc_` tools.
+
 Nothing here is the only way to do something. A person or an agent can always use a git clone, `git push` and the server's tools.
 
 ## Data

@@ -755,7 +755,7 @@ CREATE INDEX homes_by_server ON homes (server_id);
 CREATE TABLE copies (                    -- read copies: git copies outside the home
   repo_id    BYTEA  NOT NULL REFERENCES repos (repo_id) ON DELETE CASCADE,
   server_id  BYTEA  NOT NULL,
-  ready      BIGINT NOT NULL,            -- 1: can serve reads
+  ready      BIGINT NOT NULL,            -- 1: can serve reads; -1: a removal took from it
   created_at BIGINT NOT NULL,
   PRIMARY KEY (repo_id, server_id)
 ) /*sqlite STRICT */;

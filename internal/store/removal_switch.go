@@ -967,6 +967,10 @@ func (s *Store) exchangeRows(ctx context.Context, tx *sql.Tx, j *job, dirs map[f
 		if err := do(`UPDATE repos SET removal_no=removal_no+1 WHERE repo_id=$1`, x.repo[:]); err != nil {
 			return err
 		}
+		// A read copy holds the old history until its server says that it is gone.
+		if err := do(`UPDATE copies SET ready=-1 WHERE repo_id=$1`, x.repo[:]); err != nil {
+			return err
+		}
 		if err := do(`DELETE FROM snapshots WHERE repo_id=$1 AND kind<>'base'`, x.repo[:]); err != nil {
 			return err
 		}

@@ -235,6 +235,11 @@ func (s *instance) register(ctx context.Context, name string) error {
 					return err
 				}
 			}
+			// The read copies of the process before are on this disk.
+			if _, err := tx.ExecContext(ctx, `UPDATE copies SET server_id = $1
+				WHERE server_id IN (SELECT server_id FROM servers WHERE name = $2 AND server_id <> $1)`, s.id[:], name); err != nil {
+				return err
+			}
 			if err := store.ResetHomeJobs(ctx, tx, now, `IN (SELECT repo_id FROM homes WHERE server_id = $2)`, s.id[:]); err != nil {
 				return err
 			}
