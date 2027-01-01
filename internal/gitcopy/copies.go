@@ -375,6 +375,9 @@ func (c *Copies) open(ctx context.Context, g *gitCopy, repo format.RowID) error 
 	if err := c.Store.RepackWeekly(ctx, repo); err != nil {
 		return err
 	}
+	if err := c.Store.SnapshotWatch(ctx, repo); err != nil {
+		return err
+	}
 	return c.followDefault(ctx, g, repo)
 }
 
@@ -407,6 +410,31 @@ func (c *Copies) drop(dir string, epoch int64) {
 // build derives a new copy from the rows under a temporary name, then gives it
 // its own.
 func (c *Copies) build(ctx context.Context, repo format.RowID, final string, removalNo int64) error {
+	var from []*store.Snapshot
+	if c.Store.Bucket() != nil {
+		all, err := c.Store.CopySnapshots(ctx, repo)
+		if err != nil {
+			return err
+		}
+		for i := range all {
+			from = append(from, &all[i])
+		}
+	}
+	// A snapshot that cannot be used costs time and no data: the older one is
+	// taken, then the rows.
+	for _, sn := range from {
+		err := c.buildFrom(ctx, repo, final, removalNo, sn)
+		if err == nil || ctx.Err() != nil {
+			return err
+		}
+		c.Log.Warn("a snapshot cannot be used", "repo_id", repo.String(), "cause", err.Error())
+	}
+	return c.buildFrom(ctx, repo, final, removalNo, nil)
+}
+
+// buildFrom makes the copy from the files of a snapshot, or of none, and from
+// the rows.
+func (c *Copies) buildFrom(ctx context.Context, repo format.RowID, final string, removalNo int64, sn *store.Snapshot) error {
 	tmp := final + ".tmp"
 	dir := filepath.Join(tmp, "r.git")
 	if err := errors.Join(os.RemoveAll(tmp), os.MkdirAll(tmp, 0o700)); err != nil {
@@ -427,6 +455,27 @@ func (c *Copies) build(ctx context.Context, repo format.RowID, final string, rem
 	how, not, err := c.borrow(ctx, info, dir)
 	if err != nil {
 		return err
+	}
+	if sn != nil {
+		// The packs of a fork lack what its base holds: without that base they
+		// are not complete.
+		if sn.Base != nil {
+			base, _, err := c.Store.BaseOf(ctx, pool, repo)
+			if err != nil {
+				return err
+			}
+			if how != haveAll || base == nil || base.ID != *sn.Base {
+				return errors.New("the base of this snapshot is not there")
+			}
+		}
+		if err := fetch(ctx, c.Store.Bucket(), filepath.Join(dir, "objects", "pack"), sn.Files, sn.Object); err != nil {
+			return err
+		}
+		// What the packs and the base have needs nothing below it.
+		how = haveAll
+		for _, tip := range sn.Tips {
+			not += "^" + tip.String() + "\n"
+		}
 	}
 	tips, err := c.Store.RefTips(ctx, repo)
 	if err != nil {

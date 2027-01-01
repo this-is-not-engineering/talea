@@ -34,7 +34,7 @@ func TestCrashChild(t *testing.T) {
 	os.Setenv("TAL_TEST_KILL", point+":1")
 	taltest.SetHook()
 	if point == "restore.contents_copied" {
-		_, err := Restore(ctx, dsn, dir, extra, func(Fault) {})
+		_, err := Restore(ctx, dsn, dir, nil, extra, func(Fault) {})
 		t.Fatal("not killed", err)
 	}
 	d, err := db.Open(ctx, dsn)
@@ -107,6 +107,10 @@ func crash(t *testing.T, point, dsn, dir, extra string) {
 func age(t *testing.T, s *Store) {
 	t.Helper()
 	long := time.Now().Add(-strayKept - time.Hour)
+	if s.bucket != nil {
+		fakeOf(t, s).Age(strayKept + time.Hour)
+		return
+	}
 	must(t, filepath.WalkDir(filepath.Join(s.dir, "contents"), func(path string, e os.DirEntry, err error) error {
 		if err != nil || e.IsDir() {
 			return err
@@ -184,7 +188,7 @@ func crashAt(t *testing.T, s *Store, dsn, point string) {
 			}
 		}
 		// The same call again does it.
-		sum, err := Restore(ctx, to, dir, backup, func(f Fault) { t.Error(f) })
+		sum, err := Restore(ctx, to, dir, nil, backup, func(f Fault) { t.Error(f) })
 		must(t, err)
 		if sum.Changesets != 1 {
 			t.Errorf("%+v", sum)
@@ -263,7 +267,7 @@ func crashAt(t *testing.T, s *Store, dsn, point string) {
 		if len(entries) != 1 || !strings.HasSuffix(entries[0].Name(), partial) {
 			t.Fatalf("after the kill: %v", entries)
 		}
-		if _, err := Restore(ctx, target(t, s, dsn), t.TempDir(), filepath.Join(backups, entries[0].Name()), nil); err == nil && point == "backup.db_copied" {
+		if _, err := Restore(ctx, target(t, s, dsn), t.TempDir(), nil, filepath.Join(backups, entries[0].Name()), nil); err == nil && point == "backup.db_copied" {
 			t.Error("a backup that did not finish was restored")
 		}
 		made, err := s.Backup(ctx, dsn, backups)

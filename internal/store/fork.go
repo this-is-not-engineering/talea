@@ -167,10 +167,15 @@ func (s *Store) forkEvents(ctx context.Context, tx *sql.Tx, c *access.Caller, r 
 
 // Base is the base of a pool: the objects that its forks borrow.
 type Base struct {
-	ID   format.RowID
-	Repo format.RowID // the source, which does not borrow
-	Tips []format.GitID
+	ID        format.RowID
+	Repo      format.RowID // the source, which does not borrow
+	Tips      []format.GitID
+	Files     []SnapshotFile
+	RemovalNo int64 // with Repo and Files: the names in the bucket
 }
+
+// Object is the name of the file f of this base.
+func (b *Base) Object(f SnapshotFile) string { return SnapshotObject(b.Repo, b.RemovalNo, f.SHA256) }
 
 // SnapshotFile is one file of a snapshot (servers.md, "The file list").
 type SnapshotFile struct {
@@ -182,6 +187,7 @@ type SnapshotFile struct {
 type snapshotFiles struct {
 	Files []SnapshotFile `json:"files"`
 	Tips  []format.GitID `json:"tips"`
+	Base  *format.RowID  `json:"base,omitempty"` // of a fork: the snapshot_id of its base
 }
 
 // BaseOf gives the base of a pool, nil if it has none. waits: a job base of
@@ -191,14 +197,15 @@ func (s *Store) BaseOf(ctx context.Context, pool, repo format.RowID) (base *Base
 		base, waits = nil, false
 		var id, builder []byte
 		var files string
-		switch err := tx.QueryRowContext(ctx, `SELECT snapshot_id, repo_id, files FROM snapshots
-			WHERE pool_id=$1 AND kind='base'`, pool[:]).Scan(&id, &builder, &files); {
+		var removalNo int64
+		switch err := tx.QueryRowContext(ctx, `SELECT snapshot_id, repo_id, files, removal_no FROM snapshots
+			WHERE pool_id=$1 AND kind='base'`, pool[:]).Scan(&id, &builder, &files, &removalNo); {
 		case err == nil:
 			var f snapshotFiles
 			if err := json.Unmarshal([]byte(files), &f); err != nil {
 				return err
 			}
-			base = &Base{ID: format.RowID(id), Repo: format.RowID(builder), Tips: f.Tips}
+			base = &Base{ID: format.RowID(id), Repo: format.RowID(builder), Tips: f.Tips, Files: f.Files, RemovalNo: removalNo}
 			return nil
 		case !errors.Is(err, sql.ErrNoRows):
 			return err
@@ -214,9 +221,10 @@ func (s *Store) BaseOf(ctx context.Context, pool, repo format.RowID) (base *Base
 
 // AddBase writes the row of a base that repo built. Nothing is written if the
 // pool is gone or has one, or while a removal holds repo: what it was built
-// from may hold the removed text.
-func (s *Store) AddBase(ctx context.Context, repo, pool, id format.RowID, epoch int64, files []SnapshotFile, tips []format.GitID, bytes int64) error {
-	b, err := json.Marshal(snapshotFiles{files, tips})
+// from may hold the removed text. removalNo is that of repo when its files got
+// their names.
+func (s *Store) AddBase(ctx context.Context, repo, pool, id format.RowID, epoch, removalNo int64, files []SnapshotFile, tips []format.GitID, bytes int64) error {
+	b, err := json.Marshal(snapshotFiles{Files: files, Tips: tips})
 	if err != nil {
 		return err
 	}
@@ -224,8 +232,17 @@ func (s *Store) AddBase(ctx context.Context, repo, pool, id format.RowID, epoch 
 		_, err := tx.ExecContext(ctx, `INSERT INTO snapshots
 			(snapshot_id, repo_id, pool_id, kind, epoch, event_no, removal_no, files, bytes, created_at)
 			SELECT $1, repo_id, pool_id, 'base', $2, event_shown, removal_no, $3, $4, $5 FROM repos
-			WHERE repo_id=$6 AND pool_id=$7 AND mode<>'removing' ON CONFLICT DO NOTHING`,
-			id[:], epoch, string(b), bytes, now(), repo[:], pool[:])
+			WHERE repo_id=$6 AND pool_id=$7 AND mode<>'removing' AND removal_no=$8 ON CONFLICT DO NOTHING`,
+			id[:], epoch, string(b), bytes, now(), repo[:], pool[:], removalNo)
+		return err
+	})
+}
+
+// DropBase deletes the row of a base whose files are gone: nothing can borrow
+// from it, and copies are then built complete from the rows.
+func (s *Store) DropBase(ctx context.Context, id format.RowID) error {
+	return s.update(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `DELETE FROM snapshots WHERE snapshot_id=$1 AND kind='base'`, id[:])
 		return err
 	})
 }

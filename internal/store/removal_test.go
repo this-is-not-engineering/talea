@@ -191,7 +191,8 @@ func TestRemovalOneWriterAtTheSwitch(t *testing.T) {
 }
 
 // In the phase hold a changeset is refused that builds on one which is being
-// rewritten, also through one that has no row yet; others are not.
+// rewritten, also through one that has no row yet; others are not. So is an
+// annotated tag, and both with the header x-duplicate.
 func TestRemovalHold(t *testing.T) {
 	eachStore(t, func(t *testing.T, s *Store) {
 		owner(t, s)
@@ -203,6 +204,24 @@ func TestRemovalHold(t *testing.T) {
 		tip := commit(t, s, app.ID, "one", map[string]string{"s": "S=" + secret})
 		other := commit(t, s, app.ID, "not affected", map[string]string{"o": "o"})
 		move(t, s, app.ID, main_, tip)
+		pool := poolID(t, s, app.ID)
+		gitOf := func(c format.ID) format.GitID {
+			return format.GitID(one[[]byte](t, s, `SELECT git_id FROM changesets WHERE pool_id=$1 AND changeset_id=$2`, pool[:], c[:]))
+		}
+		tag := func(kind format.TargetKind, target format.GitID, message string, extra ...string) (format.GitID, error) {
+			text := []byte("tag v\ntagger ana <ana@example.com> 1700000000 +0000\n\n" + message + "\n")
+			for _, name := range extra {
+				text = format.AppendHeader(text, name, []byte("1"))
+			}
+			id := format.GitHash("tag", format.TagBytes(target, kind, text))
+			b, err := s.NewBulk(ctx, app.ID, nil)
+			must(t, err)
+			_, _, err = b.Tags(ctx, []Tag{{Git: id, Target: target, Kind: kind, Tail: text}})
+			return id, err
+		}
+		// A tag whose message changes, on a commit that does not.
+		inner, err := tag(format.TargetChangeset, gitOf(other), secret)
+		must(t, err)
 		made, err := s.RemovalCreate(ctx, ana, RemovalCreateInput{Repo: "ana/app",
 			Literals: []RemovalLiteral{{Find: secret, KeepOut: &keep}}})
 		must(t, err)
@@ -217,8 +236,13 @@ func TestRemovalHold(t *testing.T) {
 		late := commit(t, s, app.ID, "after the last round", map[string]string{"l": "l"}, tip)
 		elsewhere := commit(t, s, app.ID, "after the last round too", map[string]string{"e": "e"}, other)
 		exec(t, s, `UPDATE removals SET phase='hold' WHERE removal_id=$1`, id[:])
-		refused := func(message string, parent format.ID) bool {
-			out, err := s.StoreChangeset(ctx, input(t, s, app.ID, message, map[string]string{"n": message}, parent))
+		refused := func(message string, parent format.ID, extra ...string) bool {
+			// Not the message: a content with a literal is refused too.
+			in := input(t, s, app.ID, message, map[string]string{"n": message[:1]}, parent)
+			for _, name := range extra {
+				in.Tail = format.AppendHeader(in.Tail, name, []byte("1"))
+			}
+			out, err := s.StoreChangeset(ctx, in)
 			if errors.Is(err, db.ErrUnavailable) {
 				return true
 			}
@@ -239,6 +263,31 @@ func TestRemovalHold(t *testing.T) {
 		} {
 			if got := refused(c.message, c.parent); got != c.refused {
 				t.Errorf("%s: refused %v", name, got)
+			}
+		}
+		if !refused("f", other, "x-duplicate") {
+			t.Error("x-duplicate: accepted")
+		}
+		for name, c := range map[string]struct {
+			kind    format.TargetKind
+			target  format.GitID
+			message string
+			extra   []string
+			refused bool
+		}{
+			"on a rewritten one":                 {format.TargetChangeset, gitOf(tip), "g", nil, true},
+			"through one without a row":          {format.TargetChangeset, gitOf(late), "h", nil, true},
+			"on a rewritten tag":                 {format.TargetTag, inner, "i", nil, true},
+			"on an unaffected one":               {format.TargetChangeset, gitOf(other), "j", nil, false},
+			"with the literal that has no print": {format.TargetChangeset, gitOf(other), secret + " k", nil, true},
+			"with x-duplicate":                   {format.TargetChangeset, gitOf(other), "l", []string{"x-duplicate"}, true},
+		} {
+			_, err := tag(c.kind, c.target, c.message, c.extra...)
+			if err != nil && !errors.Is(err, db.ErrUnavailable) {
+				t.Fatal(name, err)
+			}
+			if got := err != nil; got != c.refused {
+				t.Errorf("tag %s: refused %v", name, got)
 			}
 		}
 	})

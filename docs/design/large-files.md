@@ -179,6 +179,8 @@ Step 5 tells a writer that this repository has an object. It never tells that on
 4. Sync the file, rename it, sync the directory. This is the storage part's `putContent`.
 5. In one transaction: ask the block list again, insert into `contents` if absent, and insert the row in `lfs_objects` or set its time. Answer 200.
 
+A client that goes away after it sent the whole body does not stop steps 4 and 5. git-lfs gives up on a server that says nothing while the object goes to a bucket, and its next batch then finds the object.
+
 There is no total time limit on the body. Instead the connection's read deadline moves forward with each block, and a client that sends nothing for 60 seconds is cut. The bytes count for `upload_bytes_per_day`. The `PUT` does not count for `calls_per_minute`.
 
 **GET** uses `http.ServeContent`. Headers: `Content-Type: application/octet-stream`, `X-Content-Type-Options: nosniff`, `Cache-Control: private, no-cache`, `ETag: "<oid>"`. The read rule runs before the `ETag` is compared, on every request. A removed object answers 410.
@@ -473,6 +475,6 @@ Read on 2026-12-27: the LFS documents `batch.md`, `basic-transfers.md`, `authent
 
 Not checked: real SSH, HTTPS, files over 3 MB, object storage, an import from a real forge, macOS and Windows clients, JGit's LFS client. The case check, `from`, the daily deletion and the import client are text only. Amazon's page gives the limit of one S3 `PUT` as 5 GB (`servers.md`); that this means 5 GiB is from memory.
 
-**Built (2026-12-29):** the routes, `git-lfs-authenticate`, the read and pointer rules, the automatic pointer, reads with `lfs`, `lfs_missing`, and the objects through fork, land, expiry, import and follow, as Go code. Tests ran with stock git-lfs 3.8.1 over HTTP and SSH, and a cut download was resumed over HTTP, on one machine. Not run: the cut download over SSH, the oldest and newest git, a real forge, object storage, an object of 5 GiB. The time and memory for a push of very many paths were not measured again after the fix. So "text only" above no longer holds.
+**Built (2026-12-29):** the routes, `git-lfs-authenticate`, the read and pointer rules, the automatic pointer, reads with `lfs`, `lfs_missing`, and the objects through fork, land, expiry, import and follow, as Go code. Tests ran with stock git-lfs 3.8.1 over HTTP and SSH, and a cut download was resumed over HTTP, on one machine. Not run: the cut download over SSH, the oldest and newest git, a real forge, a git-lfs client against a server with a bucket, an object of 5 GiB. The time and memory for a push of very many paths were not measured again after the fix. So "text only" above no longer holds.
 
 **Built (2026-12-29):** the upload for a mirror that goes out, tested against a fake LFS server of the tests, not a real one. A batch that the server refuses, a missing answer and a refused link hold back only the refs that reach such an object. Objects are uploaded one at a time (`events.md`, "Phase B: one run").

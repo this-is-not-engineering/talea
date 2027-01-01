@@ -48,9 +48,9 @@ func histogram(name string, labels ...string) *Metric {
 }
 
 // The metrics of step 2 and of follows; those of checks are in
-// metrics_checks.go. Not here: tal_scanned_rows, object storage and several
-// servers.
+// metrics_checks.go. Not here: tal_scanned_rows and several servers.
 var (
+	ObjectBad         = counter("tal_object_bad_total")
 	Requests          = counter("tal_requests_total", "op", "via", "code")
 	RequestSeconds    = histogram("tal_request_seconds", "op", "via")
 	RequestBytes      = counter("tal_request_bytes_total", "via", "direction")

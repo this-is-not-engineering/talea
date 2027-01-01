@@ -9,9 +9,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"maps"
-	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -239,6 +239,88 @@ func (s *Store) exchangeOnce(ctx context.Context, j *job, col textColumn, stmt s
 	return lost, nil
 }
 
+// fileContent reads the name of a content file, contents/<pool>/<ab>/<file>.
+func fileContent(object string) (c Content, ok bool) {
+	pool, name, _ := strings.Cut(strings.TrimPrefix(object, "contents/"), "/")
+	_, file, _ := strings.Cut(name, "/")
+	hexID, _, _ := strings.Cut(file, ".")
+	c.name = name
+	return c, c.pool.UnmarshalText([]byte(pool)) == nil && c.ID.UnmarshalText([]byte(hexID)) == nil
+}
+
+// holdsRemoved tells whether a file without a row holds what the removal takes
+// out: it is a target or erased whole, or has a literal. A half-written or
+// damaged one cannot be read and counts as one that has.
+func (s *Store) holdsRemoved(j *job, targets targetSet, c *Content, open func() (io.ReadCloser, error)) (bool, error) {
+	// Erase also names a file that this pool, after a split, has no row for.
+	if targets.removes(c.ID) || slices.Contains(j.req.Erase, c.ID) {
+		return true, nil
+	}
+	if len(j.ns) == 0 {
+		return false, nil
+	}
+	body, err := open()
+	if err != nil {
+		return false, disk(err)
+	}
+	at, damaged, err := searchBody(body, c.gzipped(), j.ns)
+	return at >= 0 || damaged, err
+}
+
+// everyDropped tells that every dropped file goes: the removal takes all
+// versions of a path, and nobody knows which dropped files were such versions.
+func (j *job) everyDropped() bool { return len(j.req.Paths)+len(j.req.Restored) > 0 }
+
+// purgeBucket deletes what a bucket keeps of the removed text beyond the files
+// that are deleted by name: old versions, the files of the old snapshots and of
+// the old base, and the cache of the pool.
+func (s *Store) purgeBucket(ctx context.Context, j *job, targets targetSet) error {
+	if s.bucket == nil {
+		return nil
+	}
+	if err := s.cache.dropPool(j.pool); err != nil {
+		return disk(err)
+	}
+	other, err := s.otherPools(ctx, j.pool)
+	if err != nil {
+		return err
+	}
+	// A file that was deleted before may hold the text too.
+	// shortcut: the versions of all pools are listed at once, to find those of
+	// gone pools; list by pool when that takes too much memory.
+	if err := s.bucket.wipeDeleted(ctx, "contents/", func(object string, open func() (io.ReadCloser, error)) (bool, error) {
+		c, ok := fileContent(object)
+		own := strings.HasPrefix(object, "contents/"+j.pool.String()+"/")
+		if !own && (!ok || other[c.pool.String()]) {
+			return false, nil
+		}
+		if !ok || j.everyDropped() {
+			return true, nil
+		}
+		return s.holdsRemoved(j, targets, &c, open)
+	}); err != nil {
+		return err
+	}
+	rows, err := removalRepos(ctx, s.db.Read, j.id)
+	if err != nil {
+		return err
+	}
+	var w wipeWork
+	for _, x := range rows {
+		w.Repos = append(w.Repos, x.repo)
+	}
+	if j.p.Base != nil {
+		w.Base = []format.RowID{j.p.Base.Repo}
+	}
+	if err := s.wipeGit(ctx, w); err != nil {
+		return err
+	}
+	// Once more a day later, for what a snapshot that was on its way sent late.
+	return s.update(ctx, func(tx *sql.Tx) error {
+		return s.AddJob(ctx, tx, wipeKind+"/"+j.id.String(), wipeKind, format.RowID{}, w, snapshotUpload)
+	})
+}
+
 // dropTreesAndContents deletes the contents that were targets and every tree
 // that nothing names now, without the wait of the collector.
 func (s *Store) dropTreesAndContents(ctx context.Context, j *job, targets targetSet) error {
@@ -261,9 +343,17 @@ func (s *Store) dropTreesAndContents(ctx context.Context, j *job, targets target
 				}
 			}
 		}
-		// Also the new contents that nothing uses: the rewrite of an upload.
+		// Also the new contents that nothing uses: the rewrite of an upload. Not
+		// one that another running removal has as a replacement: after a restore
+		// this one can have made it, from a new content of that one.
+		needed, err := column(ctx, tx, `SELECT x.replacement FROM removal_targets x JOIN removals m ON m.removal_id=x.removal_id
+			WHERE x.pool_id=$1 AND x.kind='content' AND x.removal_id<>$2 AND m.state='running' AND x.replacement IS NOT NULL`,
+			j.pool[:], j.id[:])
+		if err != nil {
+			return err
+		}
 		for _, value := range targets["content"] {
-			if len(value) == len(format.ID{}) {
+			if len(value) == len(format.ID{}) && !slices.Contains(needed, format.ID(value)) {
 				old = append(old, format.ID(value))
 			}
 		}
@@ -286,7 +376,7 @@ func (s *Store) dropTreesAndContents(ctx context.Context, j *job, targets target
 					return err
 				}
 			}
-			files = append(files, s.contentPath(&Content{pool: j.pool, name: name}))
+			files = append(files, name)
 		}
 		return s.dropDeadTrees(ctx, tx, j.pool)
 	})
@@ -294,9 +384,9 @@ func (s *Store) dropTreesAndContents(ctx context.Context, j *job, targets target
 		return err
 	}
 	s.dropTrees()
-	for _, f := range files {
-		if err := os.Remove(f); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return disk(err)
+	for _, name := range files {
+		if err := s.deleteFile(ctx, j.pool, name, true); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -375,93 +465,80 @@ func (s *Store) dropDeadTrees(ctx context.Context, tx *sql.Tx, pool format.RowID
 }
 
 // dropStrays deletes what has no row and holds removed bytes: an upload that was
-// refused, or what a crash left.
+// refused, what a crash left, or what the collector dropped and a job unlink
+// still keeps. Every other dropped file stays for that job.
 func (s *Store) dropStrays(ctx context.Context, j *job, targets targetSet) error {
-	found, err := s.strays(ctx)
+	found, err := s.rowless(ctx)
+	if err != nil {
+		return err
+	}
+	other, err := s.otherPools(ctx, j.pool)
 	if err != nil {
 		return err
 	}
 	for _, f := range found {
-		if f.pool != j.pool.String() {
+		c, ok := fileContent("contents/" + f.pool + "/" + f.name)
+		if other[f.pool] || !ok && f.pool != j.pool.String() {
 			continue
 		}
-		path := s.contentPath(&Content{pool: j.pool, name: f.name})
-		_, file, _ := strings.Cut(f.name, "/")
-		hexID, _, _ := strings.Cut(file, ".")
-		var id format.ID
-		removed := false
-		if id.UnmarshalText([]byte(hexID)) == nil {
-			_, content := targets["content"][id]
-			_, lfs := targets["lfs"][id]
-			removed = content || lfs
-		}
-		if !removed && len(j.ns) > 0 {
-			info, err := os.Stat(path)
+		removed := f.unlinked && j.everyDropped()
+		if ok && !removed {
+			removed, err = s.holdsRemoved(j, targets, &c, func() (io.ReadCloser, error) {
+				return s.objects().Get(ctx, c.object(), 0, -1)
+			})
 			if errors.Is(err, fs.ErrNotExist) {
 				continue
 			}
 			if err != nil {
-				return disk(err)
-			}
-			size := info.Size()
-			if strings.HasSuffix(path, ".gz") {
-				size = compressUpTo
-			}
-			// A half-written or damaged file cannot be read; it goes too.
-			r, err := openFile(path, size)
-			if err != nil {
-				removed = true
-			} else {
-				at, err := j.ns.inReader(r)
-				removed = at >= 0
-				r.Close()
-				if err != nil {
-					return disk(err)
-				}
+				return err
 			}
 		}
 		if removed {
-			if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
-				return disk(err)
+			if err := s.deleteFile(ctx, c.pool, f.name, true); err != nil {
+				return err
 			}
 		}
 	}
 	return nil
 }
 
-// runUnlinks runs the waiting unlink jobs of the pool now: a content that the
-// collector dropped has no row, but its file is still there.
-func (s *Store) runUnlinks(ctx context.Context, pool format.RowID) error {
-	var waiting []*Job
-	err := each(ctx, s.db.Read, func(rows *sql.Rows) error {
-		j := &Job{}
-		var payload string
-		var w unlinkWork
-		err := rows.Scan(&j.Key, &payload)
-		if err == nil {
-			err = json.Unmarshal([]byte(payload), &w)
-		}
-		if err == nil && w.Pool == pool {
-			j.Payload = []byte(payload)
-			waiting = append(waiting, j)
-		}
-		return err
-	}, `SELECT job_key, payload FROM jobs WHERE kind='unlink'`)
+// otherPools gives, by name, the pools that stand beside pool. A removal takes
+// the files of pool and of the pools that are gone, as that of a deleted fork
+// that was split off: nobody else takes those.
+func (s *Store) otherPools(ctx context.Context, pool format.RowID) (map[string]bool, error) {
+	ids, err := rowIDs(ctx, s.db.Read, `SELECT pool_id FROM pools WHERE pool_id<>$1`, pool[:])
+	out := map[string]bool{}
+	for _, id := range ids {
+		out[id.String()] = true
+	}
+	return out, err
+}
+
+// searchStored searches a file straight in the object store, without the cache
+// and the check of its hash. A missing file is fs.ErrNotExist.
+func (s *Store) searchStored(ctx context.Context, c *Content, ns needles) (at int, damaged bool, err error) {
+	body, err := s.objects().Get(ctx, c.object(), 0, -1)
 	if err != nil {
-		return err
+		return -1, false, disk(err)
 	}
-	for _, j := range waiting {
-		if err := s.unlink(ctx, j); err != nil {
-			return err
-		}
-		if err := s.update(ctx, func(tx *sql.Tx) error {
-			_, err := tx.ExecContext(ctx, `DELETE FROM jobs WHERE job_key=$1`, j.Key)
-			return err
-		}); err != nil {
-			return err
-		}
+	return searchBody(body, c.gzipped(), ns)
+}
+
+// searchBody searches the bytes of a stored file. It closes body.
+func searchBody(body io.ReadCloser, gz bool, ns needles) (at int, damaged bool, err error) {
+	f, err := unpacked(body, gz)
+	if errors.Is(err, format.ErrDamaged) {
+		return -1, true, nil
 	}
-	return nil
+	if err != nil {
+		return -1, false, err
+	}
+	defer f.Close()
+	at, err = ns.inReader(f)
+	if lost := f.lost(); lost != nil {
+		return -1, false, lost
+	}
+	return at, err != nil, nil
 }
 
 // checkpointTries waits about half a minute for readers to end.
@@ -502,12 +579,23 @@ func (s *Store) RemovalPurge(ctx context.Context, id format.RowID) error {
 	if err != nil || j.state != "running" || j.phase != "purge" {
 		return err
 	}
-	var splitting int
-	if err := s.db.Read.QueryRowContext(ctx, `SELECT count(*) FROM jobs j JOIN repos r ON r.repo_id=j.repo_id
-		WHERE j.kind='split_pool' AND r.pool_id=$1`, j.pool[:]).Scan(&splitting); err != nil {
+	// Only a half-made pool is waited for: a split that has none waits for the
+	// removal itself.
+	half := false
+	if err := each(ctx, s.db.Read, func(rows *sql.Rows) error {
+		var payload []byte
+		var w splitWork
+		err := rows.Scan(&payload)
+		if err == nil {
+			err = json.Unmarshal(payload, &w)
+		}
+		half = half || w.Pool != (format.RowID{}) && w.Pool != j.pool
+		return err
+	}, `SELECT j.payload FROM jobs j JOIN repos r ON r.repo_id=j.repo_id
+		WHERE j.kind='split_pool' AND r.pool_id=$1`, j.pool[:]); err != nil {
 		return err
 	}
-	if splitting > 0 {
+	if half {
 		return ErrSplitting
 	}
 	targets, _, err := s.targetSet(ctx, s.db.Read, id)
@@ -517,17 +605,41 @@ func (s *Store) RemovalPurge(ctx context.Context, id format.RowID) error {
 	if err := s.dropTreesAndContents(ctx, j, targets); err != nil {
 		return err
 	}
-	if err := s.runUnlinks(ctx, j.pool); err != nil {
+	if err := s.dropStrays(ctx, j, targets); err != nil {
 		return err
 	}
-	if err := s.dropStrays(ctx, j, targets); err != nil {
+	if err := s.purgeBucket(ctx, j, targets); err != nil {
 		return err
 	}
 	if err := s.exchangeTexts(ctx, j); err != nil {
 		return err
 	}
+	// The own plan names the author of a changeset, also one that went whole.
+	if p := j.p.Plan; p != nil && p.First != nil {
+		if _, ok := targets["tail"][p.First.ChangesetID]; ok {
+			p.First.Author = ""
+		}
+	}
+	// A new message may hold a text that a later removal takes out, and the block
+	// list stays: after the switch nothing reads it. The request holds the texts
+	// themselves, so it goes before forget. All that needs it is done: a run
+	// after a crash finds no literal and has nothing left to exchange.
 	if err := s.update(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `DELETE FROM removal_rewrites WHERE removal_id=$1`, id[:])
+		for _, stmt := range []string{`UPDATE removal_targets SET replacement=NULL WHERE removal_id=$1 AND kind IN ('tail','tag')`,
+			`DELETE FROM removal_rewrites WHERE removal_id=$1`,
+			`UPDATE removals SET request=NULL WHERE removal_id=$1`,
+			// The plan of another one can name what this one takes out.
+			`UPDATE removals SET position=NULL WHERE state<>'running' AND (pool_id=(SELECT pool_id FROM removals WHERE removal_id=$1)
+				OR NOT EXISTS (SELECT 1 FROM pools p WHERE p.pool_id=removals.pool_id))`} {
+			if _, err := tx.ExecContext(ctx, stmt, id[:]); err != nil {
+				return err
+			}
+		}
+		b, err := json.Marshal(j.p)
+		if err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `UPDATE removals SET position=$1 WHERE removal_id=$2`, b, id[:])
 		return err
 	}); err != nil {
 		return err

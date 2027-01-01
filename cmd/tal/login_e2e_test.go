@@ -338,7 +338,7 @@ func TestSignInAgain(t *testing.T) {
 		c, err := clientFor(server.URL, "old")
 		must(t, err)
 		asked := 0
-		c.signInAgain = func(context.Context) error { asked++; c.token = token; return nil }
+		c.signInAgain = func(context.Context) error { asked++; c.Token = token; return nil }
 		var out struct{}
 		_, err = c.call(context.Background(), "ssh_key_add", struct{}{}, &out)
 		if asked != want || (err == nil) != (token == "new") {

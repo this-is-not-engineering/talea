@@ -35,6 +35,9 @@ func eachStore(t *testing.T, f func(t *testing.T, s *Store)) {
 		must(t, err)
 		t.Cleanup(func() { d.Close() })
 		s := New(d, t.TempDir())
+		if bucketed {
+			inBucket(t, s)
+		}
 		// The account that owns the repositories of the tests.
 		exec(t, s, `INSERT INTO principals (principal_id, kind, name, display, created_at) VALUES ($1,'person','ana','',0)`, ana.Principal[:])
 		f(t, s)
@@ -247,6 +250,8 @@ func noFaults(t testing.TB, s *Store) {
 	t.Helper()
 	faults, err := s.CheckRows(ctx)
 	must(t, err)
+	var sum Summary
+	must(t, s.erasedPlaces(ctx, &sum, func(f Fault) { faults = append(faults, f) }))
 	if len(faults) > 0 {
 		t.Fatalf("faults: %v", faults)
 	}

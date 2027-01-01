@@ -30,7 +30,7 @@ var renewEvery = time.Minute
 const Once time.Duration = -1
 
 // StoreJobs are the kinds that Work runs.
-var StoreJobs = []string{"expire", "collect", "unlink", "objects_sweep", "verify_rows", "events_expire", "split_pool"}
+var StoreJobs = []string{"expire", "collect", "unlink", "objects_sweep", "verify_rows", "events_expire", "split_pool", wipeKind}
 
 var errLease = errors.New("store: another worker has the job")
 
@@ -259,7 +259,7 @@ func (s *Store) Work(ctx context.Context, j *Job) (time.Duration, error) {
 		}
 		return 10 * time.Minute, err
 	case "collect":
-		return Once, s.collectJob(ctx, j)
+		return s.collectJob(ctx, j)
 	case "unlink":
 		return Once, s.unlink(ctx, j)
 	case "objects_sweep":
@@ -278,6 +278,12 @@ func (s *Store) Work(ctx context.Context, j *Job) (time.Duration, error) {
 		return 24 * time.Hour, err
 	case "split_pool":
 		return s.splitPool(ctx, j)
+	case wipeKind:
+		var w wipeWork
+		if err := json.Unmarshal(j.Payload, &w); err != nil {
+			return 0, err
+		}
+		return Once, s.wipeGit(ctx, w)
 	case "events_expire":
 		return 24 * time.Hour, errors.Join(s.ExpireEvents(ctx), s.expireChanges(ctx))
 	}

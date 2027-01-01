@@ -57,11 +57,16 @@ type Stored struct {
 	Git       format.GitID
 	Existed   bool  // Repo could read this changeset before the call
 	ExpiresAt int64 // of the draft, in microseconds
-	unused    []string
+	store     *Store
+	unused    []*Content
 }
 
 // Cleanup deletes the files that no row needs. Call it after the answer is sent.
-func (r *Stored) Cleanup() { removeFiles(r.unused) }
+func (r *Stored) Cleanup() {
+	if len(r.unused) > 0 {
+		r.store.discard(false, r.unused...)
+	}
+}
 
 // errStale means that what was read before the transaction is no longer so.
 var errStale = fmt.Errorf("%w: the pool changed during the call", db.ErrUnavailable)
@@ -91,10 +96,16 @@ func (s *Store) StoreChangeset(ctx context.Context, in NewChangeset) (*Stored, e
 	if err != nil {
 		// What was removed must not wait on disk for the sweep.
 		var removed *RemovedError
-		if errors.As(err, &removed) {
-			for _, c := range in.Contents {
+		if errors.As(err, &removed) || errors.Is(err, errRemovalBegan) {
+			all := slices.Clone(in.Contents)
+			for _, o := range in.Objects {
+				if o.Content != nil {
+					all = append(all, o.Content)
+				}
+			}
+			for _, c := range all {
 				if used, err := named(ctx, s.db.Read, c); err == nil && !used {
-					removeFiles([]string{s.contentPath(c)})
+					s.discard(true, c)
 				}
 			}
 		}
@@ -222,7 +233,7 @@ func (s *Store) storeChangeset(ctx context.Context, in NewChangeset, committed i
 	p.committed = committed
 	var out *Stored
 	err = s.db.Tx(ctx, func(tx *sql.Tx) error {
-		out = &Stored{ID: p.id, Git: p.gitID}
+		out = &Stored{ID: p.id, Git: p.gitID, store: s}
 		if err := s.write(ctx, tx, in, p, out); err != nil {
 			return err
 		}
@@ -428,7 +439,7 @@ func (s *Store) write(ctx context.Context, tx *sql.Tx, in NewChangeset, p *plan,
 			return err
 		}
 		if !used {
-			out.unused = append(out.unused, s.contentPath(c))
+			out.unused = append(out.unused, c)
 		}
 	}
 

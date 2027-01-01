@@ -279,3 +279,68 @@ func TestEveryUserOfDBRunsBoth(t *testing.T) {
 		t.Fatal("found no package that imports db")
 	}
 }
+
+// TestHelperMinio makes a bucket and then ends or waits to be killed.
+func TestHelperMinio(t *testing.T) {
+	mode := os.Getenv("TAL_TEST_HOLD_S3")
+	if mode == "" {
+		return
+	}
+	taltest.NewS3(t)
+	fmt.Println("READY")
+	if mode == "kill" {
+		time.Sleep(time.Minute)
+	}
+}
+
+// MinIO and its data end with the test program, also after kill -9.
+func TestNoMinioStaysBehind(t *testing.T) {
+	for _, mode := range []string{"exit", "kill"} {
+		t.Run(mode, func(t *testing.T) {
+			tmp := t.TempDir()
+			cmd := exec.Command(os.Args[0], "-test.run=^TestHelperMinio$")
+			cmd.Env = append(os.Environ(), "TAL_TEST_HOLD_S3="+mode, "TMPDIR="+tmp)
+			out, err := cmd.StdoutPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			defer cmd.Process.Kill()
+			lines := bufio.NewScanner(out)
+			var seen []string
+			for lines.Scan() && lines.Text() != "READY" {
+				seen = append(seen, lines.Text())
+			}
+			if lines.Text() != "READY" {
+				t.Fatalf("the helper did not start a server:\n%s", strings.Join(seen, "\n"))
+			}
+			dirs, err := filepath.Glob(filepath.Join(tmp, "tal-minio-*"))
+			if err != nil || len(dirs) != 1 {
+				t.Fatal(dirs, err)
+			}
+			if mode == "kill" {
+				if !runs(t, dirs[0], 0) {
+					t.Fatal("no server to watch")
+				}
+				if err := cmd.Process.Signal(syscall.SIGKILL); err != nil {
+					t.Fatal(err)
+				}
+			}
+			io.Copy(io.Discard, out)
+			if err := cmd.Wait(); mode == "exit" && err != nil {
+				t.Fatal(err)
+			}
+			for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+				_, err := os.Stat(dirs[0])
+				if errors.Is(err, os.ErrNotExist) && !runs(t, dirs[0], 0) {
+					return
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("still there after the program: %s, directory: %v", dirs[0], err)
+				}
+			}
+		})
+	}
+}

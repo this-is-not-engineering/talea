@@ -4,16 +4,17 @@ Thank you for your help. Talea is built in the order of the [plan](docs/proposal
 
 ## Set up
 
-You need Linux, Go 1.27, git 2.43 or newer, git-lfs and the server programs of PostgreSQL 16 or newer. The tests start their own PostgreSQL. "Try it" in the [README](README.md#try-it) runs a server.
+You need Linux, Go 1.27, git 2.43 or newer, git-lfs, the server programs of PostgreSQL 16 or newer and MinIO. The tests start their own PostgreSQL and MinIO. "Try it" in the [README](README.md#try-it) runs a server.
 
 ```sh
+go install github.com/minio/minio@RELEASE.2025-10-15T17-29-55Z   # once, about 2 minutes: the S3 tests start it
 go build ./...
 go vet ./...
-gofmt -l internal cmd   # must print nothing
+gofmt -l client cmd internal tools   # must print nothing
 go test -timeout 30m ./...
 ```
 
-The whole suite takes several minutes. While you work, name the package: `go test ./internal/store`. Run `go test -race` on the packages that you changed.
+The whole suite takes several minutes. While you work, name the package: `go test ./internal/store`. Run `go test -race` on the packages that you changed. After a change to the table of operations, run `go generate ./client`.
 
 ## Code
 

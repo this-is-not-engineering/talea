@@ -10,6 +10,8 @@ import (
 	"io"
 	"net/http"
 	"os"
+
+	talea "github.com/this-is-not-engineering/talea/client"
 )
 
 // tal mcp is MCP over stdio: each message of in goes to /mcp of the server, and
@@ -57,7 +59,7 @@ func (c *client) forward(ctx context.Context, message []byte, version *string) (
 	}
 	json.Unmarshal(message, &sent) // what is no message, the server refuses
 	body, err := func() ([]byte, error) {
-		res, err := c.request(ctx, "POST", "/mcp", bytes.NewReader(message), func(r *http.Request) {
+		res, err := c.Do(ctx, "POST", "/mcp", bytes.NewReader(message), func(r *http.Request) {
 			r.Header.Set("Content-Type", "application/json")
 			r.Header.Set("Accept", "application/json, text/event-stream")
 			if *version != "" {
@@ -71,7 +73,7 @@ func (c *client) forward(ctx context.Context, message []byte, version *string) (
 			res.Body.Close()
 			return nil, nil
 		}
-		return answered(res)
+		return talea.Answer(res)
 	}()
 	if err != nil {
 		// The client waits for an answer to each request.

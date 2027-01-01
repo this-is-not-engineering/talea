@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	talea "github.com/this-is-not-engineering/talea/client"
 	"github.com/this-is-not-engineering/talea/internal/read"
 	"github.com/this-is-not-engineering/talea/internal/store"
 )
@@ -79,8 +79,8 @@ func importCommand(ctx context.Context, args []string) error {
 		}
 	}
 	if _, err := c.call(ctx, "repo_get", store.RepoGetInput{Repo: repo}, &store.Repository{}); err != nil {
-		var e *apiError
-		if !errors.As(err, &e) || e.Code != "not_found" {
+		var e *talea.Error
+		if !errors.As(err, &e) || e.Code != talea.CodeNotFound {
 			return err
 		}
 		if _, err := c.call(ctx, "repo_create", store.RepoCreateInput{Repo: repo}, &store.Repository{}); err != nil {
@@ -103,7 +103,7 @@ func importCommand(ctx context.Context, args []string) error {
 				return err
 			}
 		}
-		row, err = c.sendBundle(ctx, repo, bundle)
+		err = c.sendBundle(ctx, repo, bundle)
 	}
 	if err != nil {
 		return err
@@ -161,32 +161,18 @@ func credential(ctx context.Context, address string) *store.ImportCredential {
 	return &c
 }
 
-func (c *client) sendBundle(ctx context.Context, repo, file string) (row store.Import, err error) {
-	path, err := repoPath(repo)
-	if err != nil {
-		return row, err
-	}
+func (c *client) sendBundle(ctx context.Context, repo, file string) error {
 	f, err := os.Open(file)
 	if err != nil {
-		return row, err
+		return err
 	}
 	defer f.Close()
 	info, err := f.Stat()
 	if err != nil {
-		return row, err
+		return err
 	}
-	res, err := c.request(ctx, "PUT", path+"/import", f, func(r *http.Request) {
-		r.ContentLength = info.Size()
-		r.Header.Set("Expect", "100-continue")
-	})
-	if err != nil {
-		return row, err
-	}
-	body, err := answered(res)
-	if err != nil {
-		return row, err
-	}
-	return row, json.Unmarshal(body, &row)
+	_, err = c.ImportBundle(ctx, repo, info.Size(), f)
+	return err
 }
 
 // follow shows the progress once a second until the import ends, and then the

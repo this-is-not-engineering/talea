@@ -197,6 +197,8 @@ type edit struct {
 	At  int    `json:"at"`
 	Len int    `json:"len"`
 	New []byte `json:"new"`
+	// Of is the length of the text of a tail that the edits were made from.
+	Of int `json:"of,omitempty"`
 }
 
 // edits gives the places of the needles in b, ascending and without overlap.
@@ -222,7 +224,7 @@ func (ns needles) edits(b []byte) []edit {
 				from = max(next, at+1)
 				continue
 			}
-			out = append(out, edit{at, n.size(), n.mask})
+			out = append(out, edit{At: at, Len: n.size(), New: n.mask})
 			from = at + n.size()
 		}
 	}

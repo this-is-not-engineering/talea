@@ -4,13 +4,16 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"fmt"
 	"io"
 	"io/fs"
+	"math/rand/v2"
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -209,6 +212,36 @@ func holding(t *testing.T, dir, text string) (found []string) {
 		t.Fatal(err)
 	}
 	return found
+}
+
+// A removal ends whose path takes a file that is gone: the new git copy and the
+// purge need none of its bytes.
+func TestRemovalOfLostFile(t *testing.T) {
+	eachServed(t, func(t *testing.T, e *served) {
+		repo := e.repo("ana/app")
+		tip := e.commit(repo, "one", map[string]string{".env": "a template", "f": "1\n"})
+		e.set(repo, "refs/heads/main", format.ID{}, tip)
+		trimmed(t, t.TempDir(), "clone", "--quiet", e.url("ana/app"), "was")
+		lost := format.ID(sha256.Sum256([]byte("a template")))
+		files, err := filepath.Glob(filepath.Join(e.c.DataDir, "contents", "*", "*", lost.String()+".*"))
+		e.must(err)
+		if len(files) != 1 {
+			t.Fatal(files)
+		}
+		e.must(os.Remove(files[0]))
+		made, err := e.s.RemovalCreate(bg, e.ana, store.RemovalCreateInput{Repo: "ana/app",
+			Files: []store.RemovalFile{{Path: ".env"}}})
+		e.must(err)
+		e.removalJobs()
+		e.startRemoval(made.RemovalID)
+		e.removalJobs()
+		e.removalDone(made.RemovalID)
+		dir := t.TempDir()
+		trimmed(t, dir, "clone", "--quiet", e.url("ana/app"), "now")
+		if got := trimmed(t, dir+"/now", "show", "origin/main:.env"); !strings.HasPrefix(got, "erased ") {
+			t.Errorf(".env is %q", got)
+		}
+	})
 }
 
 // What the collector dropped, an upload and an LFS object with the same bytes
@@ -569,4 +602,188 @@ func TestRemovalArrivesInRound(t *testing.T) {
 			})
 		})
 	}
+}
+
+// A push of the same rewrite, by git, after the new copy is built: the removal
+// takes another id and brings the copy to it.
+func TestRemovalSameRewritePushed(t *testing.T) {
+	eachServed(t, func(t *testing.T, e *served) {
+		const secret = "pw-4711-abc"
+		app := e.repo("ana/app")
+		e.set(app, "refs/heads/main", format.ID{}, e.commit(app, "clean", map[string]string{"f": "1\n"}))
+		_, err := e.s.RepoFork(bg, e.ana, e.server, store.RepoForkInput{Repo: "ana/app", To: "ana/fork"})
+		e.must(err)
+		e.forkJobs("base", "git_copy")
+		e.must(e.c.Hooks())
+		dir := t.TempDir()
+		trimmed(t, dir, "clone", "--quiet", e.url("ana/app"), "was")
+		was := dir + "/was"
+		// Fixed name and time: the same file and message give the same commit.
+		write := func(text string) {
+			e.must(os.WriteFile(filepath.Join(was, "s.env"), []byte("S="+text+"\n"), 0o600))
+			trimmed(t, was, "add", "s.env")
+			trimmed(t, was, "commit", "--quiet", "-m", "settings")
+		}
+		write(secret)
+		trimmed(t, was, "push", "--quiet", "origin", "HEAD:main")
+		id := e.block(secret)
+		e.startRemoval(id)
+		same := ""
+		fault.Hook = func(point string) {
+			if point != "removal.copies" || same != "" {
+				return
+			}
+			trimmed(t, was, "checkout", "--quiet", "-b", "again", "HEAD^")
+			write("***REMOVED***")
+			same = trimmed(t, was, "rev-parse", "HEAD")
+			trimmed(t, was, "push", "--quiet", e.url("ana/fork"), "HEAD:again")
+		}
+		defer func() { fault.Hook = nil }()
+		e.removalJobs()
+		if same == "" {
+			t.Fatal("the point was not reached")
+		}
+		e.removalDone(id)
+		trimmed(t, dir, "clone", "--quiet", e.url("ana/app"), "now")
+		raw := trimmed(t, dir+"/now", "cat-file", "commit", "origin/main")
+		if !strings.Contains(raw, "\nx-duplicate 1\n") || trimmed(t, dir+"/now", "show", "origin/main:s.env") != "S=***REMOVED***" {
+			t.Error("the commit of the source:", raw)
+		}
+		trimmed(t, dir, "clone", "--quiet", e.url("ana/fork"), "fork")
+		if got := trimmed(t, dir+"/fork", "rev-parse", "origin/again"); got != same {
+			t.Error("the pushed commit:", got, same)
+		}
+		faults, err := NoRetired(bg, e.s, e.c.DataDir, func(f store.Fault) { t.Error(f) })
+		e.must(err)
+		if found, _ := e.checkCopies(true); faults != 0 || len(found) != 0 {
+			t.Error("tal verify:", faults, found)
+		}
+		if found := holding(t, e.c.DataDir, secret); len(found) > 0 {
+			t.Error("the text is still in", found)
+		}
+	})
+}
+
+// A push of the same rewrite when the new copies and base are built: they are
+// built again, so they keep their deltas and the base has no tip without a row.
+func TestRemovalSameRewritePushedAfterCopies(t *testing.T) {
+	eachServed(t, func(t *testing.T, e *served) {
+		const secret = "pw-4711-abc"
+		app := e.repo("ana/app")
+		root := e.commit(app, "clean", map[string]string{"f": "1\n"})
+		e.set(app, "refs/heads/main", format.ID{}, root)
+		// The open repository that takes the push: it is made before what is
+		// removed arrives, and gets no git copy that could borrow it.
+		fork := func(to string) format.RowID {
+			made, err := e.s.RepoFork(bg, e.ana, e.server, store.RepoForkInput{Repo: "ana/app", To: to})
+			e.must(err)
+			return made.ID
+		}
+		fork("ana/other")
+		e.exec(`DELETE FROM jobs WHERE kind IN ('base','git_copy')`)
+		e.must(e.c.Hooks())
+		dir := t.TempDir()
+		trimmed(t, dir, "clone", "--quiet", e.url("ana/app"), "was")
+		was := dir + "/was"
+		commit := func(message, name, text string) string {
+			e.must(os.WriteFile(filepath.Join(was, name), []byte(text), 0o600))
+			trimmed(t, was, "add", name)
+			trimmed(t, was, "commit", "--quiet", "-m", message)
+			return trimmed(t, was, "rev-parse", "HEAD")
+		}
+		// A file that changes a little in each commit: only deltas keep it small.
+		settings := commit("settings", "s.env", "S="+secret+"\n")
+		random := rand.New(rand.NewPCG(1, 2))
+		lines := make([]string, 1000)
+		for i := range lines {
+			lines[i] = fmt.Sprintf("%016x%016x", random.Uint64(), random.Uint64())
+		}
+		for i := range 20 {
+			lines[i] = "changed"
+			commit(fmt.Sprint("change ", i), "data", strings.Join(lines, "\n"))
+		}
+		commit("later", "l", "l\n")
+		trimmed(t, was, "push", "--quiet", "origin", "HEAD:work")
+		affected := fork("ana/fork")
+		e.forkJobs("base", "git_copy")
+
+		pool, err := e.c.pool(bg, app)
+		e.must(err)
+		base := func() (dir string, tips []format.GitID) {
+			b, _, err := e.s.BaseOf(bg, pool, format.RowID{})
+			e.must(err)
+			if b == nil {
+				t.Fatal("no base")
+			}
+			return filepath.Join(e.c.baseDir(b.ID), "r.git"), b.Tips
+		}
+		old, _ := base()
+		was1 := packBytes(t, old) // all of the history, with deltas
+
+		id := e.block(secret)
+		e.startRemoval(id)
+		pushed := false
+		fault.Hook = func(point string) {
+			if point != "removal.switch_round" || pushed {
+				return
+			}
+			pushed = true
+			trimmed(t, was, "checkout", "--quiet", "-b", "again", settings+"^")
+			commit("settings", "s.env", "S=***REMOVED***\n")
+			trimmed(t, was, "push", "--quiet", e.url("ana/other"), "HEAD:again")
+		}
+		defer func() { fault.Hook = nil }()
+		e.removalJobs()
+		if !pushed {
+			t.Fatal("the point was not reached")
+		}
+		e.removalDone(id)
+		now, tips := base()
+		for name, dir := range map[string]string{"the source": e.copyDir(app), "the fork": e.copyDir(affected), "the base": now} {
+			if got := packBytes(t, dir); got > was1+was1/5 {
+				t.Errorf("%s has %d bytes, the old base had %d", name, got, was1)
+			}
+		}
+		rows, err := e.s.Reachable(bg, app, tips)
+		e.must(err)
+		if len(tips) == 0 || slices.Contains(rows, false) {
+			t.Error("tips of the base without a row:", tips, rows)
+		}
+		trimmed(t, dir, "clone", "--quiet", e.url("ana/app"), "now")
+		if raw := trimmed(t, dir+"/now", "cat-file", "commit", "origin/work~21"); !strings.Contains(raw, "\nx-duplicate 1\n") {
+			t.Error("the commit of the source:", raw)
+		}
+		faults, err := NoRetired(bg, e.s, e.c.DataDir, func(f store.Fault) { t.Error(f) })
+		e.must(err)
+		if found, _ := e.checkCopies(true); faults != 0 || len(found) != 0 {
+			t.Error("tal verify:", faults, found)
+		}
+		if found := holding(t, e.c.DataDir, secret); len(found) > 0 {
+			t.Error("the text is still in", found)
+		}
+	})
+}
+
+// A fork that dropped a branch of the base does not reach the new tip of it, and
+// its new copy still borrows from the new base.
+func TestRemovalForkWithoutABaseTip(t *testing.T) {
+	eachServed(t, func(t *testing.T, e *served) {
+		const secret = "pw-4711-abc"
+		app := e.repo("ana/app")
+		root := e.commit(app, "clean", map[string]string{"f": "1\n"})
+		tip := e.commit(app, "settings", map[string]string{"s.env": "S=" + secret}, root)
+		e.set(app, "refs/heads/main", format.ID{}, root)
+		e.set(app, "refs/heads/work", format.ID{}, tip)
+		made, err := e.s.RepoFork(bg, e.ana, e.server, store.RepoForkInput{Repo: "ana/app", To: "ana/fork"})
+		e.must(err)
+		e.forkJobs("base", "git_copy")
+		e.set(made.ID, "refs/heads/work", tip, format.ID{})
+		id := e.block(secret)
+		e.startRemoval(id)
+		e.removalJobs()
+		e.removalDone(id)
+		if found := holding(t, e.c.DataDir, secret); len(found) > 0 {
+			t.Error("the text is still in", found)
+		}
+	})
 }

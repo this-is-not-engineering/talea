@@ -466,80 +466,124 @@ func TestRemovalWhileLandingEndToEnd(t *testing.T) {
 }
 
 // A database from before the removal brings the text back; the file under
-// removals/ removes it again, with the same new ids (removal.md, test 14).
+// removals/ removes it again, with the same new ids (removal.md, test 14). Two
+// removals, of which one file and one message hold both texts.
 func TestRemovalRestoreEndToEnd(t *testing.T) {
 	taltest.EachDB(t, func(t *testing.T, dsn string) {
-		f := newForge(t, dsn)
-		one, two := secretText(), secretText()
-		f.commit(f.work, "one "+one, "one.env", "A="+one+"\n", "stays.txt", "stays\n")
-		f.commit(f.work, "two", "two.env", "B="+two+"\n")
-		f.commit(f.work, "after", "after.txt", "after\n")
-		f.push(f.work, "origin", "HEAD:main")
-		f.p.cmd.Process.Signal(syscall.SIGTERM)
-		f.p.wait(t)
-		backup := strings.TrimSpace(ok(t, nil, "backup", "--config", f.in.config, t.TempDir()))
-		f.start()
-		for _, secret := range []string{one, two} {
-			id := f.block(secret)
-			f.startRemoval(id)
-			f.removal(id, "done", "")
-		}
-		refs := f.refIDs()
-		old := f.in.dataDir
-		f.p.cmd.Process.Signal(syscall.SIGTERM)
-		f.p.wait(t)
-
-		// The old database and contents, the keys, and the newest removals/.
-		database := "sqlite"
+		t.Run("disk", func(t *testing.T) { restoreRemovals(t, dsn, nil) })
 		if strings.HasPrefix(dsn, "postgres") {
-			database = emptyDatabase(t, dsn)
+			dsn = emptyDatabase(t, dsn)
 		}
-		f.in, f.dsn = install(t, database), database
-		ok(t, nil, "restore", "--config", f.in.config, backup)
-		for _, part := range []string{"keys", "removals"} {
-			must(t, filepath.WalkDir(filepath.Join(old, part), func(path string, d fs.DirEntry, err error) error {
-				if err != nil || d.IsDir() {
-					return err
-				}
-				rel, err := filepath.Rel(old, path)
-				if err != nil {
-					return err
-				}
-				b, err := os.ReadFile(path)
-				if err != nil {
-					return err
-				}
-				to := filepath.Join(f.in.dataDir, rel)
-				if err := os.MkdirAll(filepath.Dir(to), 0o700); err != nil {
-					return err
-				}
-				return os.WriteFile(to, b, 0o600)
-			}))
-		}
-		if len(holds(t, f, one)) == 0 {
-			t.Fatal("the backup does not hold the text")
-		}
-		f.start()
-		for until := time.Now().Add(90 * time.Second); ; time.Sleep(500 * time.Millisecond) {
-			var list struct {
-				Removals []removalState `json:"removals"`
-			}
-			must200(t, f.p.url, f.admin, "removal_list", `{}`, &list)
-			if len(list.Removals) == 2 && list.Removals[0].State == "done" && list.Removals[1].State == "done" {
-				break
-			}
-			if time.Now().After(until) {
-				t.Fatalf("not run again: %+v\n%s", list, f.p.logged())
-			}
-		}
-		for _, secret := range []string{one, two} {
-			if found := holds(t, f, secret); len(found) > 0 {
-				t.Errorf("the text is still in: %s", strings.Join(found, ", "))
-			}
-		}
-		if got := f.refIDs(); got != refs {
-			t.Errorf("the ids after the restore:\n%s\nbefore it:\n%s", got, refs)
-		}
-		f.stopped()
+		t.Run("bucket", func(t *testing.T) { restoreRemovals(t, dsn, taltest.NewS3(t)) })
 	})
+}
+
+// restoreRemovals keeps the contents on disk, or with fake in its bucket.
+func restoreRemovals(t *testing.T, dsn string, fake *taltest.S3) {
+	f := newForge(t, dsn)
+	// The new install has the same bucket.
+	inFake := func() {
+		b, err := os.ReadFile(f.in.config)
+		must(t, err)
+		must(t, os.WriteFile(f.in.config, []byte(strings.Replace(string(b), "{", `{"contents":`+fake.Contents("main")+`,`, 1)), 0o600))
+	}
+	one, two := secretText(), secretText()
+	f.commit(f.work, "one "+one, "one.env", "A="+one+"\n", "stays.txt", "stays\n")
+	f.commit(f.work, "two "+one+" and "+two, "two.env", "B="+two+"\n", "both.env", "keep\n"+one+"\nalso\n"+two+"\n")
+	f.commit(f.work, "after", "after.txt", "after\n")
+	f.push(f.work, "origin", "HEAD:main")
+	if fake != nil {
+		bucketed(t, f, fake) // leaves the server stopped
+	} else {
+		f.p.cmd.Process.Signal(syscall.SIGTERM)
+		f.p.wait(t)
+	}
+	backup := strings.TrimSpace(ok(t, nil, "backup", "--config", f.in.config, t.TempDir()))
+	f.start()
+	// A commit that the backup does not have, as with a backup of last night.
+	f.commit(f.work, "late "+one, "late.txt", "C="+two+"\n")
+	f.push(f.work, f.url(f.admin, "ana/shop"), "HEAD:late") // another port now
+	for _, secret := range []string{one, two} {
+		id := f.block(secret)
+		f.startRemoval(id)
+		f.removal(id, "done", "")
+	}
+	// The restored server has no late branch.
+	var refs strings.Builder
+	for line := range strings.Lines(f.refIDs()) {
+		if !strings.HasSuffix(line, "refs/heads/late\n") {
+			refs.WriteString(line)
+		}
+	}
+	old := f.in.dataDir
+	f.p.cmd.Process.Signal(syscall.SIGTERM)
+	f.p.wait(t)
+
+	// The old database and contents, the keys, and the newest removals/.
+	database := "sqlite"
+	if strings.HasPrefix(dsn, "postgres") {
+		database = emptyDatabase(t, dsn)
+	}
+	f.in, f.dsn = install(t, database), database
+	parts := []string{"keys", "removals"}
+	if fake != nil {
+		inFake()
+		parts = parts[:1] // the records are in the bucket
+	}
+	_, errs, code := tal(t, nil, "", "", "restore", "--config", f.in.config, backup)
+	if code != 0 || fake != nil && !strings.Contains(errs, "not counted as faults") {
+		t.Fatalf("restore: exit %d\n%s", code, errs)
+	}
+	for _, part := range parts {
+		must(t, filepath.WalkDir(filepath.Join(old, part), func(path string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return err
+			}
+			rel, err := filepath.Rel(old, path)
+			if err != nil {
+				return err
+			}
+			b, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			to := filepath.Join(f.in.dataDir, rel)
+			if err := os.MkdirAll(filepath.Dir(to), 0o700); err != nil {
+				return err
+			}
+			return os.WriteFile(to, b, 0o600)
+		}))
+	}
+	if fake == nil && len(holds(t, f, one)) == 0 {
+		t.Fatal("the backup does not hold the text")
+	}
+	f.start()
+	for until := time.Now().Add(90 * time.Second); ; time.Sleep(500 * time.Millisecond) {
+		var list struct {
+			Removals []removalState `json:"removals"`
+		}
+		must200(t, f.p.url, f.admin, "removal_list", `{}`, &list)
+		if len(list.Removals) == 2 && list.Removals[0].State == "done" && list.Removals[1].State == "done" {
+			break
+		}
+		if time.Now().After(until) {
+			t.Fatalf("not run again: %+v\n%s", list, f.p.logged())
+		}
+	}
+	for _, secret := range []string{one, two} {
+		if found := holds(t, f, secret); len(found) > 0 {
+			t.Errorf("the text is still in: %s", strings.Join(found, ", "))
+		}
+		if fake != nil && fake.Contains(secret) {
+			t.Error("the bucket still has the text")
+		}
+	}
+	if got := f.refIDs(); got != refs.String() {
+		t.Errorf("the ids after the restore:\n%s\nbefore it:\n%s", got, refs.String())
+	}
+	if got, want := taltest.Git(t, f.cloned("ana/shop"), "show", "HEAD:both.env"), "keep\n"+masked+"\nalso\n"+masked+"\n"; got != want {
+		t.Errorf("the file with both texts: %q", got)
+	}
+	f.stop()
+	verify(t, f.in.config)
 }

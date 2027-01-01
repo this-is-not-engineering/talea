@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"io/fs"
 	"slices"
 
 	"github.com/this-is-not-engineering/talea/internal/access"
@@ -25,6 +26,9 @@ type Summary struct {
 	Tags            int `json:"tags"`
 	FilesWithoutRow int `json:"files_without_row"` // younger than 7 days: no fault
 	Faults          int `json:"faults"`
+	// Of tal restore: lost files of pools in which a removal has not ended: no fault.
+	LeftOut      int `json:"left_out,omitempty"`
+	LeftOutPools int `json:"left_out_pools,omitempty"`
 	// The git copies are checked in gitcopy. One that moved in each try to
 	// compare it is busy, which is no fault.
 	Copies     int            `json:"copies"`
@@ -172,7 +176,9 @@ func (s *Store) Verify(ctx context.Context, rebuildReached bool, report func(Fau
 		return sum, err
 	}
 	for _, p := range pools {
-		v := &verifier{Store: New(s.db, s.dir), pool: p.id, key: p.key, contents: map[format.ID]blobInfo{},
+		one := New(s.db, s.dir)
+		one.bucket, one.cache = s.bucket, s.cache
+		v := &verifier{Store: one, pool: p.id, key: p.key, contents: map[format.ID]blobInfo{},
 			trees: map[format.ID]format.GitID{}, sum: &sum, report: report}
 		for _, check := range []func(context.Context) error{v.checkContents, v.checkTrees, v.checkChangesets, v.checkTags} {
 			if err := check(ctx); err != nil {
@@ -182,6 +188,9 @@ func (s *Store) Verify(ctx context.Context, rebuildReached bool, report func(Fau
 	}
 
 	if err := s.noErasedText(ctx, &sum, report); err != nil {
+		return sum, err
+	}
+	if err := s.erasedPlaces(ctx, &sum, report); err != nil {
 		return sum, err
 	}
 
@@ -266,10 +275,23 @@ func (v *verifier) checkContents(ctx context.Context) error {
 }
 
 // contentBytes tells whether the file of c holds what the rows say.
-func (v *verifier) contentBytes(ctx context.Context, c *Content) (bool, error) {
-	f, err := openFile(v.contentPath(c), c.Size)
+func (v *verifier) contentBytes(ctx context.Context, c *Content) (ok bool, err error) {
+	// An answer of the bucket that is cut is asked for again.
+	err = retry(ctx, func() error {
+		ok, err = v.readContent(ctx, c)
+		return err
+	})
+	return ok, err
+}
+
+func (v *verifier) readContent(ctx context.Context, c *Content) (bool, error) {
+	f, err := v.stored(ctx, c)
 	if err != nil {
-		return false, nil // missing or unreadable: a fault
+		// Missing or unreadable is a fault. A bucket that does not answer is not.
+		if v.bucket != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, format.ErrDamaged) {
+			return false, err
+		}
+		return false, nil
 	}
 	defer f.Close()
 	h := format.NewContentHash(uint64(c.Size))
@@ -279,6 +301,9 @@ func (v *verifier) contentBytes(ctx context.Context, c *Content) (bool, error) {
 		w = io.MultiWriter(h, &small)
 	}
 	if _, err := io.Copy(w, f); err != nil {
+		if v.bucket != nil {
+			return false, f.lost()
+		}
 		return false, nil
 	}
 	if id, git, err := h.Sum(); err != nil || id != c.ID || git != c.Git {

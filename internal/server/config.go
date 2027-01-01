@@ -16,6 +16,8 @@ import (
 	"strings"
 
 	"github.com/this-is-not-engineering/talea/internal/access"
+	"github.com/this-is-not-engineering/talea/internal/db"
+	"github.com/this-is-not-engineering/talea/internal/store"
 )
 
 // DefaultConfig is the file that the commands read without --config.
@@ -42,6 +44,28 @@ type Config struct {
 
 	host    string // of public_url, as access.Host wants it
 	proxies []netip.Prefix
+	bucket  *store.BucketConfig // of contents; nil: disk
+}
+
+// Bucket opens the bucket of contents, nil if they are on disk.
+func (c *Config) Bucket() (*store.Bucket, error) {
+	if c.bucket == nil {
+		return nil, nil
+	}
+	return store.OpenBucket(*c.bucket)
+}
+
+// Store is the native store of this configuration.
+func (c *Config) Store(d *db.DB) (*store.Store, error) {
+	b, err := c.Bucket()
+	if err != nil {
+		return nil, err
+	}
+	s := store.New(d, c.DataDir)
+	if b != nil {
+		s.UseBucket(b)
+	}
+	return s, nil
 }
 
 // Load reads a configuration file and refuses what this release cannot do.
@@ -98,10 +122,10 @@ func (c *Config) check() error {
 		}
 		c.proxies = append(c.proxies, p)
 	}
-	switch {
-	case string(c.Contents) != `"disk"`:
-		return errors.New(`contents: only "disk" is built`)
-	case c.InternalAddr != "":
+	if c.bucket, err = store.ParseContents(c.Contents); err != nil {
+		return err
+	}
+	if c.InternalAddr != "" {
 		return errors.New("internal_addr: several servers are not built")
 	}
 	return access.CheckIssuers(c.Issuers, strings.TrimSuffix(c.PublicURL, "/"))

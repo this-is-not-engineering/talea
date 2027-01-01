@@ -270,7 +270,7 @@ One function serves `changeset_create`, `land`, `changeset_combine`, import and 
 
 In one transaction:
 
-4. Call `LockPool`. Read `pools.salt_key` and the removals of the pool. If the key, a parent's git id or the list of removals is not the one used in step 3, run again. If a removal is in the phase `hold` and a parent waits for its new value, answer `unavailable` (`removal.md`).
+4. Call `LockPool`. Read `pools.salt_key` and the removals of the pool. If the key, a parent's git id or the list of removals is not the one used in step 3, run again. If a removal is in the phase `hold` and a parent waits for its new value, answer `unavailable` (`removal.md`, which names the other cases of that phase).
 5. Insert `contents`, in order of id, then `trees`, bases first. Both do nothing if the row exists. A new content that is an LFS pointer also gets a row in `lfs_pointers` (`large-files.md`).
 6. Choose the chain with the query under "Chains". Read the parent's row here again: a move may have changed its chain.
 7. Insert `changesets`, or do nothing if the id exists. **Only if it was inserted**, insert `changeset_parents`, `changeset_files` and `changeset_trees`.
@@ -399,7 +399,7 @@ For an expired upload: lock the pool, delete the row, and call `collect` with it
 5. Delete each content, remembered or given, that has no row in `changeset_files`, `uploads` or `lfs_objects`.
 6. Put the names of the files into a job `unlink`, `run_after` in 14 days, payload `{"pool": "…", "names": […]}`, at most 1,000 names.
 
-The delete of the `collect` job is in the same transaction as its work. If the pool has no repository and no other `collect` job then, delete its `git_trees` and `snapshots`, and the pool.
+The delete of the `collect` job is in the same transaction as its work. If the pool has no repository and no other `collect` job then, delete its `git_trees` and `snapshots`, and the pool. Like `expire`, the job leaves a pool alone while a removal in it is `blocked` or `running`, and tries again a minute later: a changeset that it would take can have a new form that the removal has yet to switch to.
 
 **Why a create is safe against this.** A create inserts a row that points to a content, tree or parent. If the collector deletes it first, the insert finds no target and gets a foreign key error, and the create runs again: it writes the content again, or answers `not_found` for the parent. If the create is first, the delete gets the error and the collector runs again.
 
@@ -477,7 +477,7 @@ For 5,687 changesets, all trees, changesets and `reached` took 0.9 s `[P]`. The 
 1. Make `<dir>/<UTC time>.partial/`.
 2. SQLite: `VACUUM INTO '…/tal.db'` on an own connection. PostgreSQL: `pg_dump -Fc`. Both give one consistent state while others write, and the collector goes on.
 3. Read the names of the content files from that same state: on SQLite from the copy, on PostgreSQL in a transaction whose snapshot `pg_dump --snapshot` also used. This connection sets `idle_in_transaction_session_timeout` and `statement_timeout` to 0. For each `file_name`: hard-link it from the newest finished backup in `<dir>` if it is there. Otherwise copy it. If a file is missing, a removal ran meanwhile: start again. If it is missing again, stop with an error.
-4. Copy `removals/`. `fsync` everything. `keys/` is **not** copied, and the command says so at its end: keep a copy of it in another place.
+4. Copy `removals/`. `fsync` everything. `keys/` is **not** copied, and the command says so at its end: keep a copy of it in another place. With a bucket, step 3 is left out: the contents stay in the bucket, and its versions keep what was deleted. `tal restore` then needs the same `contents` setting, and puts back the missing files of `removals/`.
 5. Write `manifest.json` (release, schema version, database kind, counts, time). Rename the directory without `.partial`.
 
 To drop an old backup, delete its directory. A backup must end within 14 days, or step 5 refuses. The database copy holds `salt_key`, token hashes and all messages, so protect it like the server. With PostgreSQL and archived logs, copy the contents **after** the time you want to return to. In a bucket, versions do this part (`servers.md`).
@@ -488,7 +488,7 @@ To drop an old backup, delete its directory. A backup must end within 14 days, o
 2. Copy missing files to `contents/` and `removals/`. Never delete one there.
 3. SQLite: copy to a temporary name, `fsync`, rename. PostgreSQL: `pg_restore --single-transaction --exit-on-error` into an empty database.
 4. Do what `tal db restored` does (`servers.md`), and set `lease_until = 0` in `jobs`.
-5. Run `tal verify`. Start the server only if it passes.
+5. Run `tal verify`. Start the server only if it passes. A missing file is not a fault in a pool in which a removal of `removals/` has not ended. A damaged file is one. The command prints how many missing files of how many pools it left out (`removal.md`).
 
 ## How large, how fast
 
@@ -552,7 +552,7 @@ The disk of the test machine does not wait for its own cache (`nobarrier`). On a
 - **What was removed does not come back.** `RefuseRemoved` runs in every create and upload, and once more under the lock of the pool if a removal began meanwhile. A split takes the block list along.
 - **SHA-1 collisions.** The unique git ids keep the first file. The second gets `invalid`.
 - **Limits** on uploads and drafts belong to the access part. Without them one account can fill the disk for 14 days.
-- **The file of a deleted content stays on disk for 14 days.** Nobody can read it through the server, because it has no row. A removal of a secret must not wait: it deletes the files at once, and runs the waiting `unlink` jobs of the pool.
+- **The file of a deleted content stays on disk for 14 days.** Nobody can read it through the server, because it has no row. A removal of a secret must not wait: it deletes at once the files that hold the text, also those that wait for a job `unlink` (`removal.md`, "`purge`").
 
 ## Left out
 
@@ -645,7 +645,7 @@ From memory, not read again: `CREATE INDEX CONCURRENTLY`, `syncfs`, advisory loc
 - A forced push that drops very many commits. It writes one draft for each.
 - The speed of "create and move" with the join of chains and the drafts of step 8. The table has it without them.
 - The other parts' share of `moveRefs`, `repo_fork`, `expire` and `purge_repo`.
-- A real power loss. A bucket. Several servers.
+- A real power loss. A cloud object store other than one run by hand (see `servers.md`). Several servers.
 - `forced`, the walk over chains for protected branches, `draft_keep`, the daily limit in step 9 of create, the renewal of leases.
 - The delay before `unlink`. The probe deleted at once, which is harder for the races.
 - The answers for SHA-1 collisions. They follow from the unique indexes.

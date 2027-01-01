@@ -8,7 +8,9 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"slices"
 	"strings"
@@ -113,6 +115,7 @@ func idList(ctx context.Context, q querier, stmt string, args ...any) (out []for
 type storedContent struct {
 	Content
 	pointerOnly bool // only LFS names it
+	created     int64
 }
 
 // contentsSince gives the contents of the pool that were made from then on, in
@@ -125,13 +128,13 @@ func (s *Store) contentsSince(ctx context.Context, pool format.RowID, since int6
 		var id []byte
 		var c storedContent
 		var lfs, listed int
-		err := rows.Scan(&id, &c.name, &c.Size, &lfs, &listed)
+		err := rows.Scan(&id, &c.name, &c.Size, &c.created, &lfs, &listed)
 		if err == nil {
 			c.ID, c.pool, c.pointerOnly = format.ID(id), pool, lfs != 0 && listed == 0
 			out = append(out, c)
 		}
 		return err
-	}, `SELECT c.content_id, c.file_name, c.size,
+	}, `SELECT c.content_id, c.file_name, c.size, c.created_at,
 		CASE WHEN EXISTS (SELECT 1 FROM lfs_objects l WHERE l.pool_id=c.pool_id AND l.oid=c.content_id) THEN 1 ELSE 0 END,
 		CASE WHEN EXISTS (SELECT 1 FROM changeset_files f WHERE f.pool_id=c.pool_id AND f.content_id=c.content_id) THEN 1 ELSE 0 END
 		FROM contents c WHERE c.pool_id=$1 AND c.created_at>=$2 AND c.content_id>$3 ORDER BY c.content_id LIMIT $4`,
@@ -140,8 +143,8 @@ func (s *Store) contentsSince(ctx context.Context, pool format.RowID, since int6
 }
 
 // searchFile gives the place in ns of a needle that the content holds, or -1.
-func (s *Store) searchFile(c *Content, ns needles) (int, error) {
-	r, err := openFile(s.contentPath(c), c.Size)
+func (s *Store) searchFile(ctx context.Context, c *Content, ns needles) (int, error) {
+	r, err := s.open(ctx, c)
 	if err != nil {
 		return -1, disk(err)
 	}
@@ -161,7 +164,7 @@ func (s *Store) search(ctx context.Context, j *job, since int64) error {
 		after = j.p.Scanned
 	}
 	// What a row of this removal made is the new text, not a target.
-	made := map[format.ID]bool{}
+	made, taken := map[format.ID]bool{}, map[format.ID]bool{}
 	targets, err := removalTargets(ctx, s.db.Read, j.id)
 	if err != nil {
 		return err
@@ -170,30 +173,79 @@ func (s *Store) search(ctx context.Context, j *job, since int64) error {
 		if t.kind == "content" && len(t.replacement) == 32 {
 			made[format.ID(t.replacement)] = true
 		}
+		if t.kind == "content" || t.kind == "lfs" {
+			taken[t.id] = true
+		}
+	}
+	saveRequest := func(tx *sql.Tx) error {
+		b, err := json.Marshal(j.req)
+		if err != nil {
+			return err
+		}
+		// A cancel or a from since the job was read has deleted the request.
+		_, err = tx.ExecContext(ctx, `UPDATE removals SET request=$1 WHERE removal_id=$2
+			AND state IN ('blocked','running')`, b, j.id[:])
+		return err
 	}
 	for len(j.ns) > 0 {
 		batch, err := s.contentsSince(ctx, j.pool, since, after, scanStep)
 		if err != nil {
 			return err
 		}
-		for _, c := range batch {
+		var read []storedContent
+		var list []*Content
+		for i, c := range batch {
 			after = c.ID[:]
 			if j.seen != nil {
 				j.seen[c.ID] = true
 			}
-			if made[c.ID] {
+			if !made[c.ID] {
+				read, list = append(read, c), append(list, &batch[i].Content)
+			}
+		}
+		at, errs := s.searchEach(ctx, j.ns, list)
+		for i, c := range read {
+			found, err := at[i], errs[i]
+			// A restore of a backup: the run before this one wiped the file.
+			gone := errors.Is(err, fs.ErrNotExist)
+			if gone && taken[c.ID] {
 				continue
 			}
-			found, err := s.searchFile(&c.Content, j.ns)
-			if err != nil {
+			// Also one that its record cannot name, as a file that came during the
+			// removal: the bytes are gone, so it goes whole. In a bucket also an older one
+			// that no path keeps.
+			late := gone && j.startedAt.Valid && c.created >= j.startedAt.Int64
+			if gone && !late && s.bucket != nil {
+				if !c.pointerOnly {
+					// As a version that came after the plan: only if no path keeps it.
+					goes, err := lateVersions(ctx, s.db.Read, j, []format.ID{c.ID})
+					if err != nil {
+						return err
+					}
+					late = len(goes) > 0
+				}
+			}
+			if err != nil && !late {
 				return err
 			}
-			if found < 0 {
+			if !late && found < 0 {
 				continue
 			}
 			kind := "content"
 			if c.pointerOnly {
 				kind = "lfs"
+			} else if late {
+				j.req.Erase = append(j.req.Erase, c.ID)
+				// Both at once, and before the position moves past the content.
+				if err := s.update(ctx, func(tx *sql.Tx) error {
+					if err := insertTarget(ctx, tx, j.id, j.pool, kind, c.ID); err != nil {
+						return err
+					}
+					return saveRequest(tx)
+				}); err != nil {
+					return err
+				}
+				continue
 			}
 			if err := add(kind, c.ID); err != nil {
 				return err
@@ -269,6 +321,11 @@ func (s *Store) search(ctx context.Context, j *job, since int64) error {
 		}
 		j.whole = true
 	}
+	if j.req.Again {
+		if whole, err = s.notErased(ctx, j.pool, whole); err != nil {
+			return err
+		}
+	}
 	// The plan has shown what the scan takes; later only some versions go.
 	if j.phase != "scan" {
 		if whole, err = lateVersions(ctx, s.db.Read, j, whole); err != nil {
@@ -282,18 +339,43 @@ func (s *Store) search(ctx context.Context, j *job, since int64) error {
 	}
 	if len(whole) > 0 {
 		j.req.Erase = append(j.req.Erase, whole...)
-		b, err := json.Marshal(j.req)
-		if err != nil {
-			return err
-		}
-		return s.update(ctx, func(tx *sql.Tx) error {
-			// A cancel or a from since the job was read has deleted the request.
-			_, err := tx.ExecContext(ctx, `UPDATE removals SET request=$1 WHERE removal_id=$2
-				AND state IN ('blocked','running')`, b, j.id[:])
-			return err
-		})
+		return s.update(ctx, saveRequest)
 	}
 	return nil
+}
+
+// notErased leaves out the tokens that no record says were erased again. A
+// restore erased them before this removal got here, and a new token would give
+// new git ids also in repositories that this removal does not rebuild.
+func (s *Store) notErased(ctx context.Context, pool format.RowID, ids []format.ID) ([]format.ID, error) {
+	var records []RemovalRecord
+	var out []format.ID
+	var err error
+	for _, id := range ids {
+		var size int64
+		if err := s.db.Read.QueryRowContext(ctx, `SELECT size FROM contents WHERE pool_id=$1 AND content_id=$2`,
+			pool[:], id[:]).Scan(&size); err != nil {
+			return nil, err
+		}
+		var b []byte
+		if size == tokenSize {
+			if b, err = s.contentBytes(ctx, pool, id); err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, format.ErrDamaged) {
+				return nil, err
+			}
+		}
+		if wholeContent.Match(b) {
+			if records == nil {
+				if records, err = s.removalFiles(ctx); err != nil {
+					return nil, err
+				}
+			}
+			if !slices.ContainsFunc(records, func(f RemovalRecord) bool { return f.Edits[id.String()] != nil }) {
+				continue
+			}
+		}
+		out = append(out, id)
+	}
+	return out, nil
 }
 
 // lateVersions keeps, of the contents that came to an erased path after the
@@ -424,7 +506,10 @@ func (t targetSet) name(part []byte) ([]byte, bool) {
 func (s *Store) affected(ctx context.Context, pool format.RowID, g *graph, tags map[format.ID]*poolTag, t targetSet) (changesets, tagged map[format.ID]bool, err error) {
 	changesets, tagged = map[format.ID]bool{}, map[format.ID]bool{}
 	for id := range t["tail"] {
-		changesets[id] = true
+		// A restore has targets that the backup does not know.
+		if g.nodes[id] != nil {
+			changesets[id] = true
+		}
 	}
 	for id := range t["content"] {
 		holders, err := idList(ctx, s.db.Read, `SELECT changeset_id FROM changeset_files WHERE pool_id=$1 AND content_id=$2`, pool[:], id[:])
@@ -906,6 +991,12 @@ func (s *Store) removalPlan(ctx context.Context, j *job, g *graph, tags map[form
 	}
 	if len(g.order) > 20 && len(changed) > len(g.order)/2 && len(t["content"]) > int(contents)/2 {
 		p.Warnings = append(p.Warnings, "most contents and changesets match: the literal is probably too short")
+	}
+	if j.req.Lost > 0 {
+		p.Warnings = append(p.Warnings, fmt.Sprintf("after a restore %d files are erased whole: their bytes are gone, and no record tells what they became", j.req.Lost))
+	}
+	if j.req.Elsewhere > 0 {
+		p.Warnings = append(p.Warnings, fmt.Sprintf("after a restore %d files are erased whole that a removal erased in another repository of the pool", j.req.Elsewhere))
 	}
 	return p, reach, nil
 }

@@ -6,9 +6,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"io/fs"
-	"os"
-	"path/filepath"
+
+	"path"
 	"slices"
 	"strings"
 	"time"
@@ -23,6 +22,7 @@ import (
 const (
 	expireBatch  = 100
 	collectBatch = 200
+	removalWait  = time.Minute // of a job "collect" for a pool with a removal
 	unlinkBatch  = 1000
 	fileKept     = 14 * 24 * time.Hour  // of a deleted content row
 	strayKept    = 7 * 24 * time.Hour   // of a file without a row
@@ -173,13 +173,24 @@ func (s *Store) collect(ctx context.Context, tx *sql.Tx, pool format.RowID, chan
 
 // collectJob runs one job "collect". Its row goes in the transaction of the
 // work, and with the last one of a pool without repositories goes the pool.
-func (s *Store) collectJob(ctx context.Context, j *Job) error {
+// While the pool has a removal it waits, as Expire does: a changeset that it
+// would take can have a new form that the removal has yet to switch to.
+func (s *Store) collectJob(ctx context.Context, j *Job) (time.Duration, error) {
 	var w collectWork
 	if err := json.Unmarshal(j.Payload, &w); err != nil {
-		return err
+		return 0, err
 	}
+	removing := false
 	err := j.hold(func(lease int64) error {
 		return s.update(ctx, func(tx *sql.Tx) error {
+			// The lock first: a removal cannot begin behind the question.
+			if err := s.lockForCollect(ctx, tx, w.Pool); err != nil {
+				return err
+			}
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM removals
+				WHERE pool_id=$1 AND state IN ('blocked','running'))`, w.Pool[:]).Scan(&removing); err != nil || removing {
+				return err
+			}
 			if err := s.collect(ctx, tx, w.Pool, w.Changesets, w.Contents); err != nil {
 				return err
 			}
@@ -205,11 +216,11 @@ func (s *Store) collectJob(ctx context.Context, j *Job) error {
 			return nil
 		})
 	})
-	if err != nil {
-		return err
+	if err != nil || removing {
+		return removalWait, err
 	}
 	fault.Point("collect.committed")
-	return nil
+	return Once, nil
 }
 
 // unlink deletes the files of one job "unlink". Names are never used again, so
@@ -226,8 +237,8 @@ func (s *Store) unlink(ctx context.Context, j *Job) error {
 		if i == len(w.Names)/2 {
 			fault.Point("unlink.half")
 		}
-		if err := os.Remove(s.contentPath(&Content{pool: w.Pool, name: name})); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return disk(err)
+		if err := s.deleteFile(ctx, w.Pool, name, false); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -343,28 +354,22 @@ func (s *Store) expireRow(ctx context.Context, tx *sql.Tx, row expiredRow, t int
 type stray struct {
 	pool, name string // name is below the directory of the pool
 	old        bool   // so old that the sweep takes it
+	unlinked   bool   // a job unlink names it, and keeps it until it runs
 }
 
-// strays lists them. It reads contents first and jobs second: the collector
-// moves a name from the one to the other in one transaction.
+// strays lists them without those that a job unlink keeps.
 func (s *Store) strays(ctx context.Context) ([]stray, error) {
-	root := filepath.Join(s.dir, "contents")
+	found, err := s.rowless(ctx)
+	return slices.DeleteFunc(found, func(f stray) bool { return f.unlinked }), err
+}
+
+// rowless lists every content file without a row. It reads contents first and
+// jobs second: the collector moves a name from the one to the other in one
+// transaction.
+func (s *Store) rowless(ctx context.Context) ([]stray, error) {
 	var found []stray
-	err := filepath.WalkDir(root, func(path string, e fs.DirEntry, err error) error {
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil
-		}
-		if err != nil || e.IsDir() {
-			return err
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		rel, err := filepath.Rel(root, path)
-		if err != nil {
-			return err
-		}
-		poolName, name, _ := strings.Cut(filepath.ToSlash(rel), "/")
+	err := s.objects().List(ctx, "contents/", func(object string, _ int64, modified time.Time) error {
+		poolName, name, _ := strings.Cut(strings.TrimPrefix(object, "contents/"), "/")
 		var pool format.RowID
 		var id format.ID
 		_, file, _ := strings.Cut(name, "/")
@@ -375,14 +380,7 @@ func (s *Store) strays(ctx context.Context) ([]stray, error) {
 				return err
 			}
 		}
-		info, err := e.Info()
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		found = append(found, stray{poolName, name, time.Since(info.ModTime()) > strayKept})
+		found = append(found, stray{pool: poolName, name: name, old: time.Since(modified) > strayKept})
 		return nil
 	})
 	if err != nil || len(found) == 0 {
@@ -404,7 +402,10 @@ func (s *Store) strays(ctx context.Context) ([]stray, error) {
 	if err != nil {
 		return nil, err
 	}
-	return slices.DeleteFunc(found, func(f stray) bool { return kept[f.pool+"/"+f.name] }), nil
+	for i := range found {
+		found[i].unlinked = kept[found[i].pool+"/"+found[i].name]
+	}
+	return found, nil
 }
 
 // Sweep deletes the content files that have had no row for 7 days: those that a
@@ -418,10 +419,9 @@ func (s *Store) Sweep(ctx context.Context) error {
 		if !f.old {
 			continue
 		}
-		path := filepath.Join(s.dir, "contents", f.pool, filepath.FromSlash(f.name))
-		if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return disk(err)
+		if err := s.objects().Delete(ctx, path.Join("contents", f.pool, f.name), false); err != nil {
+			return err
 		}
 	}
-	return nil
+	return s.sweepSnapshots(ctx)
 }

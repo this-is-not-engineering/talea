@@ -4,16 +4,17 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/json/jsontext"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
-	"net/http"
-	"net/url"
 	"os"
 	"regexp"
 	"strings"
 	"time"
 
+	talea "github.com/this-is-not-engineering/talea/client"
 	"github.com/this-is-not-engineering/talea/internal/merge"
 	"github.com/this-is-not-engineering/talea/internal/read"
 )
@@ -21,40 +22,21 @@ import (
 // The commands that call the server, those of step 1. Text from others goes through
 // read.Show, so that it cannot steer a terminal.
 
-type uploaded struct {
-	ContentID string `json:"content_id"`
-}
-
 // put is one upload. open starts the bytes from the beginning.
 func (c *client) put(ctx context.Context, repo string, size int64, open func() (io.ReadCloser, error)) (body []byte, id string, err error) {
-	path, err := repoPath(repo)
-	if err != nil {
-		return nil, "", err
-	}
 	err = again(ctx, func() error {
 		f, err := open()
 		if err != nil {
 			return err
 		}
 		defer f.Close()
-		var content io.Reader = f
-		if size == 0 {
-			content = http.NoBody // with another reader of length 0 the body is chunked
-		}
-		res, err := c.request(ctx, "PUT", path+"/blobs", content, func(r *http.Request) {
-			r.ContentLength = size
-			// A refused upload sends no bytes.
-			r.Header.Set("Expect", "100-continue")
-		})
+		u, err := c.Upload(ctx, repo, size, f)
 		if err != nil {
 			return err
 		}
-		if body, err = answered(res); err != nil {
-			return err
-		}
-		var u uploaded
-		err = json.Unmarshal(body, &u)
 		id = u.ContentID
+		body, err = json.Marshal(u) // the answer of the server, for --json
+		body = append(body, '\n')
 		return err
 	})
 	return body, id, err
@@ -111,8 +93,7 @@ func cat(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	repo, err := repoPath(f.arg(0))
-	if err != nil {
+	if _, err := talea.RepoPath(f.arg(0)); err != nil {
 		return err
 	}
 	// The raw route takes a revision, so the default branch is resolved first.
@@ -121,23 +102,12 @@ func cat(ctx context.Context, args []string) error {
 			return err
 		}
 	}
-	parts := strings.Split(f.arg(1), "/")
-	for i, p := range parts {
-		if p == "" || p == "." || p == ".." {
-			return fmt.Errorf("%q is not the path of a file", f.arg(1))
-		}
-		parts[i] = url.PathEscape(p)
-	}
-	res, err := c.request(ctx, "GET", repo+"/raw/"+url.PathEscape(*rev)+"/"+strings.Join(parts, "/"), nil, nil)
+	file, err := c.Raw(ctx, talea.RawInput{Repo: f.arg(0), Rev: *rev, Path: f.arg(1)})
 	if err != nil {
 		return err
 	}
-	if res.StatusCode != http.StatusOK {
-		_, err := answered(res)
-		return err
-	}
-	defer res.Body.Close()
-	_, err = io.Copy(os.Stdout, res.Body)
+	defer file.Close()
+	_, err = io.Copy(os.Stdout, file)
 	return err
 }
 
@@ -377,6 +347,10 @@ func changesetCreate(ctx context.Context, args []string) error {
 		}
 		if err != nil {
 			return err
+		}
+		// The decoder would make U+FFFD of a byte that is no UTF-8.
+		if !jsontext.Value(b).IsValid() {
+			return errors.New("--input is a JSON list of changes, in UTF-8")
 		}
 		var more []merge.Change
 		d := json.NewDecoder(bytes.NewReader(b))

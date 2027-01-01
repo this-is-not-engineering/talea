@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/this-is-not-engineering/talea/internal/access"
 	"github.com/this-is-not-engineering/talea/internal/format"
@@ -123,6 +124,18 @@ const reachableSQL = `SELECT i.id FROM ids i WHERE
     WHERE t.pool_id=$1 AND t.git_id=i.id AND w.pool_id=$1 AND w.tree_id=t.tree_id
       AND c.pool_id=$1 AND c.changeset_id=w.changeset_id AND ` + readableC + `)`
 
+// reachableQuery puts the ids in front of reachableSQL. On PostgreSQL, OFFSET 0
+// keeps each EXISTS a look-up for one id. With many ids it would else hash all
+// of the pool, with a join that grows with its square: pool_id has no
+// statistics (storage.md, "Database settings").
+func reachableQuery(postgres bool) (with, query string) {
+	if postgres {
+		return `WITH ids(id) AS (SELECT unnest($2::bytea[])) `,
+			strings.ReplaceAll(reachableSQL, readableC+`)`, readableC+` OFFSET 0)`)
+	}
+	return `WITH ids(id) AS MATERIALIZED (SELECT unhex(value) FROM json_each($2)) `, reachableSQL
+}
+
 // Reachable says for each git id whether this repository may show the object:
 // a commit that is readable here, a tag under a ref, a file or directory that a
 // readable changeset wrote, or the empty directory.
@@ -133,7 +146,8 @@ func (s *Store) Reachable(ctx context.Context, repo format.RowID, ids []format.G
 	}
 	allowed := map[format.GitID]bool{format.GitHash("tree", nil): true}
 	for some := range slices.Chunk(ids, maxReachable) {
-		with, arg := `WITH ids(id) AS (SELECT unnest($2::bytea[])) `, any(nil)
+		with, query := reachableQuery(s.db.Postgres())
+		var arg any
 		if s.db.Postgres() {
 			list := make([][]byte, len(some))
 			for i := range some {
@@ -149,7 +163,7 @@ func (s *Store) Reachable(ctx context.Context, repo format.RowID, ids []format.G
 			if err != nil {
 				return nil, err
 			}
-			with, arg = `WITH ids(id) AS MATERIALIZED (SELECT unhex(value) FROM json_each($2)) `, string(b)
+			arg = string(b)
 		}
 		if err := s.view(ctx, func(tx *sql.Tx) error {
 			if err := s.fixJoins(ctx, tx); err != nil {
@@ -162,7 +176,7 @@ func (s *Store) Reachable(ctx context.Context, repo format.RowID, ids []format.G
 					allowed[format.GitID(id)] = true
 				}
 				return err
-			}, with+reachableSQL, pool[:], arg, repo[:], now()); err != nil {
+			}, with+query, pool[:], arg, repo[:], now()); err != nil {
 				return err
 			}
 			// Tags are few: each one that is asked for is checked by itself.

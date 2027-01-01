@@ -4,9 +4,9 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/this-is-not-engineering/talea/internal/access"
 	"github.com/this-is-not-engineering/talea/internal/format"
@@ -43,7 +43,7 @@ func runJobs(t testing.TB, s *Store, kind string) (n int) {
 
 func files(t testing.TB, s *Store) (n int) {
 	t.Helper()
-	must(t, filesBelow(filepath.Join(s.dir, "contents"), func(string) error { n++; return nil }))
+	must(t, s.objects().List(ctx, "contents/", func(string, int64, time.Time) error { n++; return nil }))
 	return n
 }
 

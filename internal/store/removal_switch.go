@@ -5,6 +5,7 @@ package store
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/binary"
@@ -13,9 +14,15 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/this-is-not-engineering/talea/internal/db"
 	"github.com/this-is-not-engineering/talea/internal/fault"
@@ -30,6 +37,20 @@ type NewBase struct {
 	Files []SnapshotFile `json:"files"`
 	Tips  []format.GitID `json:"tips"`
 	Size  int64          `json:"size"`
+}
+
+// RemovalNextNo is the removal number that repo will have after the switch of
+// this removal: the files of a new base are named with it.
+func (s *Store) RemovalNextNo(ctx context.Context, id, repo format.RowID) (int64, error) {
+	n, err := s.RemovalNo(ctx, repo)
+	if err != nil {
+		return 0, err
+	}
+	repos, err := removalRepos(ctx, s.db.Read, id)
+	if slices.ContainsFunc(repos, func(x removalRepo) bool { return x.repo == repo }) {
+		n++
+	}
+	return n, err
 }
 
 // RemovalBase reads and stores what the copies phase made of the base.
@@ -159,12 +180,12 @@ func (v *RemovalView) Tail(ctx context.Context, id format.ID, tag bool) ([]byte,
 
 // Blob reads a content for such a copy.
 func (v *RemovalView) Blob(ctx context.Context, id format.ID) (io.ReadCloser, int64, error) {
-	c := Content{pool: v.pool}
+	c := Content{pool: v.pool, ID: id}
 	if err := v.s.db.Read.QueryRowContext(ctx, `SELECT file_name, size FROM contents WHERE pool_id=$1 AND content_id=$2`,
 		v.pool[:], id[:]).Scan(&c.name, &c.Size); err != nil {
 		return nil, 0, fmt.Errorf("content %s: %w", id, err)
 	}
-	r, err := openFile(v.s.contentPath(&c), c.Size)
+	r, err := v.s.open(ctx, &c)
 	if err != nil {
 		return nil, 0, disk(err)
 	}
@@ -172,23 +193,28 @@ func (v *RemovalView) Blob(ctx context.Context, id format.ID) (io.ReadCloser, in
 }
 
 // RemovalRecord is what removals/<removal_id>.json holds: enough to run the
-// removal again on a database from before it. It has no literal.
+// removal again on a database from before it. It has no literal, and neither a
+// new tail nor the reason: it stays when a later removal takes a text out.
 type RemovalRecord struct {
 	RemovalID    format.RowID      `json:"removal_id"`
 	CaseID       format.RowID      `json:"case_id"`
 	Pool         format.RowID      `json:"pool_id"`
 	Repo         *format.RowID     `json:"repo_id,omitempty"`
 	WholeRepo    bool              `json:"whole_repo"`
-	Reason       string            `json:"reason"`
 	CreatedBy    format.RowID      `json:"created_by"`
 	CreatedAt    int64             `json:"created_at"`
 	StartedAt    int64             `json:"started_at"`
 	Repositories []format.RowID    `json:"repositories"`
 	Targets      []fileTarget      `json:"targets"`
+	Erase        []format.ID       `json:"erase,omitempty"` // of them, those that are replaced whole
 	Prints       []filePrint       `json:"prints"`
 	Edits        map[string][]edit `json:"edits"` // by target id: content and tail
 	Restore      []restorePrint    `json:"restore_prints"`
 	Paths        []restorePrint    `json:"restore_paths"`
+	// Where the contents that go whole stood, for erased_place of tal verify.
+	Places []erasedPlace `json:"places,omitempty"`
+	// The blocks that the removal took over with from.
+	Took []format.RowID `json:"took,omitempty"`
 }
 
 type fileTarget struct {
@@ -233,23 +259,90 @@ func difference(old, new []byte) []edit {
 	return []edit{{At: a, Len: len(old) - a - b, New: new[a : len(new)-b]}}
 }
 
-func (s *Store) removalsDir() string { return filepath.Join(s.dir, "removals") }
+// lineEdits turns old into new with one edit for each place that differs. The
+// record stays after later removals, so it must not copy what a line keeps: a
+// later one may take that out.
+func lineEdits(ns needles, old, new []byte) []edit {
+	if e := ns.edits(old); bytes.Equal(apply(old, e), new) {
+		return e
+	}
+	o, n := slices.Collect(bytes.Lines(old)), slices.Collect(bytes.Lines(new))
+	if len(o) != len(n) {
+		return difference(old, new)
+	}
+	var out []edit
+	at := 0
+	for i := range o {
+		if !bytes.Equal(o[i], n[i]) {
+			e := ns.edits(o[i])
+			if !bytes.Equal(apply(o[i], e), n[i]) {
+				e = difference(o[i], n[i])
+			}
+			for _, x := range e {
+				x.At += at
+				out = append(out, x)
+			}
+		}
+		at += len(o[i])
+	}
+	return out
+}
+
+// tailEdits are the edits for a changeset or tag tail, from its plain form. The
+// header and the message are compared apart: a masked text of several lines
+// does not move the lines of the header.
+func tailEdits(ns needles, old, new []byte, tag bool) []edit {
+	dup := headerLine(new, "x-duplicate")
+	// Only a number is from a removal: a header of the writer's own may hold a
+	// text that a later one takes out.
+	if _, err := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(string(dup), "x-duplicate "))); err != nil {
+		dup = nil
+	}
+	old, new = plainTail(old, tag), plainTail(new, tag)
+	oh, om, ok := bytes.Cut(old, []byte("\n\n"))
+	nh, nm, also := bytes.Cut(new, []byte("\n\n"))
+	var out []edit
+	if e := ns.edits(old); bytes.Equal(apply(old, e), new) {
+		out = e
+	} else if ok && also {
+		out = lineEdits(ns, oh, nh)
+		for _, x := range lineEdits(ns, om, nm) {
+			x.At += len(oh) + 2
+			out = append(out, x)
+		}
+	} else {
+		out = lineEdits(ns, old, new)
+	}
+	if dup != nil {
+		// It goes back as the last header, as the first run had it.
+		end := len(old)
+		if ok {
+			end = len(oh) + 1
+		}
+		i, _ := slices.BinarySearchFunc(out, end+1, func(e edit, at int) int { return cmp.Compare(e.At, at) })
+		out = slices.Insert(out, i, edit{At: end, New: append(bytes.TrimSuffix(dup, []byte{'\n'}), '\n')})
+	}
+	for i := range out {
+		out[i].Of = len(old)
+	}
+	return out
+}
 
 // RemovalWriteFile writes the file for a restore, outside the database, before
 // anything changes. A file that is there stays as it is.
 func (s *Store) RemovalWriteFile(ctx context.Context, id format.RowID) error {
-	path := filepath.Join(s.removalsDir(), id.String()+".json")
-	if _, err := os.Stat(path); err == nil {
-		return nil
-	} else if !errors.Is(err, fs.ErrNotExist) {
-		return disk(err)
+	object := "removals/" + id.String() + ".json"
+	found := false
+	if err := s.objects().List(ctx, object, func(string, int64, time.Time) error { found = true; return nil }); err != nil || found {
+		return err
 	}
 	j, err := s.loadJob(ctx, id)
 	if err != nil {
 		return err
 	}
-	f := RemovalRecord{RemovalID: j.id, CaseID: j.caseID, Pool: j.pool, Repo: j.repo, WholeRepo: j.whole, Reason: j.reason,
-		CreatedBy: j.createdBy, CreatedAt: j.createdAt, StartedAt: j.startedAt.Int64, Edits: map[string][]edit{}}
+	f := RemovalRecord{RemovalID: j.id, CaseID: j.caseID, Pool: j.pool, Repo: j.repo, WholeRepo: j.whole,
+		CreatedBy: j.createdBy, CreatedAt: j.createdAt, StartedAt: j.startedAt.Int64, Edits: map[string][]edit{},
+		Took: j.req.Took, Erase: j.req.Erase}
 	repos, err := removalRepos(ctx, s.db.Read, id)
 	if err != nil {
 		return err
@@ -262,14 +355,27 @@ func (s *Store) RemovalWriteFile(ctx context.Context, id format.RowID) error {
 		return err
 	}
 	for _, t := range targets {
-		f.Targets = append(f.Targets, fileTarget{t.kind, slices.Clone(t.id[:]), t.replacement})
+		x := fileTarget{Kind: t.kind, ID: slices.Clone(t.id[:])}
+		if t.kind == "name" || t.kind == "content" {
+			x.Replacement = t.replacement
+		}
+		f.Targets = append(f.Targets, x)
 		if t.replacement == nil {
 			continue
 		}
 		var old, new []byte
+		var size int // of the old content
 		switch t.kind {
 		case "content":
-			if old, err = s.contentBytes(ctx, j.pool, t.id); err == nil {
+			if slices.Contains(j.req.Erase, t.id) {
+				// It goes whole, and its bytes may be gone: the edit needs
+				// only their length.
+				err = s.db.Read.QueryRowContext(ctx, `SELECT size FROM contents WHERE pool_id=$1 AND content_id=$2`,
+					j.pool[:], t.id[:]).Scan(&size)
+			} else {
+				old, err = s.contentBytes(ctx, j.pool, t.id)
+			}
+			if err == nil {
 				new, err = s.contentBytes(ctx, j.pool, format.ID(t.replacement))
 			}
 		case "tail":
@@ -284,11 +390,16 @@ func (s *Store) RemovalWriteFile(ctx context.Context, id format.RowID) error {
 		if err != nil {
 			return err
 		}
-		edits := j.ns.edits(old)
-		if !bytes.Equal(apply(old, edits), new) {
-			edits = difference(old, new)
+		switch {
+		case t.kind == "content" && slices.Contains(j.req.Erase, t.id):
+			f.Edits[t.id.String()] = []edit{{Len: size, New: new}}
+		case t.kind == "content":
+			f.Edits[t.id.String()] = lineEdits(j.ns, old, new)
+		case !bytes.Equal(old, new):
+			// An entry drops the signature when the edits run; a tail that
+			// stays whole has none.
+			f.Edits[t.id.String()] = tailEdits(j.ns, old, new, t.kind == "tag")
 		}
-		f.Edits[t.id.String()] = edits
 	}
 	err = each(ctx, s.db.Read, func(rows *sql.Rows) error {
 		var p filePrint
@@ -304,7 +415,14 @@ func (s *Store) RemovalWriteFile(ctx context.Context, id format.RowID) error {
 		return err
 	}
 	key, err := restoreKey(ctx, s.db.Read, j.pool)
+	// The half-made pool of a split, which went since: nothing to run again.
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
 	if err != nil {
+		return err
+	}
+	if f.Places, err = s.placesOf(ctx, j, targets, key); err != nil {
 		return err
 	}
 	for _, l := range j.req.Literals {
@@ -326,7 +444,7 @@ func (s *Store) RemovalWriteFile(ctx context.Context, id format.RowID) error {
 	if err != nil {
 		return err
 	}
-	return disk(s.writeAtomic(path, b))
+	return disk(s.writeObject(ctx, object, b))
 }
 
 func (s *Store) writeAtomic(path string, b []byte) error {
@@ -346,6 +464,122 @@ func (s *Store) writeAtomic(path string, b []byte) error {
 		return err
 	}
 	return syncDir(filepath.Dir(path))
+}
+
+const (
+	// searchers is how many contents are read at once: from a bucket one read
+	// takes long enough that writers bring more than one reader can search.
+	searchers = 8
+	// heldSearch is how long the search under the lock may take. It is under the
+	// 5 s that a writer waits and the idle limit of the database.
+	heldSearch = 2 * time.Second
+)
+
+// searchEach is searchFile for each content, searchers of them at once. After
+// the end of ctx or a failure it starts no new read, and the rest get that
+// error: a bucket that does not answer takes a minute for each.
+func (s *Store) searchEach(ctx context.Context, ns needles, list []*Content) ([]int, []error) {
+	at, errs := make([]int, len(list)), make([]error, len(list))
+	free := make(chan struct{}, searchers)
+	var wg sync.WaitGroup
+	var failed atomic.Pointer[error]
+	for i, c := range list {
+		free <- struct{}{}
+		err := ctx.Err()
+		if first := failed.Load(); first != nil {
+			err = *first
+		}
+		if err != nil {
+			errs[i] = err
+			<-free
+			continue
+		}
+		wg.Go(func() {
+			at[i], errs[i] = s.searchFile(ctx, c, ns)
+			if err := errs[i]; err != nil && !errors.Is(err, fs.ErrNotExist) {
+				failed.CompareAndSwap(nil, &err)
+			}
+			<-free
+		})
+	}
+	wg.Wait()
+	return at, errs
+}
+
+// searchAll says whether one of the contents holds a needle.
+func (s *Store) searchAll(ctx context.Context, ns needles, list []*Content) (bool, error) {
+	for part := range slices.Chunk(list, searchers) {
+		at, errs := s.searchEach(ctx, ns, part)
+		if err := errors.Join(errs...); err != nil {
+			return false, err
+		}
+		if slices.ContainsFunc(at, func(at int) bool { return at >= 0 }) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// searchSince searches the contents that came after the round, again until few
+// are new: what comes after that is searched under the lock. Here the pool is
+// not held: a download may take long, and in the transaction of the switch it
+// kept writers waiting and ran into the idle limit of the database.
+func (s *Store) searchSince(ctx context.Context, j *job, since int64) (bool, error) {
+	// shortcut: after so many passes the writers are faster, and the search
+	// under the lock runs out of time: more searchers then.
+	for pass, n := 0, searchers; len(j.ns) > 0 && n >= searchers && pass < 10; pass++ {
+		n = 0
+		var after []byte
+		for {
+			batch, err := s.contentsSince(ctx, j.pool, since, after, scanStep)
+			if err != nil {
+				return false, err
+			}
+			var list []*Content
+			for _, c := range batch {
+				after = c.ID[:]
+				if !j.seen[c.ID] {
+					list = append(list, &c.Content)
+				}
+			}
+			if found, err := s.searchAll(ctx, j.ns, list); err != nil || found {
+				return found, err
+			}
+			for _, c := range list {
+				j.seen[c.ID] = true
+			}
+			n += len(list)
+			if len(batch) < scanStep {
+				break
+			}
+		}
+	}
+	return false, nil
+}
+
+// searchHeld searches the few contents that came between searchSince and the
+// lock. It says true if one holds a needle or if time ran out: a new round
+// takes them then.
+func (s *Store) searchHeld(ctx context.Context, ns needles, list []*Content) (bool, error) {
+	held, cancel := context.WithTimeout(ctx, heldSearch)
+	defer cancel()
+	var found bool
+	var err error
+	done := make(chan struct{})
+	// Waited for only so long: a download into the cache goes on without the
+	// caller, and the next round finds the file there.
+	go func() {
+		found, err = s.searchAll(held, ns, list)
+		close(done)
+	}()
+	select {
+	case <-done:
+		if held.Err() == nil {
+			return found, err
+		}
+	case <-held.Done():
+	}
+	return true, ctx.Err()
 }
 
 // unswitched says whether something came after the round that started at since
@@ -396,13 +630,14 @@ func (s *Store) unswitched(ctx context.Context, tx *sql.Tx, j *job, since int64)
 			made[format.ID(to)] = true
 		}
 	}
-	unseen := map[format.ID]Content{}
 	var late []format.ID // at an erased path
+	// Came between the search and the lock.
+	rest := map[format.ID]*Content{}
 	err = each(ctx, tx, func(rows *sql.Rows) error {
 		var id, path []byte
+		var at, size sql.NullInt64
 		var name sql.NullString
-		var size, at sql.NullInt64
-		if err := rows.Scan(&path, &id, &name, &size, &at); err != nil {
+		if err := rows.Scan(&path, &id, &at, &name, &size); err != nil {
 			return err
 		}
 		// By component, as the search does: else the round finds nothing to do.
@@ -412,18 +647,18 @@ func (s *Store) unswitched(ctx context.Context, tx *sql.Tx, j *job, since int64)
 		if id == nil { // a deletion or a submodule
 			return nil
 		}
-		c := Content{ID: format.ID(id), name: name.String, Size: size.Int64, pool: j.pool}
-		to := targets["content"][c.ID]
+		c := format.ID(id)
+		to := targets["content"][c]
 		// A target that the round gave no new value stays as it is.
 		found = found || to != nil
-		if j.req.erasesPath(path) && !made[c.ID] {
-			late = append(late, c.ID)
+		if j.req.erasesPath(path) && !made[c] {
+			late = append(late, c)
 		}
-		if at.Int64 >= since && !j.seen[c.ID] {
-			unseen[c.ID] = c
+		if len(j.ns) > 0 && at.Int64 >= since && !j.seen[c] {
+			rest[c] = &Content{pool: j.pool, ID: c, name: name.String, Size: size.Int64}
 		}
 		return nil
-	}, `SELECT f.path, f.content_id, c.file_name, c.size, c.created_at FROM changesets s
+	}, `SELECT f.path, f.content_id, c.created_at, c.file_name, c.size FROM changesets s
 		JOIN changeset_files f ON f.pool_id=s.pool_id AND f.changeset_id=s.changeset_id
 		LEFT JOIN contents c ON c.pool_id=f.pool_id AND c.content_id=f.content_id
 		WHERE s.pool_id=$1 AND s.created_at>=$2
@@ -436,21 +671,22 @@ func (s *Store) unswitched(ctx context.Context, tx *sql.Tx, j *job, since int64)
 	if late, err = lateVersions(ctx, tx, j, late); err != nil {
 		return false, err
 	}
-	found = found || len(late) > 0
-	if len(j.ns) == 0 {
-		return found, nil
-	}
-	for _, c := range unseen {
-		if found {
-			break
-		}
-		at, err := s.searchFile(&c, j.ns)
-		if err != nil {
+	if j.req.Again {
+		if late, err = s.notErased(ctx, j.pool, late); err != nil {
 			return false, err
 		}
-		found = at >= 0
 	}
-	return found, nil
+	if found || len(late) > 0 || len(rest) == 0 {
+		return found || len(late) > 0, nil
+	}
+	// Searched here: with writers that do not stop, something is always new.
+	found, err = s.searchHeld(ctx, j.ns, slices.Collect(maps.Values(rest)))
+	if err == nil && !found {
+		for c := range rest {
+			j.seen[c] = true
+		}
+	}
+	return found, err
 }
 
 // reclose closes again each repository that the scan opened and that reaches
@@ -472,6 +708,37 @@ func (s *Store) reclose(ctx context.Context, tx *sql.Tx, j *job) ([]format.RowID
 	}
 	_, err = s.closeRepos(ctx, tx, nil, j.id, repos)
 	return repos, err
+}
+
+// dropTaken drops all prepared rows if an object that came after one of them has
+// its new git id, as a push of the same rewrite does: two rows cannot share it.
+// The next round sees the object and chooses another id (distinct). All rows,
+// because descendants and messages name the id. What was built from them is
+// built again, and in the phase hold nobody takes the next id (heldForRewrite).
+func dropTaken(ctx context.Context, tx *sql.Tx, j *job) (bool, error) {
+	res, err := tx.ExecContext(ctx, `DELETE FROM removal_rewrites WHERE removal_id=$1 AND EXISTS (
+		SELECT 1 FROM removal_rewrites x WHERE x.removal_id=$1 AND (
+			x.kind='commit' AND EXISTS (SELECT 1 FROM changesets c
+				WHERE c.pool_id=$2 AND c.git_id=x.new_git_id AND c.changeset_id<>x.object_id)
+			OR x.kind='tag' AND EXISTS (SELECT 1 FROM tags t
+				WHERE t.pool_id=$2 AND t.git_id=x.new_git_id AND t.tag_id<>x.object_id)))`, j.id[:], j.pool[:])
+	if err != nil {
+		return false, err
+	}
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		return false, err
+	}
+	p := j.p
+	p.Base = nil
+	position, err := json.Marshal(p)
+	if err != nil {
+		return false, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE removal_repos SET state='closed' WHERE removal_id=$1 AND state='built'`, j.id[:]); err != nil {
+		return false, err
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE removals SET phase='hold', position=$1 WHERE removal_id=$2`, position, j.id[:])
+	return true, err
 }
 
 // RemovalSwitch exchanges the old values for the new ones in one transaction.
@@ -500,6 +767,11 @@ func (s *Store) RemovalSwitch(ctx context.Context, id format.RowID, base *NewBas
 			return err
 		}
 		fault.Point("removal.switch_round")
+		found, err := s.searchSince(ctx, j, since)
+		if err != nil {
+			return err
+		}
+		fault.Point("removal.switch_searched")
 		again := false
 		var closed []format.RowID
 		err = s.removalTx(ctx, func(tx *sql.Tx) error {
@@ -517,12 +789,22 @@ func (s *Store) RemovalSwitch(ctx context.Context, id format.RowID, base *NewBas
 			if phase != "copies" && phase != "hold" {
 				return nil
 			}
-			var err error
-			if again, err = s.unswitched(ctx, tx, j, since); err != nil || again {
+			// The job builds the copies again and comes back.
+			if taken, err := dropTaken(ctx, tx, j); err != nil || taken {
 				return err
 			}
-			// The job builds their copies and comes back.
+			// Before anything that sends the job round again: a writer to a repository
+			// that is still open brings something new each time. The job builds their
+			// copies and comes back.
+			var err error
 			if closed, err = s.reclose(ctx, tx, j); err != nil || len(closed) > 0 {
+				return err
+			}
+			// What the search found, the next round takes.
+			if again = found; again {
+				return nil
+			}
+			if again, err = s.unswitched(ctx, tx, j, since); err != nil || again {
 				return err
 			}
 			if err := s.exchangeRows(ctx, tx, j, dirs, base); err != nil {
@@ -672,7 +954,7 @@ func (s *Store) exchangeRows(ctx context.Context, tx *sql.Tx, j *job, dirs map[f
 		if err := do(`DELETE FROM snapshots WHERE pool_id=$1 AND kind='base'`, j.pool[:]); err != nil {
 			return err
 		}
-		b, err := json.Marshal(snapshotFiles{base.Files, base.Tips})
+		b, err := json.Marshal(snapshotFiles{Files: base.Files, Tips: base.Tips})
 		if err != nil {
 			return err
 		}
@@ -737,6 +1019,9 @@ func (v *RemovalView) Tag(ctx context.Context, id format.ID) (*GitTag, format.ID
 }
 
 // RemovedContents gives the git ids of the contents that no new copy may have.
+// A target that the mask of another target makes is not one: the new copy has
+// it as that new form. After a restore a removal can have such a pair, and its
+// copy would never pass.
 func (s *Store) RemovedContents(ctx context.Context, removal format.RowID) (out []format.GitID, err error) {
 	err = each(ctx, s.db.Read, func(rows *sql.Rows) error {
 		var git []byte
@@ -746,7 +1031,8 @@ func (s *Store) RemovedContents(ctx context.Context, removal format.RowID) (out 
 		}
 		return err
 	}, `SELECT c.git_id FROM removal_targets t JOIN contents c ON c.pool_id=t.pool_id AND c.content_id=t.target_id
-		WHERE t.removal_id=$1 AND t.kind IN ('content','lfs')`, removal[:])
+		WHERE t.removal_id=$1 AND t.kind IN ('content','lfs') AND t.target_id NOT IN (SELECT replacement
+		FROM removal_targets WHERE removal_id=$1 AND kind='content' AND replacement IS NOT NULL AND replacement<>target_id)`, removal[:])
 	return out, err
 }
 

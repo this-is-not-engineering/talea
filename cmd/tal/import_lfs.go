@@ -15,6 +15,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	talea "github.com/this-is-not-engineering/talea/client"
 )
 
 // localObjects are the files of .git/lfs/objects of a repository, by oid.
@@ -48,7 +50,7 @@ func (c *client) sendObjects(ctx context.Context, dir, repo string) error {
 	if err != nil || len(files) == 0 {
 		return err
 	}
-	if _, err := repoPath(repo); err != nil {
+	if _, err := talea.RepoPath(repo); err != nil {
 		return err
 	}
 	type object struct {
@@ -66,8 +68,8 @@ func (c *client) sendObjects(ctx context.Context, dir, repo string) error {
 	base := "/" + repo + ".git/info/lfs/objects/"
 	// The routes of LFS take the token as a password, as git does.
 	send := func(method, path string, body io.Reader, size int64) (*http.Response, error) {
-		res, err := c.request(ctx, method, path, body, func(r *http.Request) {
-			r.SetBasicAuth("tal", c.token)
+		res, err := c.Do(ctx, method, path, body, func(r *http.Request) {
+			r.SetBasicAuth("tal", c.Token)
 			r.ContentLength = size
 			r.Header.Set("Content-Type", "application/vnd.git-lfs+json")
 		})

@@ -8,7 +8,7 @@ The tests of each part stay in the file of that part. This file does not repeat 
 
 | Decision | Why | Alternative refused |
 |---|---|---|
-| Plain `go test ./...` with the standard library | One command for people, agents and CI. The tests need `git` and the PostgreSQL programs, and no service that somebody must start first. | *A test framework:* nothing here needs one. *A container for each database:* it needs a container engine in every sandbox. |
+| Plain `go test ./...` with the standard library | One command for people, agents and CI. The tests need `git`, the PostgreSQL programs and MinIO, and no service that somebody must start first. | *A test framework:* nothing here needs one. *A container for each database:* it needs a container engine in every sandbox. |
 | The test starts a PostgreSQL of its own from the installed programs | 0.8 s at the start, then 0.05 s for each fresh database, also as root `[P]` | The module `embedded-postgres`. It downloads the same programs from a third place, and is one more dependency. |
 | A missing PostgreSQL or a too old git is a **failure**, not a skip | A skipped half of the suite looks green. | `t.Skip` |
 | The test program is also `tal`: it starts itself as the server, and git starts it as the hook | The tests kill a real process and use the real `main`. No second build is needed `[P]`. | A server inside the test process. It cannot be killed. |
@@ -39,7 +39,9 @@ The module path is `github.com/this-is-not-engineering/talea`. `go.mod` and `go_
 | `internal/server` | Configuration, start and stop, homes, gRPC, the listeners for HTTPS and SSH, the job loop | `servers.md` |
 | `internal/internalpb` | Generated from `internal.proto` | |
 
-Beside them: `cmd/tal` (the program), `client` (the public Go package, generated from the operation table), `internal/taltest` (test helpers), and `tools/` (load, build, comparison scripts). Large files, removal and required checks are files inside `store`, `gitcopy` and `api`. They become packages only if they get too large to read.
+Beside them: `cmd/tal` (the program), `client` (the public Go package, generated from the operation table), `internal/taltest` (test helpers), and `tools/` (load, build, comparison scripts, and `clientgen`). Large files, removal and required checks are files inside `store`, `gitcopy` and `api`. They become packages only if they get too large to read.
+
+`go generate ./client` runs `tools/clientgen`, which writes a method for each operation and its types. A test fails if the file is not what the table gives. `client` needs only the standard library, so no type of `internal/` shows in it. `cmd/tal` calls the server through it.
 
 | Step | Built, in this order | Depends on | Ready when somebody can |
 |---|---|---|---|
@@ -115,7 +117,7 @@ Writing each test for both is worth its small cost. In the probe one query used 
 | `testdata/db/<release>.sqlite.gz` and `.sql.gz` | one pair for each release, under 200 KB, made by the release script | Upgrade |
 | Public repositories, fixed at a commit id in `tools/repos.txt` | `$TAL_TEST_REPOS` | Differential tests, import, load |
 
-Without `TAL_TEST_REPOS` the tests on public repositories skip, so that `go test ./...` works on a laptop without a network. With `TAL_TEST_FULL=1`, `taltest.Need` turns every skip into a failure. The nightly run sets it.
+Without `TAL_TEST_REPOS` the tests on public repositories skip, so that `go test ./...` works on a laptop without a network. With `TAL_TEST_FULL=1`, `taltest.Need` turns every skip into a failure. The nightly run sets it. Tests 2 and 16 of `removal.md` run on their own repository, or on the one that `TAL_TEST_REPO` names, with a text of its first commits in `TAL_TEST_LITERAL`.
 
 ### Golden vectors
 
@@ -200,7 +202,7 @@ The probe did this with 12 points, a real git copy and real pushes. In three com
 | `push.accepted`, `push.between_refs` | Changesets as drafts, no ref; one of two refs moved | 4 |
 | `fork.committed` | A repository without a git copy | 5 |
 | `split.batch`, `split.before_switch` | Half a pool | 5 |
-| `removal.scan`, `removal.rewrite`, `removal.searched`, `removal.copies`, `removal.switch_round`, `removal.in_switch`, `removal.open_repaired`, `removal.open_renamed`, `removal.purge_files` | As in `removal.md` | 5 |
+| `removal.scan`, `removal.rewrite`, `removal.searched`, `removal.copies`, `removal.switch_round`, `removal.switch_searched`, `removal.in_switch`, `removal.open_repaired`, `removal.open_renamed`, `removal.purge_files` | As in `removal.md` | 5 |
 | `snapshot.put`, `home.claimed`, `home.given` | Files without a row; a home without a copy; a home that moved | 6 |
 
 `Attributes` and the strict check have no point, because they write nothing that stays.
@@ -403,6 +405,7 @@ These read files and start git, so they are not one statement. A row that disapp
 | `copy_objects` | `git fsck --connectivity-only`. With `--rebuild`: a complete `git fsck --full --strict`, where the messages that an import accepts are no fault. A failed run is repeated up to three times: a repack beside it makes false alarms. |
 | `no_retired` | `git cat-file --batch-check` for every id in `retired_git_ids`: each is `missing`, in every copy and base |
 | `no_erased_text` | For each finished removal with `keep_out`: its prints find nothing in the contents, tails, tags, and text columns of the pool. The bytes of contents are read once for this rule and `content_bytes`. A literal without `keep_out` has a print only in the file for a restore, not in `removal_prints`; so only the rehearsal of `removal.md` looks for it. |
+| `erased_place` | For each finished removal: the file in `removals/` names, for each content that the removal took whole, the changeset and a print of the path. Each such place of the pool of the removal that the database has holds a token. It asks nothing about which contents a restore treats as erased. |
 | `files_without_row` | A count, not a fault, for files younger than 7 days. Older ones are a fault: the sweep does not work. |
 
 A server checks the copies on its own disk, in the directory of the present epoch and with the present `removal_no`. Another copy is built anew before its next use. A repository in mode `removing` skips `copy_refs`. The answer of `tal verify` has the number of checked copies in `copies`, and the ids of the busy ones in `busy_copies`.
@@ -631,6 +634,8 @@ sha256sum -c --ignore-missing SHA256SUMS
 | Configuration | A removed field gives an error that names its successor. It is never ignored. | A test with the file of each release |
 | Layout of `data_dir`, tables, git copy, log lines | Nothing. Use the API. | |
 
+`tools/compat.sh` is not built. Until then no test holds the promises for `/v1`, `client` and `internal.proto`.
+
 ### When a release is refused
 
 It is refused, not discussed, if one of these is true:
@@ -678,6 +683,7 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+      - run: go install github.com/minio/minio@RELEASE.2025-10-15T17-29-55Z
       - run: test -z "$(gofmt -l .)"
       - run: go mod tidy -diff
       - run: go generate ./... && git diff --exit-code
@@ -700,6 +706,7 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+      - run: go install github.com/minio/minio@RELEASE.2025-10-15T17-29-55Z
       - run: CGO_ENABLED=0 go test -count=1 ./...
 
   # Every night and for every release: the public repositories, long fuzzing, the newest git.
@@ -714,6 +721,7 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+      - run: go install github.com/minio/minio@RELEASE.2025-10-15T17-29-55Z
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/repos
@@ -821,7 +829,7 @@ All on 2026-12-27, with Go 1.27.5, git 2.43.0, PostgreSQL 16.16, `modernc.org/sq
 - The points of steps 3, 5 and 6, and the rules for removal, erasure and homes on real data: only their damages were tried.
 - The two races with the weekly repack. Only the damage without the maintenance lock was seen, in the probes of `merging.md`, `git-side.md` and `events.md`.
 - The rules after `erased_known`, and the present text of `event_of_move`, beside a working server.
-- `other_repo_sees_nothing` as code. `no_erased_text` and `no_retired` are in the code since 2026-12-29 (`removal.md`). `copy_refs` and `copy_objects` are there since the same day, tested on both databases on one machine, not beside heavy traffic.
+- `other_repo_sees_nothing` as code. `no_erased_text` and `no_retired` are in the code since 2026-12-29 (`removal.md`). `copy_refs` and `copy_objects` are there since the same day, tested on both databases on one machine, not beside heavy traffic. `erased_place` is in the code since 2026-12-31, tested on both databases.
 - In the probe `advance` and `release` were replaced by a complete computation, a changeset had one parent, and all files were in one directory.
 - All limits in the gates without `=` are proposals, and nothing of ours was measured against them.
 - Each rule was tried with one damage only. A rule with several conditions can still have one that never fires.

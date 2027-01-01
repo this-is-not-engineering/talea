@@ -85,6 +85,11 @@ type request struct {
 	Paths    [][]byte       `json:"paths,omitempty"`  // every version of these is erased
 	Restored []restorePrint `json:"restored_paths,omitempty"`
 	Erase    []format.ID    `json:"erase,omitempty"` // contents, changesets and tags that are replaced whole
+	Took     []format.RowID `json:"took,omitempty"`  // the blocks that this one took over
+	Again    bool           `json:"again,omitempty"` // runs again after a restore
+	// Of a restore, for the warnings (removal_restore.go, tally).
+	Lost      int `json:"lost,omitempty"`
+	Elsewhere int `json:"elsewhere,omitempty"`
 }
 
 func parseRequest(b []byte) (*request, error) {
@@ -444,6 +449,7 @@ func (s *Store) RemovalCreate(ctx context.Context, c *access.Caller, in RemovalC
 				whole.Literals = append(whole.Literals, old.Literals...)
 				whole.Paths = append(whole.Paths, old.Paths...)
 				whole.Erase = append(whole.Erase, old.Erase...)
+				whole.Took = append(append(whole.Took, row.id), old.Took...)
 				keep, err := removalTargets(ctx, tx, row.id)
 				if err != nil {
 					return err
@@ -1184,7 +1190,7 @@ func (s *Store) begin(ctx context.Context, tx *sql.Tx, r *removalRow, by *format
 	if by != nil {
 		started = by[:]
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE removals SET state='running', phase='rewrite', started_by=$1, started_at=$2,
+	if _, err := tx.ExecContext(ctx, `UPDATE removals SET state='running', phase='rewrite', started_by=$1, started_at=COALESCE(started_at,$2),
 		last_error=NULL WHERE removal_id=$3`, started, now(), r.id[:]); err != nil {
 		return err
 	}

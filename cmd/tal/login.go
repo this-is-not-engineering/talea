@@ -22,6 +22,7 @@ import (
 	"golang.org/x/oauth2"
 	"golang.org/x/sys/unix"
 
+	talea "github.com/this-is-not-engineering/talea/client"
 	"github.com/this-is-not-engineering/talea/internal/access"
 )
 
@@ -122,9 +123,9 @@ func login(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(os.Stderr, "Signed in to %s as %s.\n", c.base, k.Account)
+	fmt.Fprintf(os.Stderr, "Signed in to %s as %s.\n", c.Server(), k.Account)
 	if os.Getenv("TAL_SERVER") == "" {
-		fmt.Fprintf(os.Stderr, "For the other commands: export TAL_SERVER=%s\n", c.base)
+		fmt.Fprintf(os.Stderr, "For the other commands: export TAL_SERVER=%s\n", c.Server())
 	}
 	return nil
 }
@@ -142,11 +143,11 @@ func (c *client) signIn(ctx context.Context, issuer string, named, device bool) 
 		return k, errors.New("tal keeps a sign-in in the system's keychain, and there is none here (on Linux: install " +
 			"secret-tool): set TAL_TOKEN to a token instead")
 	}
-	res, err := c.request(ctx, "GET", "/v1/sign_in", nil, nil)
+	res, err := c.Do(ctx, "GET", "/v1/sign_in", nil, nil)
 	if err != nil {
 		return k, err
 	}
-	body, err := answered(res)
+	body, err := talea.Answer(res)
 	if err != nil {
 		return k, err
 	}
@@ -207,11 +208,11 @@ func (c *client) signIn(ctx context.Context, issuer string, named, device bool) 
 	if err != nil {
 		return k, err
 	}
-	if _, err := keychain(ctx, "store", c.base, base64.StdEncoding.EncodeToString(b)); err != nil {
+	if _, err := keychain(ctx, "store", c.Server(), base64.StdEncoding.EncodeToString(b)); err != nil {
 		return k, err
 	}
-	c.token = k.Token
-	if err := gitHelper(ctx, c.base, true); err != nil {
+	c.Token = k.Token
+	if err := gitHelper(ctx, c.Server(), true); err != nil {
 		fmt.Fprintln(os.Stderr, "tal: git does not know the sign-in:", err)
 	}
 	return k, nil
@@ -364,25 +365,25 @@ func logout(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	k, err := signedIn(ctx, c.base)
+	k, err := signedIn(ctx, c.Server())
 	if err != nil {
-		return fmt.Errorf("not signed in to %s: %w", c.base, err)
+		return fmt.Errorf("not signed in to %s: %w", c.Server(), err)
 	}
-	c.token = k.Token
+	c.Token = k.Token
 	var out struct{}
 	_, err = c.call(ctx, "token_revoke", map[string]any{"token_id": k.ID, "only_this": true}, &out)
-	var refused *apiError
+	var refused *talea.Error
 	// A token that is already dead has nothing to revoke.
 	if err != nil && !(errors.As(err, &refused) && refused.Message == access.ErrToken.Error()) {
 		return fmt.Errorf("the server did not revoke the token, so it is kept: %w", err)
 	}
-	if _, err := keychain(ctx, "clear", c.base, ""); err != nil {
+	if _, err := keychain(ctx, "clear", c.Server(), ""); err != nil {
 		return err
 	}
-	if err := gitHelper(ctx, c.base, false); err != nil {
+	if err := gitHelper(ctx, c.Server(), false); err != nil {
 		fmt.Fprintln(os.Stderr, "tal:", err)
 	}
-	fmt.Fprintf(os.Stderr, "Signed out of %s.\n", c.base)
+	fmt.Fprintf(os.Stderr, "Signed out of %s.\n", c.Server())
 	return nil
 }
 

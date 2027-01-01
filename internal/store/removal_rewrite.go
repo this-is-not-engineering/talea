@@ -12,9 +12,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"slices"
 	"strconv"
 
+	"github.com/this-is-not-engineering/talea/internal/access"
 	"github.com/this-is-not-engineering/talea/internal/db"
 	"github.com/this-is-not-engineering/talea/internal/fault"
 	"github.com/this-is-not-engineering/talea/internal/format"
@@ -33,18 +35,83 @@ func newToken() string {
 }
 
 func (s *Store) contentBytes(ctx context.Context, pool format.RowID, id format.ID) ([]byte, error) {
-	c := Content{pool: pool}
+	c := Content{pool: pool, ID: id}
 	if err := s.db.Read.QueryRowContext(ctx, `SELECT file_name, size FROM contents WHERE pool_id=$1 AND content_id=$2`,
 		pool[:], id[:]).Scan(&c.name, &c.Size); err != nil {
 		return nil, fmt.Errorf("content %s: %w", id, err)
 	}
-	r, err := openFile(s.contentPath(&c), c.Size)
+	r, err := s.open(ctx, &c)
 	if err != nil {
 		return nil, disk(err)
 	}
 	defer r.Close()
 	b, err := io.ReadAll(r)
 	return b, disk(err)
+}
+
+// edited is old with the edits of a record, or nil when they were made from
+// other bytes.
+func edited(old []byte, edits []edit) []byte {
+	at := 0
+	for _, e := range edits {
+		if e.At < at || e.Len < 0 || e.At+e.Len > len(old) || e.Of != 0 && e.Of != len(old) {
+			return nil
+		}
+		at = e.At + e.Len
+	}
+	return apply(old, edits)
+}
+
+// plainTail is a tail without what a removal that ran before may have dropped
+// or added: after a restore it may have done so where the first run did not.
+func plainTail(tail []byte, tag bool) []byte {
+	// Of a tag a removal cuts only the signature at its end; its headers stay.
+	if tag {
+		tail = format.CutTagSignature(tail)
+	} else {
+		tail = format.Unsigned(tail)
+	}
+	return format.DropHeader(tail, "x-duplicate")
+}
+
+// caseFiles gives the files of the request of a removal that runs again
+// after a restore, its own apart. Only such a one has a file when its new values
+// are chosen. After a restore of a backup from before a split it can run in a
+// pool that holds what only another file names, also one that has no row here.
+func (s *Store) caseFiles(ctx context.Context, j *job) (own RemovalRecord, others []RemovalRecord, err error) {
+	if !j.req.Again {
+		return own, nil, nil
+	}
+	files, err := s.removalFiles(ctx)
+	for _, f := range files {
+		if f.RemovalID == j.id {
+			own = f
+		} else if f.CaseID == j.caseID {
+			others = append(others, f)
+		}
+	}
+	return own, others, err
+}
+
+// restoredTail is the new tail that the edits of the files give, or nil. misfit
+// says that the tail has to go whole: the edits do not fit, and their file
+// replaced it whole, so it may have no literal that takes its text out. Else
+// edits that do not fit are from a text that is not the one here.
+func restoredTail(own RemovalRecord, others []RemovalRecord, id format.ID, old []byte, tag bool) (b []byte, misfit bool) {
+	plain := plainTail(old, tag)
+	if edits, has := own.Edits[id.String()]; has {
+		b = edited(plain, edits)
+		return b, b == nil && slices.Contains(own.Erase, id)
+	}
+	for _, f := range others {
+		if edits, has := f.Edits[id.String()]; has {
+			if b = edited(plain, edits); b != nil {
+				return b, false
+			}
+			misfit = misfit || slices.Contains(f.Erase, id)
+		}
+	}
+	return nil, misfit
 }
 
 // replacements chooses the new value of each target that has none, and stores
@@ -58,6 +125,20 @@ func (s *Store) replacements(ctx context.Context, j *job) (targetSet, error) {
 	if err != nil {
 		return nil, err
 	}
+	own, others, err := s.caseFiles(ctx, j)
+	if err != nil {
+		return nil, err
+	}
+	// After a restore, two rows of a request run in one pool. What the first
+	// rewrote stays as it made it: the edits and literals of the second do not
+	// fit what is left.
+	made, err := idList(ctx, s.db.Read, `SELECT x.target_id FROM removal_targets x
+		JOIN removals m ON m.removal_id=x.removal_id
+		WHERE m.case_id=$1 AND m.removal_id<>$2 AND m.state='done' AND x.pool_id=$3 AND x.kind IN ('tail','tag')`,
+		j.caseID[:], j.id[:], j.pool[:])
+	if err != nil {
+		return nil, err
+	}
 	set := func(tx *sql.Tx, t removalTarget, value []byte) error {
 		targets[t.kind][t.id] = value
 		_, err := tx.ExecContext(ctx, `UPDATE removal_targets SET replacement=$1
@@ -65,7 +146,22 @@ func (s *Store) replacements(ctx context.Context, j *job) (targetSet, error) {
 		return err
 	}
 	for _, t := range all {
+		gone := false // its stored new content
+		// After a restore the new contents are stored at the start. An earlier
+		// removal that erased the same bytes has deleted one since: choose again.
+		if j.req.Again && t.kind == "content" && t.replacement != nil {
+			has, err := column(ctx, s.db.Read, `SELECT content_id FROM contents WHERE pool_id=$1 AND content_id=$2`, j.pool[:], t.replacement)
+			if err != nil {
+				return nil, err
+			}
+			if len(has) == 0 {
+				t.replacement, gone = nil, true
+			}
+		}
 		if t.replacement != nil || t.kind == "lfs" {
+			continue
+		}
+		if (t.kind == "tail" || t.kind == "tag") && slices.Contains(made, t.id) {
 			continue
 		}
 		whole := slices.Contains(j.req.Erase, t.id)
@@ -76,10 +172,15 @@ func (s *Store) replacements(ctx context.Context, j *job) (targetSet, error) {
 			value = []byte("erased-" + newToken())
 		case "tail":
 			old, err := s.readText(ctx, "changeset", `SELECT tail FROM changesets WHERE pool_id=$1 AND changeset_id=$2`, j.pool, t.id)
+			if errors.Is(err, access.ErrNotFound) {
+				continue // a restored target that the backup does not have, as a tag below
+			}
 			if err != nil {
 				return nil, err
 			}
-			if whole {
+			if b, misfit := restoredTail(own, others, t.id, old, t.kind == "tag"); b != nil {
+				value = b
+			} else if whole || misfit {
 				value = erasedTail(old, nil, newToken())
 			} else {
 				value = maskedTail(old, j.ns, false, newToken())
@@ -92,7 +193,9 @@ func (s *Store) replacements(ctx context.Context, j *job) (targetSet, error) {
 			if err != nil {
 				return nil, err
 			}
-			if whole {
+			if b, misfit := restoredTail(own, others, t.id, old, t.kind == "tag"); b != nil {
+				value = b
+			} else if whole || misfit {
 				value = erasedTail(old, j.ns.replace(headerLine(old, "tag")), newToken())
 			} else {
 				value = maskedTail(old, j.ns, true, newToken())
@@ -102,20 +205,29 @@ func (s *Store) replacements(ctx context.Context, j *job) (targetSet, error) {
 			if errors.Is(err, sql.ErrNoRows) {
 				continue
 			}
-			if err != nil {
+			// After a restore the run before may have wiped the file. What goes whole
+			// needs no bytes.
+			if err != nil && !(whole && errors.Is(err, fs.ErrNotExist)) {
 				return nil, err
 			}
 			var b []byte
-			if whole || bytes.IndexByte(old, 0) >= 0 {
-				// A mask of another length would break a binary file.
-				b = []byte(wholeToken(newToken()))
-			} else if b = j.ns.replace(old); bytes.Equal(b, old) {
-				continue // nothing to mask: an old target of another block
-			} else if targets.removes(sha256.Sum256(b)) {
-				// The masked file would bring back a content that goes.
+			// After a restore the records have what the first run made of it.
+			for _, f := range append([]RemovalRecord{own}, others...) {
+				if e, has := f.Edits[t.id.String()]; has && b == nil && slices.Contains(f.Erase, t.id) == whole {
+					b = edited(old, e)
+				}
+			}
+			if b == nil && !whole && bytes.IndexByte(old, 0) < 0 {
+				if b = j.ns.replace(old); bytes.Equal(b, old) && !gone {
+					continue // nothing to mask: an old target of another block
+				}
+			}
+			// A mask of another length would break a binary file, and a masked file
+			// can have the bytes of a content that goes.
+			if b == nil || targets.removes(sha256.Sum256(b)) {
 				b = []byte(wholeToken(newToken()))
 			}
-			if content, err = s.writeFile(j.pool, bytes.NewReader(b), int64(len(b))); err != nil {
+			if content, err = s.writeFile(ctx, j.pool, bytes.NewReader(b), int64(len(b)), nil); err != nil {
 				return nil, disk(err)
 			}
 			value = content.ID[:]
@@ -135,7 +247,7 @@ func (s *Store) replacements(ctx context.Context, j *job) (targetSet, error) {
 			return nil, err
 		}
 		if unused {
-			removeFiles([]string{s.contentPath(content)})
+			s.discard(true, content)
 		}
 	}
 	return targets, nil
@@ -284,10 +396,19 @@ func (s *Store) newRewriter(ctx context.Context, j *job, targets targetSet, g *g
 	if r.changed, r.tagged, err = s.affected(ctx, j.pool, r.g, r.tags, targets); err != nil {
 		return nil, err
 	}
-	if r.done, err = rewrites(ctx, s.db.Read, j.id); err != nil {
+	// A half-made pool that went since has nothing, so also no key is used. Rows
+	// that were prepared for it would stop the switch.
+	err = s.db.Read.QueryRowContext(ctx, `SELECT salt_key FROM pools WHERE pool_id=$1`, j.pool[:]).Scan(&r.key)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = s.update(ctx, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, `DELETE FROM removal_rewrites WHERE removal_id=$1`, j.id[:])
+			return err
+		})
+	}
+	if err != nil {
 		return nil, err
 	}
-	if err := s.db.Read.QueryRowContext(ctx, `SELECT salt_key FROM pools WHERE pool_id=$1`, j.pool[:]).Scan(&r.key); err != nil {
+	if r.done, err = rewrites(ctx, s.db.Read, j.id); err != nil {
 		return nil, err
 	}
 	for _, n := range r.g.order {
@@ -748,8 +869,10 @@ func (s *Store) hold(ctx context.Context, j *job) error {
 }
 
 // heldForRewrite refuses, in the phase hold, a new changeset that the switch
-// would have to wait for: one on a parent that is being rewritten, or one that
-// holds a literal which nothing else keeps out.
+// would have to wait for: one on a parent that is being rewritten, one that
+// holds a literal which nothing else keeps out, or one with the header
+// x-duplicate, which is how somebody would take the next new git id. Also for
+// a new annotated tag, whose parents are what it points to.
 func heldForRewrite(ctx context.Context, tx *sql.Tx, pool format.RowID, parents []format.ID, tail []byte,
 	changes []format.Change, x searched) error {
 	var id, stored []byte
@@ -769,9 +892,9 @@ func heldForRewrite(ctx context.Context, tx *sql.Tx, pool format.RowID, parents 
 		if err != nil {
 			return err
 		}
-		held = holdsText(req.needles(), tail, changes)
+		held = holdsText(req.needles(), tail, changes) || newVersion(req, changes)
 	}
-	if held {
+	if held || !bytes.Equal(format.DropHeader(tail, "x-duplicate"), tail) {
 		return again
 	}
 	for _, p := range parents {
@@ -783,7 +906,8 @@ func heldForRewrite(ctx context.Context, tx *sql.Tx, pool format.RowID, parents 
 				UNION SELECT p.parent_id FROM up
 					JOIN changesets c ON c.pool_id=$1 AND c.changeset_id=up.id AND c.created_at>=$3
 					JOIN changeset_parents p ON p.pool_id=c.pool_id AND p.changeset_id=c.changeset_id)
-			SELECT 1 FROM up JOIN removal_rewrites x ON x.removal_id=$4 AND x.object_id=up.id LIMIT 1`,
+			SELECT 1 FROM (SELECT id FROM up UNION ALL SELECT $2) u
+			JOIN removal_rewrites x ON x.removal_id=$4 AND x.object_id=u.id LIMIT 1`,
 			pool[:], p[:], started-scanSlack, id).Scan(&one)
 		if err == nil {
 			return again

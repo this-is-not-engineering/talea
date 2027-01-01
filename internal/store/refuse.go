@@ -7,6 +7,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
+	"os"
 	"slices"
 	"strings"
 
@@ -203,8 +205,16 @@ func searchText(ctx context.Context, q querier, pool, repo format.RowID, tail []
 	if err != nil {
 		return x, err
 	}
-	x.running, x.held = id, holdsText(req.needles(), tail, changes)
+	x.running, x.held = id, holdsText(req.needles(), tail, changes) || newVersion(req, changes)
 	return x, nil
+}
+
+// newVersion says whether a change brings a version of a path of which the
+// removal takes every version: the switch would have to wait for it.
+func newVersion(req *request, changes []format.Change) bool {
+	return slices.ContainsFunc(changes, func(c format.Change) bool {
+		return c.Mode != format.ModeDeleted && c.Mode != format.ModeSubmodule && req.erasesPath(c.Path)
+	})
 }
 
 // check is refuseText in the transaction. It searches again only if another
@@ -220,17 +230,81 @@ func (x *searched) check(ctx context.Context, tx *sql.Tx, pool, repo format.RowI
 	return x.refused
 }
 
+// errRemovalBegan is for a content that was searched before a removal came and
+// gets its row after that: the bytes are not at hand to search again.
+var errRemovalBegan = fmt.Errorf("%w: a removal began while the content was stored; send it again", db.ErrUnavailable)
+
+// searchedFor is what a content was searched for before it was stored.
+type searchedFor struct {
+	repo   format.RowID
+	prints []format.RowID // the removals that had a fingerprint
+}
+
+// unsearched tells whether a removal got a fingerprint since c was searched.
+func unsearched(ctx context.Context, q querier, c *Content) (bool, error) {
+	if c.searched == nil {
+		return false, nil
+	}
+	present, err := printRemovals(ctx, q, c.pool, c.searched.repo)
+	return slices.ContainsFunc(present, func(id format.RowID) bool { return !slices.Contains(c.searched.prints, id) }), err
+}
+
 // refuseBytes is check 3 for a content that is being stored.
-func (s *Store) refuseBytes(ctx context.Context, repo format.RowID, c *Content) error {
-	ns, from, err := keptPrints(ctx, s.db.Read, c.pool, repo)
-	if err != nil || len(ns) == 0 {
+func (s *Store) refuseBytes(ctx context.Context, repo format.RowID, c *Content, f *os.File) error {
+	// The list first: a removal that comes between the two is in it or refused.
+	present, err := printRemovals(ctx, s.db.Read, c.pool, repo)
+	if err != nil {
 		return err
 	}
-	found, err := s.searchFile(c, ns)
-	if err == nil && found >= 0 {
-		err = &RemovedError{Removal: from[found]}
+	c.searched = &searchedFor{repo, present}
+	ns, from, err := keptPrints(ctx, s.db.Read, c.pool, repo)
+	if err != nil {
+		return err
 	}
-	return err
+	held, err := heldNeedles(ctx, s.db.Read, c.pool)
+	if err != nil || len(ns)+len(held) == 0 {
+		return err
+	}
+	r, err := decode(f, c.gzipped(), c.Size)
+	if err != nil {
+		return disk(err)
+	}
+	found, err := ns.inReader(r)
+	if err == nil && found >= 0 {
+		return &RemovedError{Removal: from[found]}
+	}
+	if err == nil && len(held) > 0 {
+		if _, err = r.Seek(0, io.SeekStart); err == nil {
+			found, err = held.inReader(r)
+		}
+		if err == nil && found >= 0 {
+			return errHeld
+		}
+	}
+	return disk(err)
+}
+
+// errHeld is for a content with a literal in the phase hold. It names neither
+// the text nor the removal.
+var errHeld = fmt.Errorf("%w: a removal is rewriting history: try again", db.ErrUnavailable)
+
+// heldNeedles gives the literals of the removal that is in the phase hold, those
+// without a print too: an upload alone would keep its switch away.
+func heldNeedles(ctx context.Context, q querier, pool format.RowID) (needles, error) {
+	var stored []byte
+	err := q.QueryRowContext(ctx, `SELECT request FROM removals WHERE pool_id=$1 AND state='running' AND phase='hold'`,
+		pool[:]).Scan(&stored)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	req, err := parseRequest(stored)
+	if err != nil {
+		return nil, err
+	}
+	return req.needles(), nil
 }
 
 // An account and its agents; an agent has none.

@@ -194,7 +194,7 @@ func (b *Bulk) Write(ctx context.Context, in Batch) (*Converted, error) {
 		return nil, err
 	}
 	var out *Converted
-	var unused []string
+	var unused []*Content
 	err = b.s.db.Retry(ctx, func() error {
 		return b.s.db.Tx(ctx, func(tx *sql.Tx) (err error) {
 			out, unused, err = b.write(ctx, tx, in, plans)
@@ -204,16 +204,16 @@ func (b *Bulk) Write(ctx context.Context, in Batch) (*Converted, error) {
 	if err != nil {
 		// What was removed must not wait on disk for the sweep.
 		var removed *RemovedError
-		if errors.As(err, &removed) {
+		if errors.As(err, &removed) || errors.Is(err, errRemovalBegan) {
 			for _, c := range in.Contents {
 				if used, err := named(ctx, b.s.db.Read, c); err == nil && !used {
-					removeFiles([]string{b.s.contentPath(c)})
+					b.s.discard(true, c)
 				}
 			}
 		}
 		return nil, err
 	}
-	removeFiles(unused)
+	b.s.discard(false, unused...)
 	fault.Point("import.batch")
 	return out, nil
 }
@@ -324,7 +324,7 @@ func newDirs(root, old *format.Node, load func(format.ID) (*format.Node, error))
 }
 
 // write is the transaction of a batch.
-func (b *Bulk) write(ctx context.Context, tx *sql.Tx, in Batch, plans []*plan) (*Converted, []string, error) {
+func (b *Bulk) write(ctx context.Context, tx *sql.Tx, in Batch, plans []*plan) (*Converted, []*Content, error) {
 	out := &Converted{IDs: map[format.GitID]format.ID{}}
 	if err := b.s.db.LockPool(ctx, tx, b.pool); err != nil {
 		return nil, nil, err
@@ -369,7 +369,7 @@ func (b *Bulk) write(ctx context.Context, tx *sql.Tx, in Batch, plans []*plan) (
 	}
 
 	// Contents in order of id, so that two writers do not wait for each other.
-	var unused []string
+	var unused []*Content
 	contents := slices.SortedFunc(slices.Values(in.Contents), func(a, c *Content) int { return bytes.Compare(a.ID[:], c.ID[:]) })
 	for _, c := range contents {
 		var used, had bool
@@ -387,7 +387,7 @@ func (b *Bulk) write(ctx context.Context, tx *sql.Tx, in Batch, plans []*plan) (
 			return nil, nil, err
 		}
 		if !used {
-			unused = append(unused, b.s.contentPath(c))
+			unused = append(unused, c)
 		} else if wanted[c.ID] && !had {
 			out.Contents++
 			out.ContentBytes += c.Size
@@ -578,6 +578,13 @@ func (b *Bulk) tag(ctx context.Context, tx *sql.Tx, key []byte, t Tag, ids map[f
 		return 0, missing(t.Target)
 	}
 	if err := refuseText(ctx, tx, b.pool, b.repo, t.Tail, nil); err != nil {
+		return 0, err
+	}
+	on := []format.ID{format.ID(changeset)}
+	if targetTag != nil {
+		on = append(on, format.ID(targetTag))
+	}
+	if err := heldForRewrite(ctx, tx, b.pool, on, t.Tail, nil, searched{}); err != nil {
 		return 0, err
 	}
 	proof, err := (&format.Tag{Kind: t.Kind, Target: format.ID(target), Tail: t.Tail}).Seal(key)

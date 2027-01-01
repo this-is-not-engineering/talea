@@ -834,7 +834,7 @@
                       "items": {
                         "type": "object",
                         "properties": {
-                          "changeset": {
+                          "changeset_id": {
                             "type": "string"
                           },
                           "path": {
@@ -3405,7 +3405,7 @@
                       "null",
                       "integer"
                     ],
-                    "description": "microseconds since 1970"
+                    "description": "microseconds since 1970; without it the grant has no end"
                   },
                   "remove": {
                     "type": "boolean"
@@ -4060,7 +4060,7 @@
                       "items": {
                         "type": "object",
                         "properties": {
-                          "changeset": {
+                          "changeset_id": {
                             "type": "string"
                           },
                           "path": {
@@ -7592,7 +7592,8 @@
                         "rights"
                       ],
                       "additionalProperties": false
-                    }
+                    },
+                    "description": "narrows the key; without it the key may do all that the token which adds it may"
                   },
                   "label": {
                     "type": "string"
@@ -8064,7 +8065,8 @@
                         "rights"
                       ],
                       "additionalProperties": false
-                    }
+                    },
+                    "description": "narrows the token of a person; without it the token has no limit of its own; a job has the scope of its trust, so leave it out with as"
                   },
                   "label": {
                     "type": "string"

@@ -131,7 +131,15 @@ type splitter struct {
 	w        splitWork
 	repo     format.RowID
 	from, to format.RowID // the pools
+
+	// In a bucket no request is sent inside a transaction: what one finds it
+	// needs waits here, the transaction is undone, and it runs again.
+	before []func(context.Context) error
+	copied map[string]bool // file names that the new pool has
+	wiped  bool            // nothing of the new pool is left in the bucket
 }
+
+var errRequestsFirst = errors.New("requests first")
 
 func (p *splitter) unpack() error { return json.Unmarshal(p.j.Payload, &p.w) }
 
@@ -181,14 +189,31 @@ func (s *Store) splitPool(ctx context.Context, j *Job) (time.Duration, error) {
 
 // tx runs f in a transaction of this job, under its lease.
 func (p *splitter) tx(ctx context.Context, f func(tx *sql.Tx) error) error {
-	return p.j.hold(func(lease int64) error {
-		return p.s.update(ctx, func(tx *sql.Tx) error {
-			if err := leased(ctx, tx, `UPDATE jobs SET lease_until=$2 WHERE job_key=$1 AND lease_until=$2`, p.j.Key, lease); err != nil {
+	for {
+		err := p.j.hold(func(lease int64) error {
+			return p.s.update(ctx, func(tx *sql.Tx) error {
+				p.before = nil
+				if err := leased(ctx, tx, `UPDATE jobs SET lease_until=$2 WHERE job_key=$1 AND lease_until=$2`, p.j.Key, lease); err != nil {
+					return err
+				}
+				if err := f(tx); err != nil {
+					return err
+				}
+				if len(p.before) > 0 {
+					return errRequestsFirst
+				}
+				return nil
+			})
+		})
+		if !errors.Is(err, errRequestsFirst) {
+			return err
+		}
+		for _, request := range p.before {
+			if err := request(ctx); err != nil {
 				return err
 			}
-			return f(tx)
-		})
-	})
+		}
+	}
 }
 
 // begin makes the new pool and keeps its id in the payload.
@@ -252,7 +277,9 @@ func (p *splitter) removal(ctx context.Context, tx *sql.Tx) (bool, error) {
 	if err != nil || !open && all == p.w.Removals {
 		return false, err
 	}
+	// A removal of the new pool may run: its targets name what goes here.
 	for _, del := range []string{
+		`DELETE FROM removal_targets WHERE pool_id=$1`,
 		`DELETE FROM changeset_parents WHERE pool_id=$1`,
 		`DELETE FROM changesets WHERE pool_id=$1`,
 		`DELETE FROM trees WHERE pool_id=$1`,
@@ -265,8 +292,18 @@ func (p *splitter) removal(ctx context.Context, tx *sql.Tx) (bool, error) {
 			return false, err
 		}
 	}
-	if err := os.RemoveAll(filepath.Join(p.s.dir, "contents", p.to.String())); err != nil {
-		return false, disk(err)
+	if p.s.bucket == nil {
+		if err := os.RemoveAll(filepath.Join(p.s.dir, "contents", p.to.String())); err != nil {
+			return false, disk(err)
+		}
+	} else if !p.wiped {
+		p.before = append(p.before, func(ctx context.Context) error {
+			if err := p.s.bucket.wipe(ctx, "contents/"+p.to.String()+"/"); err != nil {
+				return err
+			}
+			p.wiped, p.copied = true, nil
+			return p.s.cache.dropPool(p.to)
+		})
 	}
 	p.w.Pool = format.RowID{}
 	return true, p.keep(ctx, tx, p.w)
@@ -375,6 +412,22 @@ func (p *splitter) contents(ctx context.Context, tx *sql.Tx, selected string, ar
 	dirs := map[string]bool{}
 	for _, f := range files {
 		name := f.name
+		if p.s.bucket != nil {
+			if !p.copied[name] {
+				p.before = append(p.before, func(ctx context.Context) error {
+					from, to := &Content{pool: p.from, name: name}, &Content{pool: p.to, name: name}
+					if err := p.s.bucket.copy(ctx, from.object(), to.object()); err != nil {
+						return err
+					}
+					if p.copied == nil {
+						p.copied = map[string]bool{}
+					}
+					p.copied[name] = true
+					return nil
+				})
+			}
+			continue
+		}
 		old, path := p.s.contentPath(&Content{pool: p.from, name: name}), p.s.contentPath(&Content{pool: p.to, name: name})
 		t := time.Now()
 		if err := errors.Join(os.Chtimes(old, t, t), p.s.mkdir(filepath.Dir(path))); err != nil {
