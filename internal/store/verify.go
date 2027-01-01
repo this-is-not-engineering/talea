@@ -26,6 +26,9 @@ type Summary struct {
 	Tags            int `json:"tags"`
 	FilesWithoutRow int `json:"files_without_row"` // younger than 7 days: no fault
 	Faults          int `json:"faults"`
+	// Of tal restore: lost files of pools in which a removal has not ended: no fault.
+	LeftOut      int `json:"left_out,omitempty"`
+	LeftOutPools int `json:"left_out_pools,omitempty"`
 	// The git copies are checked in gitcopy. One that moved in each try to
 	// compare it is busy, which is no fault.
 	Copies     int            `json:"copies"`
@@ -185,6 +188,9 @@ func (s *Store) Verify(ctx context.Context, rebuildReached bool, report func(Fau
 	}
 
 	if err := s.noErasedText(ctx, &sum, report); err != nil {
+		return sum, err
+	}
+	if err := s.erasedPlaces(ctx, &sum, report); err != nil {
 		return sum, err
 	}
 

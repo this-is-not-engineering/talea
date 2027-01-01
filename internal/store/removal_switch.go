@@ -232,8 +232,8 @@ type RemovalRecord struct {
 	Edits        map[string][]edit `json:"edits"` // by target id: content and tail
 	Restore      []restorePrint    `json:"restore_prints"`
 	Paths        []restorePrint    `json:"restore_paths"`
-	// Contents without a row whose files the removal deletes, targets aside.
-	Dropped [][]byte `json:"dropped,omitempty"`
+	// Where the contents that go whole stood, for erased_place of tal verify.
+	Places []erasedPlace `json:"places,omitempty"`
 	// The blocks that the removal took over with from.
 	Took []format.RowID `json:"took,omitempty"`
 }
@@ -422,9 +422,6 @@ func (s *Store) RemovalWriteFile(ctx context.Context, id format.RowID) error {
 			f.Edits[t.id.String()] = tailEdits(j.ns, old, new, t.kind == "tag")
 		}
 	}
-	if f.Dropped, err = s.dropped(ctx, j); err != nil {
-		return err
-	}
 	err = each(ctx, s.db.Read, func(rows *sql.Rows) error {
 		var p filePrint
 		var roll []byte
@@ -444,6 +441,9 @@ func (s *Store) RemovalWriteFile(ctx context.Context, id format.RowID) error {
 		return nil
 	}
 	if err != nil {
+		return err
+	}
+	if f.Places, err = s.placesOf(ctx, j, targets, key); err != nil {
 		return err
 	}
 	for _, l := range j.req.Literals {
@@ -466,70 +466,6 @@ func (s *Store) RemovalWriteFile(ctx context.Context, id format.RowID) error {
 		return err
 	}
 	return disk(s.writeObject(ctx, object, b))
-}
-
-// dropped gives the contents without a row whose files the purge deletes,
-// because the collector dropped them: the scan does not see them, so they are
-// no targets. A backup from before names them, and its restore must know that
-// their bytes are gone.
-func (s *Store) dropped(ctx context.Context, j *job) (out [][]byte, err error) {
-	targets, _, err := s.targetSet(ctx, s.db.Read, j.id)
-	if err != nil {
-		return nil, err
-	}
-	seen := map[format.ID]bool{}
-	add := func(c Content, held bool) {
-		if held && !seen[c.ID] && !targets.removes(c.ID) {
-			seen[c.ID] = true
-			out = append(out, slices.Clone(c.ID[:]))
-		}
-	}
-	// It picks no version: wipeDeleted only walks here.
-	look := func(object string, open func() (io.ReadCloser, error)) (bool, error) {
-		c, ok := fileContent(object)
-		if !ok {
-			return false, nil
-		}
-		held := j.everyDropped()
-		if !held {
-			held, err = s.holdsRemoved(j, targets, &c, open)
-		}
-		add(c, held)
-		return false, err
-	}
-	found, err := s.rowless(ctx)
-	if err != nil {
-		return nil, err
-	}
-	other, err := s.otherPools(ctx, j.pool)
-	if err != nil {
-		return nil, err
-	}
-	for _, f := range found {
-		c, ok := fileContent("contents/" + f.pool + "/" + f.name)
-		if !ok || other[f.pool] {
-			continue
-		}
-		held := f.unlinked && j.everyDropped()
-		if !held {
-			held, err = s.holdsRemoved(j, targets, &c, func() (io.ReadCloser, error) {
-				return s.objects().Get(ctx, c.object(), 0, -1)
-			})
-			if err != nil && !errors.Is(err, fs.ErrNotExist) {
-				return nil, err
-			}
-		}
-		add(c, held)
-	}
-	if s.bucket != nil {
-		err = s.bucket.wipeDeleted(ctx, "contents/", func(object string, open func() (io.ReadCloser, error)) (bool, error) {
-			if c, ok := fileContent(object); ok && !other[c.pool.String()] {
-				return look(object, open)
-			}
-			return false, nil
-		})
-	}
-	return out, err
 }
 
 func (s *Store) writeAtomic(path string, b []byte) error {
@@ -755,6 +691,11 @@ func (s *Store) unswitched(ctx context.Context, tx *sql.Tx, j *job, since int64)
 	// As the search takes them: else the round finds nothing to do.
 	if late, err = lateVersions(ctx, tx, j, late); err != nil {
 		return false, err
+	}
+	if j.req.Again {
+		if late, err = s.notErased(ctx, j.pool, late); err != nil {
+			return false, err
+		}
 	}
 	if found || len(late) > 0 || len(rest) == 0 {
 		return found || len(late) > 0, nil

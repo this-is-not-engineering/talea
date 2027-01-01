@@ -87,6 +87,9 @@ type request struct {
 	Erase    []format.ID    `json:"erase,omitempty"` // contents, changesets and tags that are replaced whole
 	Took     []format.RowID `json:"took,omitempty"`  // the blocks that this one took over
 	Again    bool           `json:"again,omitempty"` // runs again after a restore
+	// Of a restore, for the warnings (removal_restore.go, tally).
+	Lost      int `json:"lost,omitempty"`
+	Elsewhere int `json:"elsewhere,omitempty"`
 }
 
 func parseRequest(b []byte) (*request, error) {

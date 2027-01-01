@@ -250,6 +250,8 @@ func noFaults(t testing.TB, s *Store) {
 	t.Helper()
 	faults, err := s.CheckRows(ctx)
 	must(t, err)
+	var sum Summary
+	must(t, s.erasedPlaces(ctx, &sum, func(f Fault) { faults = append(faults, f) }))
 	if len(faults) > 0 {
 		t.Fatalf("faults: %v", faults)
 	}

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -412,7 +411,7 @@ func (s *Store) verifyRestored(ctx context.Context, report func(Fault)) (Summary
 	if err != nil {
 		return Summary{}, err
 	}
-	named := map[string]bool{} // content ids, in hex
+	heals := map[format.RowID]bool{} // the pools in which a removal has not ended
 	for _, f := range records {
 		// Also one that goes on by itself: a backup made during it names files that
 		// its purge deleted afterwards.
@@ -423,32 +422,29 @@ func (s *Store) verifyRestored(ctx context.Context, report func(Fault)) (Summary
 		if err == nil && (r.state == "done" || r.state == "cancelled") {
 			continue
 		}
-		for _, t := range f.Targets {
-			named[hex.EncodeToString(t.ID)] = true
+		pool, err := s.poolFor(ctx, &f)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return Summary{}, err
 		}
-		for _, id := range f.Dropped {
-			named[hex.EncodeToString(id)] = true
-		}
+		heals[pool], heals[f.Pool] = true, true // f.Pool can be half made
 	}
-	wiped := func(f Fault) bool {
+	left, pools := 0, map[format.RowID]bool{}
+	sum, err := s.Verify(ctx, false, func(f Fault) {
 		var pool format.RowID
 		var id format.ID
-		if f.Rule != "content_bytes" || !named[f.Object[1]] ||
-			pool.UnmarshalText([]byte(f.Object[0])) != nil || id.UnmarshalText([]byte(f.Object[1])) != nil {
-			return false
-		}
-		lost, _, err := s.lostContent(ctx, pool, id)
-		return err == nil && lost // a damaged file stays a fault
-	}
-	left := 0
-	sum, err := s.Verify(ctx, false, func(f Fault) {
-		if wiped(f) {
-			left++
-			return
+		if f.Rule == "content_bytes" && pool.UnmarshalText([]byte(f.Object[0])) == nil && heals[pool] &&
+			id.UnmarshalText([]byte(f.Object[1])) == nil {
+			// A damaged file stays a fault.
+			if lost, _, err := s.lostContent(ctx, pool, id); err == nil && lost {
+				left++
+				pools[pool] = true
+				return
+			}
 		}
 		report(f)
 	})
 	sum.Faults -= left
+	sum.LeftOut, sum.LeftOutPools = left, len(pools)
 	return sum, err
 }
 

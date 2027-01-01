@@ -406,6 +406,7 @@ These read files and start git, so they are not one statement. A row that disapp
 | `copy_objects` | `git fsck --connectivity-only`. With `--rebuild`: a complete `git fsck --full --strict`, where the messages that an import accepts are no fault. A failed run is repeated up to three times: a repack beside it makes false alarms. |
 | `no_retired` | `git cat-file --batch-check` for every id in `retired_git_ids`: each is `missing`, in every copy and base |
 | `no_erased_text` | For each finished removal with `keep_out`: its prints find nothing in the contents, tails, tags, and text columns of the pool. The bytes of contents are read once for this rule and `content_bytes`. A literal without `keep_out` has a print only in the file for a restore, not in `removal_prints`; so only the rehearsal of `removal.md` looks for it. |
+| `erased_place` | For each finished removal: the file in `removals/` names, for each content that the removal took whole, the changeset and a print of the path. Each such place of the pool of the removal that the database has holds a token. It asks nothing about which contents a restore treats as erased. |
 | `files_without_row` | A count, not a fault, for files younger than 7 days. Older ones are a fault: the sweep does not work. |
 
 A server checks the copies on its own disk, in the directory of the present epoch and with the present `removal_no`. Another copy is built anew before its next use. A repository in mode `removing` skips `copy_refs`. The answer of `tal verify` has the number of checked copies in `copies`, and the ids of the busy ones in `busy_copies`.
@@ -831,7 +832,7 @@ All on 2026-12-27, with Go 1.27.5, git 2.43.0, PostgreSQL 16.16, `modernc.org/sq
 - The rules for removal, erasure and homes on the data of a real team: only their damages and made repositories were tried. The points of steps 3, 5 and 6 are now used in tests, but not 20 times each at night.
 - The two races with the weekly repack. Only the damage without the maintenance lock was seen, in the probes of `merging.md`, `git-side.md` and `events.md`.
 - The rules after `erased_known`, and the present text of `event_of_move`, beside a working server.
-- `other_repo_sees_nothing` as code. `no_erased_text` and `no_retired` are in the code since 2026-12-29 (`removal.md`). `copy_refs` and `copy_objects` are there since the same day, tested on both databases on one machine, not beside heavy traffic.
+- `other_repo_sees_nothing` as code. `no_erased_text` and `no_retired` are in the code since 2026-12-29 (`removal.md`). `copy_refs` and `copy_objects` are there since the same day, tested on both databases on one machine, not beside heavy traffic. `erased_place` is in the code since 2026-12-31, tested on both databases.
 - In the probe `advance` and `release` were replaced by a complete computation, a changeset had one parent, and all files were in one directory.
 - All limits in the gates without `=` are proposals, and nothing of ours was measured against them.
 - Each rule was tried with one damage only. A rule with several conditions can still have one that never fires.

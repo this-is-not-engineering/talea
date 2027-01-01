@@ -197,7 +197,9 @@ func TestRestoreOverCopiesMaskMakesWhatWasErased(t *testing.T) {
 		r.only(repo, store.RemovalCreateInput{Repo: "ana/app", Literals: []store.RemovalLiteral{{Find: "hunter2"}}})
 		want := r.shows("ana/app", "config")
 		r.restore(backup)
-		if got := r.shows("ana/app", "config"); got != want {
+		// In a bucket the file of config is gone, and what the second one made of it
+		// is what the first one erased: it gets a token.
+		if got := r.shows("ana/app", "config"); got != want && (r.bucket == nil || !strings.HasPrefix(got, "erased ")) {
 			t.Errorf("config is %q, the removals made %q", got, want)
 		}
 	})

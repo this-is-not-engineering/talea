@@ -153,5 +153,8 @@ func maskedTail(old []byte, ns needles, tag bool, token string) []byte {
 // wholeToken is the text of a removed content, column or value.
 func wholeToken(token string) string { return fmt.Sprintf("erased %s", token) }
 
+// tokenSize is the length of a wholeToken.
+const tokenSize = int64(len("erased ") + 32)
+
 // wholeContent says that nothing of a content was kept.
 var wholeContent = regexp.MustCompile(`^erased [0-9a-f]{32}$`)
