@@ -1,8 +1,8 @@
 package gitcopy
 
-// The server side of the two hooks of a push: GitHookService of internal.proto,
-// as gRPC over a unix socket. A hook is trusted with nothing: it has the name of
-// its run, which works once for each hook.
+// The server side of the hooks: GitHookService of internal.proto,
+// as gRPC over a unix socket; PackObjects is in packcache.go. A hook is trusted
+// with nothing: it has the name of its run, which works once for each hook.
 
 import (
 	"context"
@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"runtime/debug"
 	"strings"
+	"syscall"
 	"time"
 
 	"google.golang.org/grpc"
@@ -60,9 +61,9 @@ type procReceiveResponse struct {
 	Messages []string
 }
 
-// Hooks makes ready what a push needs: the links to this program in
-// data_dir/hooks, and the socket over which the hooks ask. Without it the
-// server takes no push. It is called once, before the first request.
+// Hooks makes ready what a push and the pack cache need: the links to this
+// program in data_dir/hooks, and the socket over which the hooks ask. Without it
+// the server takes no push. It is called once, before the first request.
 func (c *Copies) Hooks() error {
 	exe, err := os.Executable()
 	if err != nil {
@@ -77,13 +78,21 @@ func (c *Copies) Hooks() error {
 			return err
 		}
 	}
-	// Git goes on in silence without a hook: both links are made new at each start.
-	for _, name := range []string{"pre-receive", "proc-receive"} {
+	// Git goes on in silence without a hook: the links are made new at each start.
+	for _, name := range []string{"pre-receive", "proc-receive", "pack-objects"} {
 		link := filepath.Join(hooks, name)
 		os.Remove(link)
 		if err := os.Symlink(exe, link); err != nil {
 			return err
 		}
+	}
+	packs := filepath.Join(c.DataDir, "cache", "packs")
+	if err := os.MkdirAll(packs, 0o700); err != nil {
+		return err
+	}
+	var disk syscall.Statfs_t
+	if err := syscall.Statfs(packs, &disk); err != nil {
+		return err
 	}
 	sock := filepath.Join(run, "hook.sock")
 	os.Remove(sock)
@@ -106,11 +115,12 @@ func (c *Copies) Hooks() error {
 		return err
 	}
 	srv := grpc.NewServer(grpc.MaxRecvMsgSize(maxHookCall))
-	// PackObjects answers UNIMPLEMENTED until there is a pack cache.
 	internalpb.RegisterGitHookServiceServer(srv, hookService{c: c})
 	go srv.Serve(l)
 	context.AfterFunc(c.ctx, srv.Stop)
 	c.push.hooks, c.push.sock, c.push.slots = hooks, sock, pushSlots()
+	c.packs.hook, c.packs.life = filepath.Join(hooks, "pack-objects"), packLife
+	c.packs.room = int64(disk.Blocks) * int64(disk.Bsize) / 10
 	return nil
 }
 

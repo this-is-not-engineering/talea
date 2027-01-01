@@ -730,8 +730,9 @@ func (c *Copies) removalSwap(ctx context.Context, id, repo format.RowID) error {
 }
 
 // removalDropDirs is the step "purge": it deletes the old git directories of one
-// repository.
+// repository, and its packs in the cache.
 func (c *Copies) removalDropDirs(ctx context.Context, repo format.RowID) error {
+	c.packs.forget(repo) // packs of the old history
 	release, err := c.Maintenance(ctx, repo)
 	if err != nil {
 		return err
