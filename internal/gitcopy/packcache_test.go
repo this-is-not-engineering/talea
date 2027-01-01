@@ -47,6 +47,25 @@ func TestPackArguments(t *testing.T) {
 	}
 }
 
+// A part left out of the key would mix packs of two repositories or requests.
+func TestPackKey(t *testing.T) {
+	one, two := format.RowID{1}, format.RowID{2}
+	seen := map[[32]byte]int{}
+	for i, k := range [][32]byte{
+		packKey(one, 0, []string{"a", "b"}, []byte("in")),
+		packKey(two, 0, []string{"a", "b"}, []byte("in")),
+		packKey(one, 1, []string{"a", "b"}, []byte("in")),
+		packKey(one, 0, []string{"ab"}, []byte("in")),
+		packKey(one, 0, []string{"a", "b", "in"}, nil),
+		packKey(one, 0, []string{"a", "b"}, []byte("on")),
+	} {
+		if j, ok := seen[k]; ok {
+			t.Errorf("keys %d and %d are equal", j, i)
+		}
+		seen[k] = i
+	}
+}
+
 // The lists of the installed git, as its upload-pack gives them to a hook.
 func TestPackArgumentsOfThisGit(t *testing.T) {
 	dir := t.TempDir()

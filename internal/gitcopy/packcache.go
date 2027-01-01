@@ -313,8 +313,10 @@ func (w packWriter) Write(b []byte) (int, error) {
 	}
 	p.used -= n - int64(wrote)
 	e.size += int64(wrote)
-	e.noRoom = err != nil
-	e.wake()
+	if err != nil {
+		e.noRoom = true
+		e.wake()
+	}
 	return wrote, err
 }
 
