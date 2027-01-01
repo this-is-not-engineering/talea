@@ -338,3 +338,65 @@ func TestRemovalWithReadCopies(t *testing.T) {
 		}
 	})
 }
+
+// A server without a copy passes a fetch to a read copy, and what that cannot
+// answer goes on to the home. A read copy that is gone leaves it to the home.
+func TestFetchThroughAReadCopy(t *testing.T) {
+	onCluster(t, func(t *testing.T, w world) {
+		c := newCluster(t, w, 3, "", "")
+		overSSH := make([]string, 3)
+		for i, n := range c.nodes {
+			overSSH[i] = freePorts(t)
+			b, err := os.ReadFile(n.config)
+			must(t, err)
+			must(t, os.WriteFile(n.config, []byte(`{"ssh_addr":"`+overSSH[i]+`",`+string(b[1:])), 0o600))
+		}
+		c.start(0)
+		c.must200(0, "repo_create", `{"repo":"ana/shop"}`)
+		c.start(1)
+		c.start(2)
+		unlimited(t, w)
+		key := keyOfAna(t, w)
+		tip, _ := c.landed(0, 0, "", "first")
+		c.copied("1", "ana/shop", 1)
+		reader, other := 1, 2
+		if len(c.readDirs(2)) == 1 {
+			reader, other = 2, 1
+		}
+		// fromReader says whether a fetch at the third server shows what only the
+		// copy of the reader has.
+		fromReader := func(url string) bool {
+			t.Helper()
+			if !c.fromCopy(reader, c.gitURL(reader, w.token, "ana/shop"), key) {
+				t.Fatal("the reader does not use its copy")
+			}
+			out, err := gitAs(t, key, t.TempDir(), "ls-remote", url)
+			must(t, err)
+			return strings.Contains(out, "refs/heads/mark")
+		}
+		if !fromReader(c.gitURL(other, w.token, "ana/shop")) {
+			t.Error("HTTPS: not from the read copy")
+		}
+		if !fromReader("ssh://git@" + overSSH[other] + "/ana/shop.git") {
+			t.Error("SSH: not from the read copy")
+		}
+		// A draft goes from there to the home.
+		var draft struct {
+			Git string `json:"git_id"`
+		}
+		must(t, json.Unmarshal([]byte(c.must200(0, "changeset_create", `{"repo":"ana/shop","parent_id":"`+tip+
+			`","message":"draft","changes":[{"path":"d","text":"d\n"}]}`)), &draft))
+		dir := t.TempDir()
+		for _, args := range [][]string{{"init", "--quiet", "--bare", "."},
+			{"fetch", "--quiet", c.gitURL(other, w.token, "ana/shop"), draft.Git}} {
+			if out, err := gitAs(t, key, dir, args...); err != nil {
+				t.Fatal(err, out)
+			}
+		}
+		// The row of the killed server is live for a moment more.
+		c.kill(reader)
+		if out, err := gitAs(t, key, t.TempDir(), "ls-remote", c.gitURL(other, w.token, "ana/shop")); err != nil || !strings.Contains(out, "refs/heads/main") {
+			t.Error("with the read copy gone:", err, out)
+		}
+	})
+}

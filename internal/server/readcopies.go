@@ -42,6 +42,33 @@ func (s *instance) readCopies(stop context.Context, wait *sync.WaitGroup) {
 	})
 }
 
+// readCopyFor gives a server with a read copy for the fetch r, if this server
+// has no copy of the repository. A session of protocol 0 is for the home.
+func (s *instance) readCopyFor(ctx context.Context, r gitcopy.GitRun) (store.Home, bool) {
+	if s.peers == nil || r.Service != "upload-pack" || !r.Stateless {
+		return store.Home{}, false
+	}
+	at, ok, err := s.store.ReadCopyServer(ctx, r.Repo, s.id)
+	if err != nil {
+		s.log.Warn("look for a read copy", "repo_id", r.Repo.String(), "cause", err.Error())
+	}
+	return at, ok && err == nil
+}
+
+// asReadCopy runs what another server passed on to the read copy here. What the
+// copy does not answer goes on to the home, and to no further copy.
+type asReadCopy struct {
+	s     *instance
+	local gitcopy.GitRunner
+}
+
+func (a asReadCopy) Run(ctx context.Context, r gitcopy.GitRun) (int, []byte, error) {
+	if exit, stderr, err := a.s.copies.ReadRun(ctx, &r); !errors.Is(err, gitcopy.ErrToHome) {
+		return exit, stderr, err
+	}
+	return gitForward{a.s, a.local}.atHome(ctx, r)
+}
+
 // followHome sends what a read copy here has to the home of repo and gives the
 // answer.
 func (s *instance) followHome(ctx context.Context, repo format.RowID, have []byte) (io.ReadCloser, error) {

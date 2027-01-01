@@ -620,7 +620,7 @@ func TestGitBodyWaitsForTheHome(t *testing.T) {
 		for _, code := range []int{http.StatusMisdirectedRequest, http.StatusServiceUnavailable} {
 			status.Store(int64(code))
 			body.left.Store(size)
-			_, err := s.gitAt(ctx, to, run)
+			_, err := s.gitAt(ctx, to, run, false)
 			if _, text, _, refused := gitcopy.Why(err); code == http.StatusMisdirectedRequest && !errors.Is(err, store.ErrNotHome) ||
 				code != http.StatusMisdirectedRequest && (!refused || text != "") {
 				t.Error(code, err)
@@ -637,7 +637,7 @@ func TestGitBodyWaitsForTheHome(t *testing.T) {
 
 		status.Store(http.StatusOK)
 		body.left.Store(size)
-		exit, err := s.gitAt(ctx, to, run)
+		exit, err := s.gitAt(ctx, to, run, false)
 		if err != nil || exit != 7 || got.Load() != size || early.Load() != 0 {
 			t.Error("exit", exit, err, "sent", got.Load(), "read before the status", early.Load())
 		}
@@ -663,7 +663,7 @@ func TestGitBodyWaitsForTheHome(t *testing.T) {
 		body.patience.Store(0)
 		body.broken = errors.New("the client is gone")
 		body.left.Store(1 << 10)
-		if exit, err := s.gitAt(ctx, to, broken); err != nil || exit != 1 || said.String() != pktLine("ERR the request cannot be read\n") {
+		if exit, err := s.gitAt(ctx, to, broken, false); err != nil || exit != 1 || said.String() != pktLine("ERR the request cannot be read\n") {
 			t.Errorf("a request that broke off: exit %d, %v, %q", exit, err, said.String())
 		}
 		if body.patience.Load() != int64(time.Hour) {
@@ -677,7 +677,7 @@ func TestGitBodyWaitsForTheHome(t *testing.T) {
 		t.Cleanup(func() { statusWait = was })
 		body.left.Store(size)
 		body.read.Store(0)
-		if _, err := s.gitAt(ctx, to, run); !errors.Is(err, errNoAnswer) || body.read.Load() != 0 {
+		if _, err := s.gitAt(ctx, to, run, false); !errors.Is(err, errNoAnswer) || body.read.Load() != 0 {
 			t.Error("a silent home:", err, body.read.Load())
 		}
 	})

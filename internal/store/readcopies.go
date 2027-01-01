@@ -55,6 +55,31 @@ func (s *Store) ReadCopyOf(ctx context.Context, repo, server format.RowID) (out 
 	return out, true, nil
 }
 
+// ReadCopyServer gives a live server with a ready read copy of repo, one by
+// chance, for a server that is neither the home nor has a copy itself.
+func (s *Store) ReadCopyServer(ctx context.Context, repo, self format.RowID) (out Home, ok bool, err error) {
+	t, err := s.clock(ctx, s.db.Read)
+	if err != nil {
+		return out, false, err
+	}
+	var server, cert []byte
+	err = s.db.Read.QueryRowContext(ctx, `SELECT v.server_id, v.name, v.addr, v.cert_sha256
+		FROM copies c JOIN servers v ON v.server_id = c.server_id JOIN homes h ON h.repo_id = c.repo_id
+		WHERE c.repo_id = $1 AND c.ready = 1 AND v.lease_until > $2
+		  AND h.server_id IS DISTINCT FROM $3 AND h.server_id IS DISTINCT FROM c.server_id
+		  AND NOT EXISTS (SELECT 1 FROM copies o WHERE o.repo_id = $1 AND o.server_id = $3)
+		ORDER BY random() LIMIT 1`, repo[:], t, self[:]).Scan(&server, &out.Name, &out.Addr, &cert)
+	if errors.Is(err, sql.ErrNoRows) {
+		return out, false, nil
+	}
+	if err != nil {
+		return out, false, err
+	}
+	out.Server, out.Live = format.RowID(server), true
+	out.Cert = [32]byte(cert)
+	return out, true, nil
+}
+
 // ReadCopyRepos gives the repositories that have a row for server.
 func (s *Store) ReadCopyRepos(ctx context.Context, server format.RowID) ([]format.RowID, error) {
 	return s.ids(ctx, `SELECT repo_id FROM copies WHERE server_id = $1`, server[:])
