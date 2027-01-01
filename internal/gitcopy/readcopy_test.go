@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -39,10 +41,16 @@ func newReaders(t *testing.T, e *served) *readers {
 	return p
 }
 
-// join gives the reader what a server with internal ports has.
+// join gives the reader what a server with internal ports has, before its first
+// request.
 func (p *readers) join() {
 	p.reader.c.FollowWith(p.follow)
 	p.reader.c.RouteTo(p)
+	p.reader.web.Close() // a new one: its requests see the two calls above
+	mux := http.NewServeMux()
+	p.reader.c.Register(mux)
+	p.reader.web = httptest.NewServer(mux)
+	p.t.Cleanup(p.reader.web.Close)
 }
 
 func (p *readers) follow(ctx context.Context, repo format.RowID, have []byte) (io.ReadCloser, error) {
