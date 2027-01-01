@@ -279,7 +279,8 @@ func (c *Copies) follow(ctx context.Context, repo format.RowID, top string, also
 // takePack reads the pack of a follow into a directory of its own and moves it
 // into the copy under a name that no pack had. A repack that runs deletes the
 // packs that were there when it began, and index-pack would keep such a one in
-// place of the new one with the same content. A follow that fails leaves nothing.
+// place of the new one with the same content. A pack that is not taken in whole
+// leaves nothing; one stays if the refs then fail.
 func takePack(ctx context.Context, top string, in io.Reader) error {
 	dir, tmp := filepath.Join(top, "r.git"), filepath.Join(top, "incoming")
 	// The alternates give git the objects of the copy, for the bases of a thin pack.
@@ -510,14 +511,22 @@ func (c *Copies) dropRead(repo format.RowID) error {
 // adoptRead renames the read copy of this server to final: the first source of
 // a new home that no other was the home of.
 func (c *Copies) adoptRead(ctx context.Context, repo format.RowID, final string, removalNo int64) (bool, error) {
+	top := c.readPath(repo)
+	if !usable(top, removalNo) {
+		return false, nil // nothing to wait for
+	}
 	g := c.copyOf(repo)
 	unlock, ok := g.read.tryRead()
-	if !ok { // a repack may take long: the copy is built instead
+	// A round holds the locks for a moment. A repack may take long: after the wait
+	// the copy is built instead.
+	for end := time.Now().Add(copyWait); !ok && ctx.Err() == nil && time.Now().Before(end); unlock, ok = g.read.tryRead() {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !ok {
 		return false, nil
 	}
 	defer unlock()
-	top := c.readPath(repo)
-	if !usable(top, removalNo) {
+	if !usable(top, removalNo) { // it may have gone while this waited
 		return false, nil
 	}
 	if err := os.Rename(top, final); err != nil {

@@ -295,9 +295,59 @@ func TestReadCopyGuards(t *testing.T) {
 			t.Error("dropped under a fetch")
 		}
 		done()
+		// A pack of the copy goes with it: it may hold what a removal took.
+		packs := &p.reader.c.packs
+		packs.entries = map[[32]byte]*packEntry{{}: {repo: repo, stop: func() {}}}
 		e.must(p.reader.c.SweepReadCopies(bg))
 		if p.there(repo) {
 			t.Error("the surplus copy stays")
+		}
+		if len(packs.entries) != 0 {
+			t.Error("a pack of the dropped copy stays")
+		}
+	})
+}
+
+// A round may hold the read copy as a new home wants it: the home waits and
+// renames it. One that stays held, as by a repack, is built anew.
+func TestNewHomeWaitsForItsReadCopy(t *testing.T) {
+	// Read before eachServed raises it: the limit of servers.md, "Serving a read".
+	if copyWait != 2*time.Second {
+		t.Error("the wait for a copy:", copyWait)
+	}
+	eachServed(t, func(t *testing.T, e *served) {
+		p := newReaders(t, e)
+		repo, _ := p.app()
+		p.round()
+		e.must(os.WriteFile(filepath.Join(p.dir(repo), "adopted"), nil, 0o600))
+		move := func() {
+			e.exec(`UPDATE homes SET server_id = $1, epoch = epoch + 1`, p.reader.server[:])
+		}
+		g := p.reader.c.copyOf(repo)
+
+		wait := copyWait
+		defer func() { copyWait = wait }()
+		copyWait = 100 * time.Millisecond
+		p.until("the locks are busy", func() {}, g.read.repack.TryLock)
+		move()
+		got, err := p.reader.c.Open(bg, repo)
+		g.read.repack.Unlock()
+		e.must(err)
+		if _, err := os.Stat(filepath.Join(got, "adopted")); err == nil || !p.there(repo) {
+			t.Error("a held read copy was taken:", err)
+		}
+
+		// Released while the home waits.
+		copyWait = time.Minute
+		var unlock func()
+		p.until("the locks are busy", func() {}, func() (ok bool) { unlock, ok = g.read.tryRead(); return ok })
+		time.AfterFunc(200*time.Millisecond, unlock)
+		move()
+		move() // no copy of the epoch before it
+		got, err = p.reader.c.Open(bg, repo)
+		e.must(err)
+		if _, err := os.Stat(filepath.Join(got, "adopted")); err != nil || p.there(repo) {
+			t.Error("the read copy was not renamed:", err)
 		}
 	})
 }
