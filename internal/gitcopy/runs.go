@@ -192,7 +192,7 @@ func (c *Copies) dropForeign(ctx context.Context, repo format.RowID) error {
 		if g.used() {
 			return nil
 		}
-		return os.RemoveAll(filepath.Join(c.DataDir, "git", repo.String()))
+		return c.dropAllButRead(repo)
 	}
 	if err != nil {
 		return err
@@ -268,4 +268,26 @@ func (c *Copies) HomeJob(work func(context.Context, *store.Job) (time.Duration, 
 		defer done()
 		return work(ctx, j)
 	}
+}
+
+// dropAllButRead deletes all of git/<repo> but the read copy of this server,
+// which SweepReadCopies looks after.
+func (c *Copies) dropAllButRead(repo format.RowID) error {
+	dir := filepath.Join(c.DataDir, "git", repo.String())
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	kept := false
+	for _, e := range entries {
+		if e.Name() == "read" || e.Name() == "read.tmp" {
+			kept = true
+		} else {
+			err = errors.Join(err, os.RemoveAll(filepath.Join(dir, e.Name())))
+		}
+	}
+	if !kept && err == nil {
+		err = os.RemoveAll(dir)
+	}
+	return err
 }

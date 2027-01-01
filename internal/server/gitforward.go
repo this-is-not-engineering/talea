@@ -108,6 +108,10 @@ func (s *instance) forwardGit(local gitcopy.GitRunner) gitcopy.GitRunner {
 }
 
 func (g gitForward) Run(ctx context.Context, r gitcopy.GitRun) (exit int, stderr []byte, err error) {
+	// A read copy of this server answers a fetch, or leaves the request to the home.
+	if exit, stderr, err = g.s.copies.ReadRun(ctx, &r); !errors.Is(err, gitcopy.ErrToHome) {
+		return exit, stderr, err
+	}
 	err = g.s.toHome(ctx, "git", r.Repo,
 		func() (err error) {
 			exit, stderr, err = g.local.Run(ctx, r)
@@ -370,6 +374,7 @@ func (g gitHome) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /git/{repo}/{service}", g.run)
 	mux.HandleFunc("PUT /git/{repo}/import", g.take)
+	mux.HandleFunc("POST /git/{repo}/follow", g.follow)
 	return mux
 }
 

@@ -32,6 +32,7 @@ const (
 // and looks for homes without a server meanwhile. No job starts without a lease.
 func (s *instance) runJobs(stop context.Context, imports, removals work, copies map[string]work) {
 	var wait sync.WaitGroup
+	s.readCopies(stop, &wait)
 	wait.Go(func() { s.search(stop) })
 	// The caches of this server follow a removal that another one ran.
 	wait.Go(func() { s.everyMinute(stop, "drop what a removal took", s.store.DropRemoved) })
@@ -104,6 +105,11 @@ var lookEvery = time.Minute
 
 // everyMinute runs f at once and then once a minute, until stop ends.
 func (s *instance) everyMinute(stop context.Context, name string, f func(context.Context) error) {
+	s.every(stop, lookEvery, name, f)
+}
+
+// every runs f at once and then after each pause, until stop ends.
+func (s *instance) every(stop context.Context, pause time.Duration, name string, f func(context.Context) error) {
 	for {
 		if err := f(stop); err != nil && stop.Err() == nil {
 			s.log.Error(name, "cause", err.Error())
@@ -111,7 +117,7 @@ func (s *instance) everyMinute(stop context.Context, name string, f func(context
 		select {
 		case <-stop.Done():
 			return
-		case <-time.After(lookEvery):
+		case <-time.After(pause):
 		}
 	}
 }

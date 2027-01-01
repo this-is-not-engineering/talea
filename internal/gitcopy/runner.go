@@ -153,6 +153,7 @@ type one struct {
 	repo *store.Repo
 	dir  string
 	op   string
+	read bool // dir is the read copy of a server that is not the home
 }
 
 type local struct{ c *Copies }
@@ -160,7 +161,11 @@ type local struct{ c *Copies }
 // Run is steps 1 to 4 and 6 to 8 of "The door", for a caller and a repository
 // that came with the run.
 func (l local) Run(ctx context.Context, r GitRun) (int, []byte, error) {
-	c := l.c
+	return l.c.run(ctx, &r, false)
+}
+
+// run is a run on the copy of the home, or on the read copy of this server.
+func (c *Copies) run(ctx context.Context, r *GitRun, read bool) (int, []byte, error) {
 	push := r.Service == "receive-pack"
 	repo, no := c.openRepo(ctx, r.Caller, r.Repo.String())
 	if no == nil && push {
@@ -173,7 +178,7 @@ func (l local) Run(ctx context.Context, r GitRun) (int, []byte, error) {
 	if err != nil {
 		return 1, nil, busyRefusal(err)
 	}
-	x := &one{Copies: c, GitRun: r, q: q, repo: repo, op: "git_upload_pack"}
+	x := &one{Copies: c, GitRun: *r, q: q, repo: repo, op: "git_upload_pack", read: read}
 	switch {
 	case r.Advertise:
 		x.op = "git_refs"
@@ -186,13 +191,24 @@ func (l local) Run(ctx context.Context, r GitRun) (int, []byte, error) {
 	case push:
 		x.op = "git_receive_pack"
 	}
-	ctx, ended := c.running(ctx, repo.Access.ID, push)
-	defer ended()
-	if x.dir, err = c.ready(ctx, repo); errors.Is(err, store.ErrNotHome) {
-		return 1, nil, store.ErrNotHome
-	} else if err != nil {
-		db.GitRefused.Add(1, "behind")
-		return 1, nil, busyRefusal(err)
+	if read {
+		// Not registered as a run of the home: this server is not the home, and
+		// what ends the runs of a lost home would end this one.
+		if x.dir, err = c.readDir(ctx, repo); errors.Is(err, ErrToHome) {
+			return 1, nil, ErrToHome
+		} else if err != nil {
+			return 1, nil, busyRefusal(err)
+		}
+	} else {
+		var ended func()
+		ctx, ended = c.running(ctx, repo.Access.ID, push)
+		defer ended()
+		if x.dir, err = c.ready(ctx, repo); errors.Is(err, store.ErrNotHome) {
+			return 1, nil, store.ErrNotHome
+		} else if err != nil {
+			db.GitRefused.Add(1, "behind")
+			return 1, nil, busyRefusal(err)
+		}
 	}
 	// A home that is lost from now on cuts the client.
 	defer x.cutOn(ctx)()
@@ -202,7 +218,9 @@ func (l local) Run(ctx context.Context, r GitRun) (int, []byte, error) {
 	case push:
 		return x.receive(ctx)
 	case r.Stateless:
-		return x.fetch(ctx)
+		exit, stderr, err := x.fetch(ctx)
+		r.In = x.In // the request again, if it goes to the home
+		return exit, stderr, err
 	}
 	return x.session(ctx)
 }
@@ -275,6 +293,10 @@ func (x *one) fetch(ctx context.Context) (int, []byte, error) {
 			return x.say(ctx, no)
 		}
 		defer release()
+	}
+	if x.read && forHome(ctx, x.dir, command, body, asked) {
+		x.In = replayed{io.MultiReader(bytes.NewReader(body), x.In), x.In}
+		return 1, nil, ErrToHome
 	}
 	// A repack does not prune what this run may still read.
 	defer x.Reading(x.repo.Access.ID)()

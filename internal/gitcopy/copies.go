@@ -52,6 +52,9 @@ type Copies struct {
 	slots   runSlots
 	lists   chan struct{}
 	route   GitRunner // nil: Local
+	// follower asks the home of a repository for what a read copy lacks; nil
+	// where there are no read copies (readcopy.go).
+	follower FollowFunc
 
 	mu      sync.Mutex
 	closed  bool
@@ -69,6 +72,7 @@ type gitCopy struct {
 	head string     // what HEAD was last set to; written under mu and at
 
 	maint chan struct{} // the maintenance lock: holds one (maintain.go)
+	read  readCopy      // the read copy of this server, if it has one
 
 	at    sync.Mutex // guards head and the four below; a writer of objects does not wait for mu
 	dir   string     // the git directory; "" while not open
@@ -383,8 +387,12 @@ func (c *Copies) open(ctx context.Context, g *gitCopy, repo format.RowID) error 
 			if err := os.Rename(last, final); err != nil {
 				return busy("%w", err)
 			}
-		} else if err := c.build(ctx, repo, final, removalNo); err != nil {
+		} else if adopted, err := c.adoptRead(ctx, repo, final, removalNo); err != nil {
 			return err
+		} else if !adopted {
+			if err := c.build(ctx, repo, final, removalNo); err != nil {
+				return err
+			}
 		}
 	}
 	c.drop(filepath.Dir(final), epoch)
@@ -479,18 +487,7 @@ func (c *Copies) buildFrom(ctx context.Context, repo format.RowID, final string,
 		return err
 	}
 	if sn != nil {
-		// The packs of a fork lack what its base holds: without that base they
-		// are not complete.
-		if sn.Base != nil {
-			base, _, err := c.Store.BaseOf(ctx, pool, repo)
-			if err != nil {
-				return err
-			}
-			if how != haveAll || base == nil || base.ID != *sn.Base {
-				return errors.New("the base of this snapshot is not there")
-			}
-		}
-		if err := fetch(ctx, c.Store.Bucket(), filepath.Join(dir, "objects", "pack"), sn.Files, sn.Object); err != nil {
+		if err := c.unpack(ctx, info, dir, how, sn); err != nil {
 			return err
 		}
 		// What the packs and the base have needs nothing below it.
@@ -527,6 +524,23 @@ func (c *Copies) buildFrom(ctx context.Context, repo format.RowID, final string,
 	}
 	fault.Point("rebuild.renamed")
 	return nil
+}
+
+// unpack fetches the packs of a snapshot into the new copy at dir; how is that
+// of borrow.
+func (c *Copies) unpack(ctx context.Context, info *store.Repo, dir string, how presence, sn *store.Snapshot) error {
+	// The packs of a fork lack what its base holds: without that base they are
+	// not complete.
+	if sn.Base != nil {
+		base, _, err := c.Store.BaseOf(ctx, info.Pool, info.Access.ID)
+		if err != nil {
+			return err
+		}
+		if how != haveAll || base == nil || base.ID != *sn.Base {
+			return errors.New("the base of this snapshot is not there")
+		}
+	}
+	return fetch(ctx, c.Store.Bucket(), filepath.Join(dir, "objects", "pack"), sn.Files, sn.Object)
 }
 
 func initBare(ctx context.Context, dir string) error {

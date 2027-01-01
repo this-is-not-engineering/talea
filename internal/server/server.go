@@ -148,6 +148,9 @@ func Run(ctx context.Context, cfg *Config, log *slog.Logger, listening func(net.
 	landing.AtHome(s.id, copies)
 	copies.LandWith(landPushed(landing))
 	copies.RouteTo(s.forwardGit(copies.Local()))
+	if s.peers != nil {
+		copies.FollowWith(s.followHome)
+	}
 	if err := copies.Hooks(); err != nil {
 		return err
 	}

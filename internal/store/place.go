@@ -87,7 +87,7 @@ type RepoPlaceInput struct {
 type RepoPlaceOutput struct {
 	Home       string   `json:"home"` // a server name; empty: nobody
 	Epoch      int64    `json:"epoch"`
-	Copies     []string `json:"copies"` // the servers with a read copy
+	Copies     []string `json:"copies"` // the servers whose read copy can serve
 	SnapshotAt int64    `json:"snapshot_at,omitempty"`
 }
 
@@ -133,7 +133,17 @@ func (s *Store) RepoPlace(ctx context.Context, c *access.Caller, in RepoPlaceInp
 			return err
 		}
 		out.Home, out.SnapshotAt = home.String, at.Int64
-		return nil
+		t, err := s.clock(ctx, tx)
+		if err != nil {
+			return err
+		}
+		return each(ctx, tx, func(rows *sql.Rows) error {
+			var name string
+			err := rows.Scan(&name)
+			out.Copies = append(out.Copies, name)
+			return err
+		}, `SELECT name FROM servers WHERE `+s.liveRow("$1")+` AND server_id IN
+			(SELECT server_id FROM copies WHERE repo_id = $2 AND ready = 1) ORDER BY name`, t, repo[:])
 	})
 	if err != nil {
 		return RepoPlaceOutput{}, err
