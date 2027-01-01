@@ -1196,8 +1196,14 @@ func (s *Store) begin(ctx context.Context, tx *sql.Tx, r *removalRow, by *format
 	if by != nil {
 		started = by[:]
 	}
+	// A restore orders removals by started_at. The clock of this server may be
+	// behind that of the server which started the one before.
+	var last sql.NullInt64
+	if err := tx.QueryRowContext(ctx, `SELECT max(started_at) FROM removals`).Scan(&last); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `UPDATE removals SET state='running', phase='rewrite', started_by=$1, started_at=COALESCE(started_at,$2),
-		last_error=NULL WHERE removal_id=$3`, started, now(), r.id[:]); err != nil {
+		last_error=NULL WHERE removal_id=$3`, started, max(now(), last.Int64+1), r.id[:]); err != nil {
 		return err
 	}
 	for _, x := range repos {
