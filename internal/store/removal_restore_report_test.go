@@ -154,3 +154,78 @@ func TestRestoreDoesNotWarnOfATokenOfTheRecord(t *testing.T) {
 		}
 	})
 }
+
+// A backup made after the rewrite, before the purge, names files that the purge
+// wipes and that the record does not: the masked form of an unused upload, and
+// after the switch a version of an erased path that came after the record. The
+// masked form that history holds is not excused.
+func TestRestoreBesideALaterWipe(t *testing.T) {
+	quick(t)
+	for _, at := range []string{"copies", "open", "purge", "purge, a masked file is lost"} {
+		t.Run(at, func(t *testing.T) {
+			eachBackup(t, func(t *testing.T, s *Store, dsn string) {
+				inBucket(t, s)
+				repo := appRepo(t, s)
+				serverAdminAccount(t, s, ana)
+				head := commit(t, s, repo, "one", map[string]string{"a": "hunter2 in history", ".env": "old"})
+				move(t, s, repo, main_, head)
+				uploaded(t, s, repo, "hunter2 in an upload")
+				made, err := s.RemovalCreate(ctx, ana, RemovalCreateInput{Repo: "ana/app",
+					Literals: []RemovalLiteral{{Find: "hunter2"}}, Files: []RemovalFile{{Path: ".env"}}})
+				must(t, err)
+				id := made.RemovalID
+				must(t, s.RemovalScan(ctx, id, nil))
+				startNow(t, s, id)
+				must(t, s.RemovalRewrite(ctx, id))
+				must(t, s.RemovalWriteFile(ctx, id))
+				var backup string
+				save := func() {
+					backup, err = s.Backup(ctx, dsn, filepath.Join(t.TempDir(), "backups"))
+					must(t, err)
+				}
+				if at == "copies" {
+					save()
+				} else {
+					next := commit(t, s, repo, "two", map[string]string{".env": "late"}, head)
+					move(t, s, repo, main_, next)
+				}
+				must(t, s.RemovalSwitch(ctx, id, nil))
+				var masked string
+				if at != "copies" {
+					st, err := s.RemovalStateOf(ctx, id)
+					must(t, err)
+					for _, x := range st.Repos {
+						must(t, s.RemovalOpened(ctx, id, x.ID))
+					}
+					if at != "open" {
+						must(t, s.RemovalPhase(ctx, id, "open", "purge"))
+					}
+					save()
+					// A file that holds the text before the mask has the new one after.
+					masked = one[string](t, s, `SELECT c.file_name FROM removal_targets t JOIN changeset_files f
+						ON f.pool_id=t.pool_id AND f.content_id=t.replacement JOIN contents c
+						ON c.pool_id=f.pool_id AND c.content_id=f.content_id WHERE t.kind='content' LIMIT 1`)
+					if at == "open" {
+						must(t, s.RemovalPhase(ctx, id, "open", "purge"))
+					}
+				}
+				if at == "copies" {
+					ended(t, s, repo, id)
+				} else {
+					must(t, s.RemovalPurge(ctx, id))
+				}
+				want := 0
+				if at == "purge, a masked file is lost" {
+					must(t, s.deleteFile(ctx, poolID(t, s, repo), masked, true))
+					want = 1
+				}
+				var faults []Fault
+				sum, err := Restore(ctx, target(t, s, dsn), t.TempDir(), s.bucket, backup, func(f Fault) { faults = append(faults, f) })
+				must(t, err)
+				if sum.Faults != want || len(faults) != want {
+					t.Errorf("faults %v (%d), want %d", faults, sum.Faults, want)
+				}
+			})
+		})
+	}
+}
