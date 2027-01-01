@@ -700,9 +700,19 @@ func (c *Copies) removalSwap(ctx context.Context, id, repo format.RowID) error {
 		if err := os.WriteFile(filepath.Join(work, "removal_no"), []byte(strconv.FormatInt(removalNo, 10)+"\n"), 0o600); err != nil {
 			return busy("%w", err)
 		}
-		// What was landed since the copies were built.
+		// What was landed since the copies were built, or was too new for them. A
+		// second removal may block some of it: it is written all the same while that
+		// one keeps the repository closed, so nobody reads it before that one has
+		// built its own copy from this one.
 		// The check is against the refs that the copy got: a land moves the rows
 		// meanwhile, and its move reaches the copy afterwards.
+		held, err := c.Store.RemovalHolds(ctx, repo, id)
+		if err != nil {
+			return err
+		}
+		if held {
+			ctx = context.WithValue(ctx, rowsKey{}, true)
+		}
 		tips, err := c.repair(ctx, dir, epoch, repo)
 		if err != nil {
 			return err

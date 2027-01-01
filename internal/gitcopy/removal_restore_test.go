@@ -234,3 +234,24 @@ func TestRestoreOverCopiesMaskMakesPathOfOtherPool(t *testing.T) {
 		}
 	})
 }
+
+// After a restore the second removal already runs, and cannot be cancelled,
+// while the first opens.
+func TestRestoreTwoRemovalsOfNewCommits(t *testing.T) {
+	eachServed(t, func(t *testing.T, e *served) {
+		r := &restored{served: e}
+		repo := r.repo("ana/app")
+		a := r.commit(repo, "one", map[string]string{"a": "hunter2\n"})
+		r.set(repo, "refs/heads/main", format.ID{}, a)
+		r.set(repo, "refs/heads/side", format.ID{}, r.commit(repo, "two", map[string]string{"b": "swordfish\n"}))
+		r.shows("ana/app", "a")
+		backup := r.backup()
+		for _, text := range []string{"hunter2", "swordfish"} {
+			r.only(repo, store.RemovalCreateInput{Repo: "ana/app", Literals: []store.RemovalLiteral{{Find: text}}})
+		}
+		r.restore(backup) // fails if a removal does not end
+		if got := r.shows("ana/app", "a"); !strings.Contains(got, "REMOVED") {
+			t.Errorf("a is %q", got)
+		}
+	})
+}
