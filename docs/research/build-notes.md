@@ -136,6 +136,8 @@ Found while the code was written, from 2026-12-29 on. Each line is a place where
 | `servers.md`, "Snapshots" | A copy with nothing new is looked at again after an hour, so 1,000 new changesets hardly ever make a snapshot earlier. Read in the code, not run. | Open, low |
 | `servers.md`, "Start" | A server with a bucket does not start while the bucket is away. Read in the code, not run. | Open, low |
 | `quality.md`, databases | The design names PostgreSQL 16. The tests ran on PostgreSQL 19.0 too: all packages, without the race detector, at commit 4f4abea. | No change |
+| `servers.md`, "Read copies" | Nothing spreads the copies: a server takes each one that is wanted while it has the disk. A copy that cannot be made is made again from its start 10 seconds later, with its download. | As told; open, low |
+| `servers.md`, "Read copies", with `removal.md` | A full repack of a read copy is not stopped by a removal, so the purge waits for its end. Read in the code, not run. | Open, low |
 
 ## Settled in the code
 
@@ -158,3 +160,6 @@ Found while the code was written, from 2026-12-29 on. Each line is a place where
 | `servers.md`, "Snapshots" | The packs of a fork lack what its base holds. With no base they would pass for complete. | The snapshot is skipped, and the rows stand in |
 | `storage.md`, "Split" | "In a bucket, copy" inside the batch would keep a transaction and its locks open for the time of the copies. | The batch rolls back, copies, and runs again |
 | `removal.md`, "`purge`" | A base row can keep an older `removal_no`, so the old number is not a prefix that can be deleted as a whole. | All versions of the files that no row names, except under the present number |
+| `removal.md`, "`purge`", with `servers.md`, "Read copies" | A removal raised `removal_no`, and nothing told it when a read copy was gone, so it could be `done` while another server still had the old history. | `copies.ready = -1` at the switch; the purge waits for the rows of live servers |
+| `servers.md`, "Read copies" | With `FOR KEY SHARE` the switch of a removal does not see a row of `copies` that is being inserted. | `FOR SHARE` |
+| `servers.md`, "Read copies" | A fetch with protocol 0 or 1 over SSH is one process: nothing in it can be passed on. | It goes to the home |
