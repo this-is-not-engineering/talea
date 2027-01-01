@@ -702,10 +702,12 @@ func (c *Copies) removalSwap(ctx context.Context, id, repo format.RowID) error {
 		if err := os.WriteFile(filepath.Join(work, "removal_no"), []byte(strconv.FormatInt(removalNo, 10)+"\n"), 0o600); err != nil {
 			return busy("%w", err)
 		}
-		// What was landed since the copies were built.
+		// What was landed since the copies were built, or was too new for them. It
+		// is read past every block: a second removal that blocks some of it builds
+		// its own copy from this one, and this one would wait for it else.
 		// The check is against the refs that the copy got: a land moves the rows
 		// meanwhile, and its move reaches the copy afterwards.
-		tips, err := c.repair(ctx, dir, epoch, repo)
+		tips, err := c.repair(context.WithValue(ctx, rowsKey{}, true), dir, epoch, repo)
 		if err != nil {
 			return err
 		}

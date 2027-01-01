@@ -849,3 +849,74 @@ func TestRemovalCleanKeepsOldObjectsClosed(t *testing.T) {
 		}
 	})
 }
+
+// A commit of just before the first removal was not searched by it, so its new
+// copy gets the commit only as it opens, also while a second removal of the pool
+// blocks it. The second builds its own copy afterwards.
+func TestRemovalOpensBesideASecondBlock(t *testing.T) {
+	eachServed(t, func(t *testing.T, e *served) {
+		const one, two = "first-secret-0123456789", "other-secret-9876543210"
+		app := e.repo("ana/app")
+		a := e.commit(app, "one", map[string]string{"a": one})
+		e.set(app, "refs/heads/main", format.ID{}, a)
+		// No child of the first: one would be rewritten, and so be in the view.
+		e.set(app, "refs/heads/side", format.ID{}, e.commit(app, "two", map[string]string{"b": two}))
+		e.copyDir(app)
+		first := e.block(one)
+		e.startRemoval(first)
+		second := e.block(two) // before the first has run
+		e.removalDone(first)
+		if _, err := stock(t, t.TempDir(), "clone", "--quiet", e.url("ana/app"), "now"); err == nil {
+			t.Error("a clone while the second removal blocks")
+		}
+		e.startRemoval(second)
+		e.removalJobs()
+		e.removalDone(second)
+		now := t.TempDir()
+		trimmed(t, now, "clone", "--quiet", "--mirror", e.url("ana/app"), "now")
+		if log := trimmed(t, now+"/now", "log", "--all", "-p"); strings.Contains(log, one) || strings.Contains(log, two) || !strings.Contains(log, "two") {
+			t.Error("the clone:", log)
+		}
+	})
+}
+
+// A text that may come again lands between the switch and the opening, and the
+// copy is not open, as after a start. The own block of the removal does not stop
+// it from opening.
+func TestRemovalOpensWithATextThatMayComeAgain(t *testing.T) {
+	eachServed(t, func(t *testing.T, e *served) {
+		app := e.repo("ana/app")
+		e.set(app, "refs/heads/main", format.ID{}, e.commit(app, "one", map[string]string{"a": "hunter2\n"}))
+		e.copyDir(app)
+		no := false
+		made, err := e.s.RemovalCreate(bg, e.ana, store.RemovalCreateInput{Repo: "ana/app", Literals: []store.RemovalLiteral{{Find: "hunter2", KeepOut: &no}}})
+		e.must(err)
+		id := made.RemovalID
+		until := func(phase string) {
+			for range 50 {
+				st, err := e.s.RemovalStateOf(bg, id)
+				e.must(err)
+				if st.Phase == phase {
+					return
+				}
+				e.exec("UPDATE jobs SET run_after=0, lease_until=0 WHERE kind LIKE 'removal%'")
+				if j := e.removalJob(); j != nil {
+					e.must(e.s.RunJob(bg, j, e.c.Removal))
+				}
+			}
+			t.Fatal("never", phase)
+		}
+		until("ready")
+		e.startRemoval(id)
+		until("open")
+		e.c.copyOf(app).set("", 0)
+		late := e.commit(app, "two", map[string]string{"b": "the old one was hunter2\n"})
+		epoch, err := e.s.Epoch(bg, app, e.server)
+		e.must(err)
+		out, err := e.s.MoveRefs(bg, store.MoveCall{Repo: app, Caller: e.ana, Epoch: epoch, Via: "ref_set", Moves: []store.Move{move("refs/heads/side", format.ID{}, late)}})
+		e.must(err)
+		e.must(out[0].Refused)
+		e.removalJobs()
+		e.removalDone(id)
+	})
+}

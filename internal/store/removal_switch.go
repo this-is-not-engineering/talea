@@ -1073,3 +1073,7 @@ type KnownObject struct {
 
 // IsTag says whether the id is one of an annotated tag.
 func (v *RemovalView) IsTag(id format.ID) bool { return v.tags[id] != nil }
+
+// RowsView is the rows as they are, past every block. Only for the git copy of a
+// repository that a removal keeps closed.
+func (s *Store) RowsView(pool format.RowID) *RemovalView { return &RemovalView{s: s, pool: pool} }

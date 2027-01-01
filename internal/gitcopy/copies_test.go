@@ -1075,6 +1075,27 @@ func FuzzWants(f *testing.F) {
 	})
 }
 
+// A request that read the repository before a change of the default branch, and
+// then waited for the copy, does not set HEAD back.
+func TestStaleRequestKeepsHead(t *testing.T) {
+	eachServed(t, func(t *testing.T, e *served) {
+		repo := e.repo("ana/r")
+		e.set(repo, "refs/heads/main", format.ID{}, e.commit(repo, "one", map[string]string{"a": "1\n"}))
+		dir := e.copyDir(repo)
+		before, err := e.c.info(bg, repo)
+		e.must(err)
+		trunk := "refs/heads/trunk"
+		_, err = e.s.RepoSet(bg, e.ana, store.RepoSetInput{Repo: "ana/r", DefaultBranch: &trunk})
+		e.must(err)
+		e.copyDir(repo)
+		_, err = e.c.ready(bg, before)
+		e.must(err)
+		if got := trimmed(t, dir, "symbolic-ref", "HEAD"); got != trunk {
+			t.Error("HEAD is", got)
+		}
+	})
+}
+
 // repo_set changes HEAD of an open copy, and the copy of a deleted repository
 // still gets its moves.
 func TestCopyFollowsRepoChanges(t *testing.T) {
