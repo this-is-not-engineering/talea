@@ -1321,5 +1321,11 @@ func TestReadyLeavesLaterMoves(t *testing.T) {
 		if _, shown, _, err := e.s.Hidden(bg, repo); err != nil || shown != want {
 			t.Error("shown", shown, "want", want, err)
 		}
+		// The next request gets the later move.
+		_, err = e.c.ready(bg, info)
+		e.must(err)
+		if last, shown, _, err := e.s.Hidden(bg, repo); err != nil || shown != last || last == want {
+			t.Error("shown", shown, "last", last, err)
+		}
 	})
 }

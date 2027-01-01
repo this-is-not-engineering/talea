@@ -232,7 +232,7 @@ DO $$ DECLARE r record; BEGIN
 END $$;
 ```
 
-The reason: a pool that is newer than the last `ANALYZE` is not in the statistics, and PostgreSQL then expects one row for it. Every index that begins with `pool_id` looks equally good, and it reads the whole pool in a loop inside a loop. In a new pool with 200 changesets the query for "parents on other chains" took 1.6 s, and with 1,000 it did not end in 3 s. Without statistics it took 2.5 ms `[P]`.
+The reason: a pool that is newer than the last `ANALYZE` is not in the statistics, and PostgreSQL then expects one row for it. Every index that begins with `pool_id` looks equally good, and it reads the whole pool in a loop inside a loop. In a new pool with 200 changesets the query for "parents on other chains", written with plain joins, took 1.6 s, and with 1,000 it did not end in 3 s. Without statistics it took 2.5 ms `[P]`.
 
 That is not enough in a database with fewer than 300 changesets. PostgreSQL takes a 200th of the rows for one pool, which is one row or less, and every index looks equally good again. A move holds the pool meanwhile. So these statements of a move take each step in a `MATERIALIZED` CTE: the two queries above, the parent below a chain, the two that close changes, and the one that drops the drafts of what a move raised. A land beside 260 or 280 changesets took 4 to 8 s while the first query and the one for gained changes used plain joins, and less than 1 s with the CTEs. In a pool of 254 changesets "highest depth held", over a chain of 70, took 480 ms with plain joins and 3 ms with the CTEs `[P]`.
 

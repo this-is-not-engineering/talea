@@ -190,6 +190,11 @@ func newCluster(t *testing.T, w world, n int, database, more string) *cluster {
 			}
 			n.log.Close()
 		}
+		// A killed server leaves its git programs; a repack may still write into a
+		// copy, and t.TempDir cannot be removed under it.
+		for _, n := range c.nodes {
+			c.until(10*time.Second, "the last git ends", func() bool { return os.RemoveAll(filepath.Join(n.dir, "git")) == nil })
+		}
 	})
 	return c
 }
