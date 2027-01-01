@@ -266,10 +266,8 @@ func (c *Copies) ready(ctx context.Context, repo *store.Repo) (string, error) {
 		if err := c.open(ctx, g, id); err != nil {
 			return err
 		}
-		if err := c.sync(ctx, g, id, want); err != nil {
-			return err
-		}
-		return c.setHead(ctx, g, branch)
+		// open has set HEAD from the rows: branch can be older than the mutex.
+		return c.sync(ctx, g, id, want)
 	})
 	if err != nil {
 		return "", err
@@ -281,7 +279,7 @@ func (c *Copies) ready(ctx context.Context, repo *store.Repo) (string, error) {
 	return dir, nil
 }
 
-// current is the directory of a copy that open and setHead would leave as it is,
+// current is the directory of a copy that open would leave as it is,
 // else "". Without mu, so it refuses a removal, which under mu is waited for.
 func (c *Copies) current(ctx context.Context, repo format.RowID, branch string) string {
 	epoch, err := c.Store.Epoch(ctx, repo, c.Server)
