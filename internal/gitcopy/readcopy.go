@@ -154,7 +154,7 @@ func (c *Copies) AnswerFollow(ctx context.Context, repo format.RowID, have []byt
 	}
 	var want, not strings.Builder
 	for _, id := range head.Refs {
-		if !slices.Contains(ids, id) {
+		if !here[id] { // a map: refs and ids can be many
 			want.WriteString(id.String() + "\n")
 		}
 	}
