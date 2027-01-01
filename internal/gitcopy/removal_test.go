@@ -879,3 +879,44 @@ func TestRemovalOpensBesideASecondBlock(t *testing.T) {
 		}
 	})
 }
+
+// A text that may come again lands between the switch and the opening, and the
+// copy is not open, as after a start. The own block of the removal does not stop
+// it from opening.
+func TestRemovalOpensWithATextThatMayComeAgain(t *testing.T) {
+	eachServed(t, func(t *testing.T, e *served) {
+		app := e.repo("ana/app")
+		e.set(app, "refs/heads/main", format.ID{}, e.commit(app, "one", map[string]string{"a": "hunter2\n"}))
+		e.copyDir(app)
+		no := false
+		made, err := e.s.RemovalCreate(bg, e.ana, store.RemovalCreateInput{Repo: "ana/app", Literals: []store.RemovalLiteral{{Find: "hunter2", KeepOut: &no}}})
+		e.must(err)
+		id := made.RemovalID
+		until := func(phase string) {
+			for range 50 {
+				st, err := e.s.RemovalStateOf(bg, id)
+				e.must(err)
+				if st.Phase == phase {
+					return
+				}
+				e.exec("UPDATE jobs SET run_after=0, lease_until=0 WHERE kind LIKE 'removal%'")
+				if j := e.removalJob(); j != nil {
+					e.must(e.s.RunJob(bg, j, e.c.Removal))
+				}
+			}
+			t.Fatal("never", phase)
+		}
+		until("ready")
+		e.startRemoval(id)
+		until("open")
+		e.c.copyOf(app).set("", 0)
+		late := e.commit(app, "two", map[string]string{"b": "the old one was hunter2\n"})
+		epoch, err := e.s.Epoch(bg, app, e.server)
+		e.must(err)
+		out, err := e.s.MoveRefs(bg, store.MoveCall{Repo: app, Caller: e.ana, Epoch: epoch, Via: "ref_set", Moves: []store.Move{move("refs/heads/side", format.ID{}, late)}})
+		e.must(err)
+		e.must(out[0].Refused)
+		e.removalJobs()
+		e.removalDone(id)
+	})
+}

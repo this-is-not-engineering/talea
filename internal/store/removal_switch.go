@@ -1074,16 +1074,6 @@ type KnownObject struct {
 // IsTag says whether the id is one of an annotated tag.
 func (v *RemovalView) IsTag(id format.ID) bool { return v.tags[id] != nil }
 
-// RowsView is the rows as they are. Like that of a removal it is for a git copy
-// that no reader gets while a block is open.
+// RowsView is the rows as they are, past every block. Only for the git copy of a
+// repository that a removal keeps closed.
 func (s *Store) RowsView(pool format.RowID) *RemovalView { return &RemovalView{s: s, pool: pool} }
-
-// RemovalHolds says whether an open removal other than this one keeps the
-// repository closed.
-func (s *Store) RemovalHolds(ctx context.Context, repo, other format.RowID) (bool, error) {
-	var n int
-	err := s.db.Read.QueryRowContext(ctx, `SELECT count(*) FROM removal_repos x JOIN removals m ON m.removal_id=x.removal_id
-		WHERE x.repo_id=$1 AND x.removal_id<>$2 AND x.state<>'open' AND m.state IN ('blocked','running')`,
-		repo[:], other[:]).Scan(&n)
-	return n > 0, err
-}
