@@ -169,11 +169,11 @@ func (s *instance) gitAt(ctx context.Context, home store.Home, r gitcopy.GitRun)
 		}
 		return 1, fmt.Errorf("%w: %w", gitcopy.ErrCut, err)
 	}
-	exit, err := strconv.Atoi(res.Trailer.Get("Tal-Exit"))
+	exit, err := strconv.ParseUint(res.Trailer.Get("Tal-Exit"), 10, 8)
 	if err != nil {
 		return 1, fmt.Errorf("%w: the home did not say how git ended", gitcopy.ErrCut)
 	}
-	return exit, nil
+	return int(exit), nil
 }
 
 // send asks the server of home. in is not read before start of the body that is
