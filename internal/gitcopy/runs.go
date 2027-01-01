@@ -357,6 +357,9 @@ func (c *Copies) HomeJob(work func(context.Context, *store.Job) (time.Duration, 
 	}
 }
 
+// restDropped runs between the two removals of dropAllButRead. A test sets it.
+var restDropped = func() {}
+
 // dropAllButRead deletes all of git/<repo> but the read copy of this server,
 // which SweepReadCopies looks after.
 func (c *Copies) dropAllButRead(repo format.RowID) error {
@@ -365,16 +368,12 @@ func (c *Copies) dropAllButRead(repo format.RowID) error {
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
-	kept := false
 	for _, e := range entries {
-		if e.Name() == "read" || e.Name() == "read.tmp" {
-			kept = true
-		} else {
+		if e.Name() != "read" && e.Name() != "read.tmp" {
 			err = errors.Join(err, os.RemoveAll(filepath.Join(dir, e.Name())))
 		}
 	}
-	if !kept && err == nil {
-		err = os.RemoveAll(dir)
-	}
+	restDropped()
+	os.Remove(dir) // fails while a read copy is in it, also one made meanwhile
 	return err
 }

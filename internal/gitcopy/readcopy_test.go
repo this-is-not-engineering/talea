@@ -328,6 +328,7 @@ func TestReadCopyServes(t *testing.T) {
 		got := p.refsAt("ana/app")
 		close(gate)
 		p.gate.Store(nil)
+		<-p.reader.c.catchUp(repo).done // the held follow reads copyWait at the home
 		if !strings.Contains(got, e.git(four, repo)) || p.forwards.Load() == forwards {
 			t.Error("a slow follow:", p.forwards.Load()-forwards, got)
 		}
