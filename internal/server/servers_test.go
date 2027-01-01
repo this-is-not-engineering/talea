@@ -41,7 +41,7 @@ import (
 func serveChild(config string) {
 	go func() { io.Copy(io.Discard, os.Stdin); os.Exit(3) }()
 	drainTime, searchEvery = 100*time.Millisecond, 200*time.Millisecond
-	lookEvery = 200 * time.Millisecond
+	lookEvery, readEvery = 200*time.Millisecond, 200*time.Millisecond
 	leaseLife, leaseEvery, leaseGood = 2*time.Second, 400*time.Millisecond, 1600*time.Millisecond
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	// The server stops itself at a point, once, when the test has made the flag.
