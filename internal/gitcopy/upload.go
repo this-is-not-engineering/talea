@@ -11,6 +11,8 @@ import (
 	"math"
 	"net/http"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strconv"
@@ -241,7 +243,8 @@ func (c *Copies) touch(ctx context.Context, token format.RowID) {
 }
 
 // ready is step 6 of the door: the copy has every move made before the request,
-// and HEAD names the default branch. It waits at most 2 seconds.
+// and HEAD names the default branch. It waits at most 2 seconds, and
+// not at all for a copy that needs no work.
 func (c *Copies) ready(ctx context.Context, repo *store.Repo) (string, error) {
 	if c.Leased != nil && !c.Leased() {
 		return "", busy("the lease of this server has ended")
@@ -250,9 +253,14 @@ func (c *Copies) ready(ctx context.Context, repo *store.Repo) (string, error) {
 	defer cancel()
 	id, branch := repo.Access.ID, repo.DefaultBranch
 	// N of events.md: a move that comes after the request must not hold it back.
-	want, _, _, err := c.Store.Hidden(ctx, id)
+	want, shown, _, err := c.Store.Hidden(ctx, id)
 	if err != nil {
 		return "", err
+	}
+	if shown >= want {
+		if dir := c.current(ctx, id, branch); dir != "" {
+			return dir, nil
+		}
 	}
 	err = c.with(ctx, id, func(ctx context.Context, g *gitCopy) error {
 		if err := c.open(ctx, g, id); err != nil {
@@ -271,6 +279,30 @@ func (c *Copies) ready(ctx context.Context, repo *store.Repo) (string, error) {
 		return "", busy("the git copy is being built")
 	}
 	return dir, nil
+}
+
+// current is the directory of a copy that open and setHead would leave as it is,
+// else "". Without mu, so it refuses a removal, which under mu is waited for.
+func (c *Copies) current(ctx context.Context, repo format.RowID, branch string) string {
+	epoch, err := c.Store.Epoch(ctx, repo, c.Server)
+	if err != nil {
+		return ""
+	}
+	if info, err := c.info(ctx, repo); err != nil || info.Mode == "removing" {
+		return ""
+	}
+	// Read last: whoever deletes or renames a directory closes the copy first.
+	g := c.copyOf(repo)
+	g.at.Lock()
+	dir, same := g.dir, g.epoch == epoch && g.head == branch
+	g.at.Unlock()
+	if dir == "" || !same {
+		return ""
+	}
+	if _, err := os.Stat(filepath.Join(dir, "HEAD")); err != nil {
+		return ""
+	}
+	return dir
 }
 
 func (c *Copies) log(ctx context.Context, operation string, caller *access.Caller, r *http.Request, no *refusal) {

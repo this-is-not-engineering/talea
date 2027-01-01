@@ -1329,3 +1329,56 @@ func TestReadyLeavesLaterMoves(t *testing.T) {
 		}
 	})
 }
+
+// A copy that needs no work is given while another holds its mutex; every other
+// one waits for it.
+func TestReadyCurrentCopyDoesNotWait(t *testing.T) {
+	eachServed(t, func(t *testing.T, e *served) {
+		repo := e.repo("ana/shop")
+		first := e.commit(repo, "one", map[string]string{"a": "1\n"})
+		e.set(repo, "refs/heads/main", format.ID{}, first)
+		dir := e.copyDir(repo)
+		info, err := e.c.info(bg, repo)
+		e.must(err)
+		g := e.c.copyOf(repo)
+		g.mu.Lock()
+		got, err := e.c.ready(bg, info)
+		g.mu.Unlock()
+		if err != nil || got != dir {
+			t.Fatal("ready of a current copy:", got, err)
+		}
+		waits := func(why string) {
+			t.Helper()
+			info, err := e.c.info(bg, repo)
+			e.must(err)
+			g.mu.Lock()
+			ready := make(chan error, 1)
+			go func() { _, err := e.c.ready(bg, info); ready <- err }()
+			// Only a ready that queues for the mutex registers a run.
+			for queued := false; !queued; time.Sleep(time.Millisecond) {
+				select {
+				case err := <-ready:
+					g.mu.Unlock()
+					t.Fatal(why, "did not wait:", err)
+				default:
+				}
+				g.at.Lock()
+				queued = len(g.live) > 0
+				g.at.Unlock()
+			}
+			g.mu.Unlock()
+			e.must(<-ready)
+		}
+		e.exec(`UPDATE repos SET mode='removing' WHERE repo_id=$1`, repo[:])
+		waits("a removal")
+		e.exec(`UPDATE repos SET mode='normal' WHERE repo_id=$1`, repo[:])
+		trunk := "refs/heads/trunk"
+		_, err = e.s.RepoSet(bg, e.ana, store.RepoSetInput{Repo: "ana/shop", DefaultBranch: &trunk})
+		e.must(err)
+		waits("a new default branch")
+		e.refs(repo, nil, move("refs/heads/old", format.ID{}, first))
+		waits("a hidden move")
+		e.exec(`UPDATE homes SET epoch=epoch+1 WHERE repo_id=$1`, repo[:])
+		waits("another epoch")
+	})
+}
