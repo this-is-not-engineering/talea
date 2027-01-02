@@ -197,7 +197,7 @@ The list can be newer than that position. The consumer then sees some events aga
 
 ### How a product or a CI uses it
 
-- **Forge product.** One process with the ids of its repositories calls `events` with up to 100 of them. It handles an event and stores the position in the same transaction of its own database. For new repositories it adds the id when it calls `repo_create`; others it finds by calling `repo_list` every few minutes.
+- **Program that follows many repositories.** One process with the ids of its repositories calls `events` with up to 100 of them. It handles an event and stores the position in the same transaction of its own database. For new repositories it adds the id when it calls `repo_create`; others it finds by calling `repo_list` every few minutes.
 - **CI after a move.** On a `ref` event of `refs/heads/main` it fetches `new.git_id` and reports with `check_set`.
 - **CI before a land.** On a `check` event with `requested` it starts the workflow with `changeset_id` as input. `tal runner` needs no events, because it claims.
 - **A webhook sender.** This whole program was run against a receiver that failed one request in seven, and was killed every two seconds. All 40 events arrived in order. A receiver that answered with a redirect did not get the body sent to the new address `[P]`. Headers and signature follow the Standard Webhooks text.

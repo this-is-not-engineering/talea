@@ -13,9 +13,9 @@ This document proposes building an open source-control server, written in Go, fo
 The server keeps history in its own format: changesets as rows, with trees, history and blame computed from them. An operation is a call to the server and needs no local clone: read a file at a revision, list history, diff, commit, land a change on a branch. Over that one store it offers two interfaces:
 
 - the git protocol, so that people, editors and CI systems keep working with a stock `git`;
-- a tool API over MCP (Model Context Protocol, the protocol AI agents use to call tools), for agents and for products built on the server.
+- a tool API over MCP (Model Context Protocol, the protocol AI agents use to call tools), for agents and other programs.
 
-The aim is a base that forge products can be built on, as GitHub and GitLab were built on git. The design follows Scion, the system Anthropic described in October 2026 and has not released. It adds git compatibility and an open protocol, and it treats branches as ordinary, where Scion discourages them.
+The design follows Scion, the system Anthropic described in October 2026 and has not released. It adds git compatibility and an open protocol, and it treats branches as ordinary, where Scion discourages them.
 
 This proposes the full product, not a first version. All steps of the plan are in scope; they are the order of work.
 
@@ -38,12 +38,11 @@ It does not copy git's own commands.
 
 ## Why
 
-> **Missing:** our own numbers: repositories and their sizes, agent sessions and clones a day, CI checkout time, forge API limits we hit. Without them the case rests on the goal, not on a load problem of ours.
+> **Missing:** our own numbers: repositories and their sizes, agent sessions and clones a day, CI checkout time, forge API limits we hit. Without them the case rests on what git lacks, not on a load problem of ours.
 
-- **The goal is a base for forge products**: operations a product can call on the server, and code in and out with the tools users have.
 - **Git has almost no way to read or commit on a server without a clone.** Each forge adds its own API for that. It differs per vendor and is rate-limited.
 - **The largest users are replacing stock git servers.** Anthropic reports about 25 million CI checkouts a day, and growth from 2,500 to over 30,000 merged changes a day between May and September 2026.
-- **None of the systems below can be adopted as an open base today.** The base needs two jobs: serve git clients, and offer server-side operations without a clone. Two open git servers that keep plain git, Gitaly and git-ai, were run and measured, and neither is that base (see alternatives).
+- **None of the systems below can be adopted today.** Two jobs are needed: serve git clients, and offer server-side operations without a clone. Two open git servers that keep plain git, Gitaly and git-ai, were run and measured, and neither does both (see alternatives).
 
 | System | What it is | Availability |
 |---|---|---|
@@ -67,10 +66,10 @@ One server binary, plus an installed git (2.43 or newer) for the git interface, 
 7. **Growth by replacing the storage underneath**: SQLite, then PostgreSQL; local disk, then object storage. The git copy stays on a local disk, because git's own programs read repositories only from one. It is disposable: a server rebuilds it, or restores a snapshot from object storage.
 8. **Open.** A published, versioned protocol and a Go client package, both generated from one table of operations. See Interfaces for programs and people.
 
-It is not a forge. Review, issues, CI and a web interface are products to build on it. From step 5 the server holds the results that tests report, and a branch rule can require them before a land.
+From step 5 the server holds the results that tests report, and a branch rule can require them before a land.
 
 ```
- people, editors, CI                    agents, forge products,
+ people, editors, CI                    agents, programs,
                                         people with tal (optional)
         │ git over HTTPS and SSH                │ MCP and HTTP
         ▼                                       ▼
@@ -153,15 +152,15 @@ The server fits trunk-based work best. Styles built on long-lived branches work 
 | Way of working | How it would work | What is missing |
 |---|---|---|
 | Trunk-based, by agents or people | `changeset_create` then `land` from step 2; `refs/for/main` from step 4. Tests before the land and a revert in step 5 | Nothing known |
-| Feature branches with merge requests | Push a branch. The forge product merges by landing it (rebase), as a merge or squash through the tool API from step 5, or pushes a merge commit made in a clone. An approval is a required check that the forge product reports | The review itself, which is the product's |
+| Feature branches with merge requests | Push a branch. A review tool merges by landing it (rebase), as a merge or squash through the tool API from step 5, or pushes a merge commit made in a clone. An approval is a required check that the review tool reports | The review itself, which is the tool's |
 | Release and hotfix branches | Ordinary branches; cherry-picks and merge-backs in a clone, or through the tool API from step 5 | Nothing known |
-| Stacked changes | A chain of changesets; `land` takes the whole chain or its lower part. A change keeps a name through its edits, also the `Change-Id` of Gerrit and the change id of Jujutsu (step 5) | Review of a stack, which is the product's |
-| Ownership by path | Path rules on who may write where. "An owner must approve" is a required check that a product reports | Who counts as an owner is the product's decision |
+| Stacked changes | A chain of changesets; `land` takes the whole chain or its lower part. A change keeps a name through its edits, also the `Change-Id` of Gerrit and the change id of Jujutsu (step 5) | Review of a stack, which is the review tool's |
+| Ownership by path | Path rules on who may write where. "An owner must approve" is a required check that a review tool reports | Who counts as an owner is the tool's decision |
 | Forks | `repo_fork`, then `git push` or `changeset_create` in the fork, then `land` into the source | Built in step 5, with the sign-in; the tables allow it from step 1 |
 
 ## Alternatives
 
-Staying on a forge's API costs no work, but the APIs differ per vendor, are rate-limited, and are no base of our own. Waiting for GitLab or Pando, buying Code Storage, running Mononoke and extending a Scion reimplementation are ruled out by the table under Why; Mononoke and the most complete reimplementation are also in Rust, against the Go requirement.
+Staying on a forge's API costs no work, but the APIs differ per vendor, are rate-limited, and are not ours to change. Waiting for GitLab or Pando, buying Code Storage, running Mononoke and extending a Scion reimplementation are ruled out by the table under Why; Mononoke and the most complete reimplementation are also in Rust, against the Go requirement.
 
 | Alternative | For | Against |
 |---|---|---|
@@ -183,7 +182,7 @@ The first row is the fallback, designed in `design/fallback.md`, and the researc
 | 2 | Branches, landing with content merge, path rules, history, diff, blame, search, the log of events; the git copy, served read-only | An agent lands a change; `git clone`, `git pull` and `git clone --depth 1` show it |
 | 3 | Import of existing git repositories, once or following the old host, with annotated tags and submodule entries | The criteria below. **Decision point.** The format is frozen after this step. |
 | 4 | `git push` and `refs/for/<branch>`, over HTTPS and SSH; a tool to create, move and delete branches and to create tags; repack and prune timers for the git copy | A push from an editor and an agent's change land on one branch |
-| 5 | What a forge needs: required checks, repository management and forks, a mirror to the old host, sign-in, merge, squash, cherry-pick and revert, LFS, removal of leaked secrets, `v1` of the protocol and the client package | An outside program creates a repository, receives the events, and refuses a push |
+| 5 | Required checks, repository management and forks, a mirror to the old host, sign-in, merge, squash, cherry-pick and revert, LFS, removal of leaked secrets, `v1` of the protocol and the client package | An outside program creates a repository, receives the events, and refuses a push |
 | 6 | Object storage with several servers, and snapshots of the git copy. Then, each only if its own measurement asks for it: a pack cache and read copies for many equal clones, the checkout client, and packs generated from the native store in place of the git copy | Two servers answer the tool API over one store; one is killed and git works again on the other |
 
 Step numbers are this plan's own. `research/design.md`, the tables in `research/git-compat.md` and the reviews of 2026-12-26 use an older numbering, in which the import is step 4.
@@ -249,10 +248,10 @@ Two points in these files change something that this proposal said before, and t
 
 Taken on 2026-12-27, at the owner's request. Each can be reopened in the discussion.
 
-1. **The native store**, with the tool API over plain git as the way back. Everything else depends on this. The goal is a base that several servers can share, and a git directory on one disk is the part the large users are leaving. It is a bet, and the decision point at step 3 limits it.
+1. **The native store**, with the tool API over plain git as the way back. Everything else depends on this. Several servers must be able to share the store, and a git directory on one disk is the part the large users are leaving. It is a bet, and the decision point at step 3 limits it.
 2. **The git interface stays, served by git's own programs**, with the limits listed above. Without it every person, editor and CI system needs a new client, which is the cost that stops a new system from being adopted.
 3. **Git users are first invited after step 4**, with clone, fetch, shallow clone and fetch by commit id, push to branches and tags, over HTTPS and SSH. Partial clone works too. LFS follows in step 5, so the first repositories must not need it.
-4. **Apache-2.0, public from the first commit.** A permissive licence with a patent grant suits a base that products are built on. The server runs git's programs as separate processes, as Gitea and Gitaly do; a licence review should confirm this. The name `talea` is free on the package registries checked, except PyPI; trademarks were not searched (`research/naming.md`).
+4. **Apache-2.0, public from the first commit.** A permissive licence with a patent grant lets anyone run, change and embed it. The server runs git's programs as separate processes, as Gitea and Gitaly do; a licence review should confirm this. The name `talea` is free on the package registries checked, except PyPI; trademarks were not searched (`research/naming.md`).
 5. **What a removal must be able to erase is in the format from the start**, and the other parts in `design/` are built at the step named there. The format is the only part that cannot change later.
 6. **First use: this project's own repository**, then one large public repository for size, then one of ours. The thresholds are the criteria under Plan.
 
