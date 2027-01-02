@@ -17,8 +17,6 @@ An open source-control server, written in Go, for teams where people and AI agen
 - **Identities for agents.** An agent works with at most the rights of its owner, or under a shared identity for a role, such as `acme.reviewer`, with rights of its own.
 - **`tal`**, an optional command for what git cannot do, such as `tal log` or `tal land` without a clone.
 
-Talea is not a forge: reviews, issues, CI and web pages are products to build on it.
-
 ## Where to read
 
 | Document | What it holds |
