@@ -27,7 +27,7 @@ A throwaway prototype of this shape works: about 340 lines of Go, with the MCP t
  land again ──► the gate sees `pass` ──► the branch moves
 ```
 
-**Two tools**, for agents, products and CI alike:
+**Two tools**, for agents, other programs and CI alike:
 
 - `check_set(repo, changeset_id, name, state, output)`. `requested` asks for a check, and changes nothing if it is queued, running or passed; a failed one runs again. `pass` and `fail` report it, with the last 20 KiB of the log.
 - `check_list(repo, rev, ref, wait_s)` returns the results, the log ends, and what the branch still needs.
@@ -73,7 +73,7 @@ Three limits remain. A container shares the kernel, so it does not stop a determ
 
 Full logs and history of earlier runs, live output, cancelling, caches, artifacts, secrets for jobs, a matrix, dependencies between jobs, schedules and a web page. The image and the time limit live with the runner and not in the repository, so a new check needs the operator. Tests that need the internet need the network switched on.
 
-Left to products: a merge queue, and automatic revert. `design/merging.md` shows how a queue uses these calls.
+Not included: a merge queue, and automatic revert. `design/merging.md` shows how a queue uses these calls.
 
 ## Alternatives
 

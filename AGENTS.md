@@ -20,7 +20,7 @@ Set by the project owner. Do not reopen them without being asked.
 - gRPC only between our own processes, never as a public interface.
 - A native store with a git compatibility layer. Git stays the default for people; `tal` is an extra.
 - The full product is in scope. The steps are the order of work, not a first version. Do not write "MVP" or "version 1".
-- It is a base for forge products, not a forge.
+- The subject is the server and its protocol. Reviews, issues, a CI engine and web pages are outside it. Do not write what Talea is meant to become or what others should build with it.
 
 ## Current decisions
 

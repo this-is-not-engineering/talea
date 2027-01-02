@@ -430,7 +430,7 @@ Everything a person does here works with stock git and git-lfs. `tal` is never n
 - **Downloaded files as web pages.** A user can store HTML. `nosniff` and `application/octet-stream` keep a browser from running it on our host.
 - **SSRF through an import.** A hostile LFS server can answer with `href: https://169.254.169.254/`. `Outgoing.Dial` checks the address of every connection.
 - **Stealing the import credential.** It is never sent to a host other than the import host.
-- **`.lfsconfig`** can send a client's uploads to another server. git-lfs allows it by design. A forge product can guard this file with a path rule.
+- **`.lfsconfig`** can send a client's uploads to another server. git-lfs allows it by design. A path rule can guard this file.
 - **`git` child processes** get validated paths on standard input, never as arguments, and a fixed environment. `check-attr` has a time limit, because a pattern of the caller decides how long it runs.
 
 ## Left out

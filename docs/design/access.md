@@ -28,7 +28,7 @@ An account is a row in `principals`. There are four kinds in use:
 |---|---|---|---|---|
 | `person` | A human | Yes | Own, and those of its groups | `ana` |
 | `agent` | A program that acts for its owner | Yes | None. It uses its owner's. | `ana.claude` |
-| `service` | A program that acts for nobody: CI, a forge product. Or a role that agents take on | Yes | Own, and those of its groups | `acme.runner`, `acme.reviewer` |
+| `service` | A program that acts for nobody: CI, a review tool. Or a role that agents take on | Yes | Own, and those of its groups | `acme.runner`, `acme.reviewer` |
 | `group` | An organisation or a team | Never | Yes, for all members | `acme`, `acme.core` |
 
 A fifth kind, `retired`, only blocks an old name, so that nobody can take it over.
@@ -214,12 +214,12 @@ The final list. A right on a repository always includes `read` of it. `assume` i
 | `import` | | Import and follow | The import and follow operations, `moveRefs` |
 | `repo_admin` | | `read`, `write`, `land` on all refs, `push_others`, `check_request`, `import`; grants, rules, visibility, archive, rename, delete, and the block of a secret (`removal.md`). On an owner name: also the teams, services and members of that owner. | Each administration operation |
 | `repo_create` | | Create, fork or move a repository under an owner name | `repo_create`, `repo_fork`, `repo_rename` |
-| `principal_admin` | | Create and disable people, groups and services; change members; register emails; set limits. For a forge product. | The operations below |
+| `principal_admin` | | Create and disable people, groups and services; change members; register emails; set limits. For a program that manages accounts. | The operations below |
 | `assume` | | Start runs under one service | `token_create` with `as`, and every request of such a run |
 | `server_admin` | | Everything above except `check_report` and `assume`; removal of secrets; server settings | Everywhere |
 
 - **`check_report` is never implied.** An administrator who wants to report a check must have the grant. So an agent of an administrator cannot pass its own test by accident.
-- Without `principal_admin` a forge product would need `server_admin`, which includes the removal of secrets.
+- Without `principal_admin` a program that manages accounts would need `server_admin`, which includes the removal of secrets.
 - A right is given in one of three places: `server`, `owner:<id>` (all repositories of that owner, future ones included), or `repo:<id>`. `principal_admin` and `server_admin` exist only on `server`. `assume` has a place of its own, `service:<id>`, and exists only there.
 - A pattern is an exact name, or a prefix that ends in `*`. There is no other wildcard.
 - Who may give a right: `repo_admin` of the repository or of the owner, for grants there. `server_admin` for grants on `server`. For `assume`: `repo_admin` on the owner of the service, or `server_admin` if it has no owner. A grant to an agent is `invalid`. So is a grant on `server` to a name with a dot: whoever administers the name before the dot makes its tokens and chooses its members.
@@ -333,7 +333,7 @@ Either way `tal` receives an ID token, calls `token_exchange`, and keeps only ou
 
 `tal login [<url>] [--device] [--issuer <url>]`: `--issuer` is needed when the server has several issuers for people. When `tal` signs in again by itself, it takes the issuer of the last time, or the only one if that has gone. If that sign-in is of another account than the kept one, it keeps nothing and the command stops with an error that names both. The keychain is `secret-tool` on Linux and `security` on macOS. Without one, `tal login` refuses before the sign-in, also with `--device`, and says to set `TAL_TOKEN`. With a provider that offers neither flow, the operator makes the token with `token_create`.
 
-This is the only sign-in that needs `tal`. A person who uses only git can get a token from the forge product's web page, or from the operator.
+This is the only sign-in that needs `tal`. A person who uses only git can get a token from a web page that calls `token_exchange`, or from the operator.
 
 ### Web products
 
@@ -677,7 +677,7 @@ Two tools exist, and they answer different questions:
 - **A path rule** says who may *put* a change on the branch. Use it when nobody else should ever do so.
 - **A required check** named, for example, `approval/main` says that someone agreed. Use it when anyone may write, and an owner must look first.
 
-A forge product reads the changed paths, knows its owners, collects the approvals, and reports `pass`. Only its service has `check_report` on `approval/*`.
+A review tool reads the changed paths, knows its owners, collects the approvals, and reports `pass`. Only its service has `check_report` on `approval/*`.
 
 **An approval belongs to exact content.** It is a check on a changeset id. That id covers the message, the changed files and all parents, so an approval of the top of a stack covers the stack and nothing else. Three cases:
 
@@ -700,7 +700,7 @@ The way round: put the private directory in a **repository of its own**, with it
 1. The operator turns on `sign_up` for an issuer. Anyone who can sign in there gets an account that can read public repositories and own repositories under its own name. With a public issuer, git then reads data that strangers sent, so run it in a sandbox first (`servers.md`, "Left out"). There is no limit on the total bytes of an owner, so watch the disk.
 2. The contributor calls `repo_fork` with their own name as the owner. This needs `read` on the source, nothing else.
 3. They push to the fork or use `changeset_create` there.
-4. A forge product shows the change. Checks are requested in the target repository by someone with `check_request` there. An outsider does not have it, so an outsider cannot start code on your runners.
+4. A review tool shows the change. Checks are requested in the target repository by someone with `check_request` there. An outsider does not have it, so an outsider cannot start code on your runners.
 5. A maintainer lands it with `land(source repository, changeset, target branch)`. The author line stays the contributor's. The committer is the maintainer.
 
 The outsider needs no right in the target at any time. The limits below apply to them from the first call.

@@ -50,7 +50,7 @@ Beside them: `cmd/tal` (the program), `client` (the public Go package, generated
 | 2 | `moveRefs`, `landed`, events. `gitcopy`: object writer, `syncCopy`, clone and fetch. `merge` with `combine` and `land`. The rest of `read`. Path rules. Metrics. `tools/load`. | 1 | land a change and `git clone` it |
 | 3 | `Convert`, import, repeated import, follow. Then the freeze and the decision. | 2 | import a real repository |
 | 4 | Hooks, push over HTTPS, then SSH. `ref_set`. Repack and prune. | 3 | push from an editor |
-| 5 | Checks. The outgoing mirror. Forks and the other repository operations. `merge`, `squash`, `pick`, `revert`, names of changes. Large files. Sign-in. Removal. Then `v1` and `client`. | 4 | build a small forge product outside this project |
+| 5 | Checks. The outgoing mirror. Forks and the other repository operations. `merge`, `squash`, `pick`, `revert`, names of changes. Large files. Sign-in. Removal. Then `v1` and `client`. | 4 | use the protocol from a program outside this project |
 | 6 | Bucket, homes, several servers. Then the pack cache, read copies and the checkout client, each only when its own gate says so. | 5 | lose a server and go on |
 
 **These are needed before their feature,** because later is too late or much dearer: `pools.salt_key` and `repo_id` in step 0; `fault` points and the rules in step 1, with the first transaction; `rewrites` and `landed` in step 2; the table `erased` before the freeze.
